@@ -18,6 +18,8 @@ import com.onlinereader.source.model.SearchBookResult
 import com.onlinereader.source.rhino.SandboxedRhinoEngine
 import com.onlinereader.source.rule.HtmlTextFormatter
 import com.onlinereader.source.rule.RuleEvaluator
+import com.onlinereader.source.url.ExploreCategory
+import com.onlinereader.source.url.ExploreUrlParser
 import com.onlinereader.source.url.UrlTemplateBuilder
 import java.io.Closeable
 import java.util.ArrayDeque
@@ -32,13 +34,29 @@ import java.util.concurrent.atomic.AtomicInteger
  * - All outbound HTTP goes through the injected [HttpFetcher] (never bypasses SSRF/rate limits).
  * - Cookies, login headers, and variables live exclusively in the caller's [UserSourceContext].
  */
-class BookSourceRunner(
-    val compilerCache: RuleCompilerCache = RuleCompilerCache(),
-    private val maxTocPages: Int = 50,
-    private val maxContentPages: Int = 30,
-    private val maxRetries: Int = 2,
-    private val rhinoEngineFactory: () -> SandboxedRhinoEngine = { SandboxedRhinoEngine() },
+class BookSourceRunner internal constructor(
+    val compilerCache: RuleCompilerCache,
+    private val maxTocPages: Int,
+    private val maxContentPages: Int,
+    private val maxRetries: Int,
+    private val rhinoEngineFactory: () -> SandboxedRhinoEngine,
+    private val jsLogListener: ((String) -> Unit)?,
 ) : Closeable {
+
+    constructor(
+        compilerCache: RuleCompilerCache = RuleCompilerCache(),
+        maxTocPages: Int = 50,
+        maxContentPages: Int = 30,
+        maxRetries: Int = 2,
+        rhinoEngineFactory: () -> SandboxedRhinoEngine = { SandboxedRhinoEngine() },
+    ) : this(
+        compilerCache = compilerCache,
+        maxTocPages = maxTocPages,
+        maxContentPages = maxContentPages,
+        maxRetries = maxRetries,
+        rhinoEngineFactory = rhinoEngineFactory,
+        jsLogListener = null,
+    )
 
     private val rhinoInstantiationCount = AtomicInteger(0)
 
@@ -135,6 +153,20 @@ class BookSourceRunner(
                 )
             }
         }
+    }
+
+    fun parseExploreCategories(source: BookSource): List<ExploreCategory> =
+        ExploreUrlParser.parseSource(source)
+
+    fun explore(
+        source: BookSource,
+        category: ExploreCategory,
+        page: Int = 1,
+        userCtx: UserSourceContext,
+        fetcher: HttpFetcher,
+    ): List<SearchBookResult> {
+        if (category.isHeader || category.url.isBlank()) return emptyList()
+        return explore(source, category.url, page, userCtx, fetcher)
     }
 
     fun explore(
@@ -552,6 +584,7 @@ class BookSourceRunner(
                     book = book,
                     jsEvaluator = selfJsEvaluator,
                     maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
+                    logListener = jsLogListener,
                 ),
                 source = DefaultSourceBridge(source, userCtx),
                 cookie = DefaultCookieBridge(userCtx),
@@ -577,6 +610,7 @@ class BookSourceRunner(
             book = book,
             jsEvaluator = selfJsEvaluator,
             maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
+            logListener = jsLogListener,
         )
         val execCtx = SourceExecutionContext(
             java = javaBridge,

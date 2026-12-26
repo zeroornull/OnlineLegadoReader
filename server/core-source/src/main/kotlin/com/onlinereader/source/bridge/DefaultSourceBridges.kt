@@ -43,6 +43,7 @@ class DefaultJavaBridge(
     private val jsEvaluator: ((script: String, vars: Map<String, Any?>) -> Any?)? = null,
     private val maxHttpCallsPerScript: Int = SandboxedRhinoEngine.DEFAULT_MAX_HTTP_CALLS,
     private val maxCodecInputLength: Int = DEFAULT_MAX_CODEC_INPUT_LENGTH,
+    private val logListener: ((String) -> Unit)? = null,
 ) : JavaBridge {
 
     init {
@@ -262,6 +263,7 @@ class DefaultJavaBridge(
             }
             logBuffer.add(text)
         }
+        logListener?.invoke(text)
         return text
     }
 
