@@ -1,8 +1,11 @@
 package com.onlinereader.localbook
 
+import java.io.EOFException
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipException
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 data class EpubValidationResult(
@@ -17,10 +20,13 @@ data class EpubValidationResult(
  * Strict EPUB upload validator:
  * - Verifies .epub extension, file size limit, and ZIP magic bytes (PK\x03\x04)
  * - Guards against Zip Slip (rejects `..`, absolute paths, drive letters, backslashes, control chars,
- *   and duplicate normalized entry names)
+ *   and duplicate normalized entry names) in both local file headers and the central directory
  * - Guards against Zip Bomb (actual streamed byte counting, entry cap, single-entry byte cap,
- *   total uncompressed cap, and compression-ratio guard)
+ *   total uncompressed cap, and compression-ratio guard) in both `ZipInputStream` and `ZipFile`
+ * - Rejects local-header vs central-directory polyglot ZIPs if normalized entry sets, raw entry names,
+ *   or streamed entry sizes diverge
  * - Verifies required EPUB structure (`mimetype` == `application/epub+zip` and non-empty `META-INF/container.xml`)
+ *   in both views
  * - Never extracts archive contents to disk
  */
 class EpubValidator(
@@ -69,21 +75,23 @@ class EpubValidator(
             }
         }
 
-        var entryCount = 0
-        var totalUncompressed = 0L
-        var maxSingleObserved = 0L
-        var mimetypeContent: String? = null
-        var hasContainerXml = false
-        var containerXmlBytes = 0L
-        val seenEntries = HashSet<String>()
+        var localEntryCount = 0
+        var localTotalUncompressed = 0L
+        var localMaxSingleObserved = 0L
+        var localMimetypeContent: String? = null
+        var localHasContainerXml = false
+        var localContainerXmlBytes = 0L
+        val localRawNamesByNormalized = HashMap<String, String>()
+        val localSizesByNormalized = HashMap<String, Long>()
         val buffer = ByteArray(8192)
 
+        // Pass 1: Stream local file headers via ZipInputStream
         try {
-            ZipInputStream(Files.newInputStream(file)).use { zis ->
+            ZipInputStream(Files.newInputStream(file), StandardCharsets.UTF_8).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    entryCount++
-                    if (entryCount > maxEntries) {
+                    localEntryCount++
+                    if (localEntryCount > maxEntries) {
                         throw BookValidationException("EPUB archive exceeds maximum entry count ($maxEntries)")
                     }
 
@@ -92,12 +100,12 @@ class EpubValidator(
                         throw BookValidationException("Blocked unsafe ZIP entry path: $name")
                     }
                     val normalizedName = normalizeZipEntryPath(name)
-                    if (!seenEntries.add(normalizedName)) {
+                    if (localRawNamesByNormalized.putIfAbsent(normalizedName, name) != null) {
                         throw BookValidationException("Duplicate ZIP entry path detected: $name")
                     }
 
                     if (normalizedName == CONTAINER_XML_PATH && !entry.isDirectory) {
-                        hasContainerXml = true
+                        localHasContainerXml = true
                     }
 
                     var entryBytes = 0L
@@ -110,14 +118,14 @@ class EpubValidator(
                         val read = zis.read(buffer)
                         if (read == -1) break
                         entryBytes += read
-                        totalUncompressed += read
+                        localTotalUncompressed += read
 
                         if (entryBytes > maxSingleEntryBytes) {
                             throw BookValidationException(
                                 "EPUB entry '$name' exceeds single-entry limit ($maxSingleEntryBytes bytes)",
                             )
                         }
-                        if (totalUncompressed > maxUncompressedBytes) {
+                        if (localTotalUncompressed > maxUncompressedBytes) {
                             throw BookValidationException(
                                 "EPUB uncompressed size exceeds safety limit ($maxUncompressedBytes bytes)",
                             )
@@ -131,15 +139,15 @@ class EpubValidator(
                             mimetypeLen += read
                         }
                         if (isContainer) {
-                            containerXmlBytes += read
-                            if (containerXmlBytes > MAX_CONTAINER_XML_BYTES) {
+                            localContainerXmlBytes += read
+                            if (localContainerXmlBytes > MAX_CONTAINER_XML_BYTES) {
                                 throw BookValidationException("EPUB META-INF/container.xml exceeds size limit")
                             }
                         }
 
                         // Check compression ratio progressively while streaming large entries
-                        if (totalUncompressed > RATIO_CHECK_THRESHOLD_BYTES) {
-                            val overallRatio = totalUncompressed.toDouble() / fileSize.toDouble()
+                        if (localTotalUncompressed > RATIO_CHECK_THRESHOLD_BYTES) {
+                            val overallRatio = localTotalUncompressed.toDouble() / fileSize.toDouble()
                             if (overallRatio > maxCompressionRatio) {
                                 throw BookValidationException(
                                     "EPUB compression ratio (${"%.1f".format(overallRatio)}x) exceeds Zip Bomb limit (${maxCompressionRatio}x)",
@@ -148,12 +156,13 @@ class EpubValidator(
                         }
                     }
 
-                    if (entryBytes > maxSingleObserved) {
-                        maxSingleObserved = entryBytes
+                    localSizesByNormalized[normalizedName] = entryBytes
+                    if (entryBytes > localMaxSingleObserved) {
+                        localMaxSingleObserved = entryBytes
                     }
 
                     if (isMimetype && mimetypeBuf != null) {
-                        mimetypeContent = String(mimetypeBuf, 0, mimetypeLen, Charsets.US_ASCII).trim()
+                        localMimetypeContent = String(mimetypeBuf, 0, mimetypeLen, Charsets.US_ASCII).trim()
                     }
 
                     zis.closeEntry()
@@ -163,24 +172,149 @@ class EpubValidator(
             throw e
         } catch (e: ZipException) {
             throw BookValidationException("Invalid or corrupted EPUB ZIP archive", e)
+        } catch (e: EOFException) {
+            throw BookValidationException("Truncated or corrupted EPUB ZIP archive", e)
         } catch (e: IllegalArgumentException) {
             throw BookValidationException("Malformed EPUB ZIP archive entry", e)
         }
 
-        val verifiedMimetype = mimetypeContent
-        if (verifiedMimetype != EXPECTED_MIMETYPE) {
+        if (localMimetypeContent != EXPECTED_MIMETYPE) {
             throw BookValidationException("Missing or invalid EPUB mimetype entry")
         }
-        if (!hasContainerXml || containerXmlBytes <= 0L) {
+        if (!localHasContainerXml || localContainerXmlBytes <= 0L) {
             throw BookValidationException("Missing or empty required META-INF/container.xml entry")
+        }
+
+        // Pass 2: Enumerate and stream-verify central-directory entries via ZipFile
+        // (closes ZipInputStream vs ZipFile polyglot ZIP gap)
+        var cdEntryCount = 0
+        var cdTotalUncompressed = 0L
+        var cdMaxSingleObserved = 0L
+        var cdMimetypeContent: String? = null
+        var cdHasContainerXml = false
+        var cdContainerXmlBytes = 0L
+        val cdRawNamesByNormalized = HashMap<String, String>()
+        val cdSizesByNormalized = HashMap<String, Long>()
+
+        try {
+            ZipFile(file.toFile(), StandardCharsets.UTF_8).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    cdEntryCount++
+                    if (cdEntryCount > maxEntries) {
+                        throw BookValidationException("EPUB central directory exceeds maximum entry count ($maxEntries)")
+                    }
+
+                    val name = entry.name
+                    if (isUnsafeZipPath(name)) {
+                        throw BookValidationException("Blocked unsafe ZIP central-directory entry path: $name")
+                    }
+                    val normalizedName = normalizeZipEntryPath(name)
+                    if (cdRawNamesByNormalized.putIfAbsent(normalizedName, name) != null) {
+                        throw BookValidationException("Duplicate ZIP central-directory entry path detected: $name")
+                    }
+
+                    if (normalizedName == CONTAINER_XML_PATH && !entry.isDirectory) {
+                        cdHasContainerXml = true
+                    }
+
+                    var entryBytes = 0L
+                    val isMimetype = normalizedName == MIMETYPE_PATH && !entry.isDirectory
+                    val isContainer = normalizedName == CONTAINER_XML_PATH && !entry.isDirectory
+                    val mimetypeBuf = if (isMimetype) ByteArray(MAX_MIMETYPE_BYTES) else null
+                    var mimetypeLen = 0
+
+                    // Never trust header entry.size; always stream and count actual decompressed bytes
+                    zip.getInputStream(entry).use { entryStream ->
+                        while (true) {
+                            val read = entryStream.read(buffer)
+                            if (read == -1) break
+                            entryBytes += read
+                            cdTotalUncompressed += read
+
+                            if (entryBytes > maxSingleEntryBytes) {
+                                throw BookValidationException(
+                                    "EPUB central-directory entry '$name' exceeds single-entry limit ($maxSingleEntryBytes bytes)",
+                                )
+                            }
+                            if (cdTotalUncompressed > maxUncompressedBytes) {
+                                throw BookValidationException(
+                                    "EPUB central-directory uncompressed size exceeds safety limit ($maxUncompressedBytes bytes)",
+                                )
+                            }
+
+                            if (isMimetype && mimetypeBuf != null) {
+                                if (entryBytes > MAX_MIMETYPE_BYTES) {
+                                    throw BookValidationException("EPUB mimetype entry is abnormally large")
+                                }
+                                System.arraycopy(buffer, 0, mimetypeBuf, mimetypeLen, read)
+                                mimetypeLen += read
+                            }
+                            if (isContainer) {
+                                cdContainerXmlBytes += read
+                                if (cdContainerXmlBytes > MAX_CONTAINER_XML_BYTES) {
+                                    throw BookValidationException("EPUB META-INF/container.xml exceeds size limit")
+                                }
+                            }
+
+                            if (cdTotalUncompressed > RATIO_CHECK_THRESHOLD_BYTES) {
+                                val overallRatio = cdTotalUncompressed.toDouble() / fileSize.toDouble()
+                                if (overallRatio > maxCompressionRatio) {
+                                    throw BookValidationException(
+                                        "EPUB central-directory compression ratio (${"%.1f".format(overallRatio)}x) exceeds Zip Bomb limit (${maxCompressionRatio}x)",
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    cdSizesByNormalized[normalizedName] = entryBytes
+                    if (entryBytes > cdMaxSingleObserved) {
+                        cdMaxSingleObserved = entryBytes
+                    }
+
+                    if (isMimetype && mimetypeBuf != null) {
+                        cdMimetypeContent = String(mimetypeBuf, 0, mimetypeLen, Charsets.US_ASCII).trim()
+                    }
+                }
+            }
+        } catch (e: BookValidationException) {
+            throw e
+        } catch (e: ZipException) {
+            throw BookValidationException("Invalid or corrupted EPUB central directory", e)
+        } catch (e: EOFException) {
+            throw BookValidationException("Truncated or corrupted EPUB central directory", e)
+        } catch (e: IllegalArgumentException) {
+            throw BookValidationException("Malformed EPUB central-directory entry", e)
+        }
+
+        if (localRawNamesByNormalized.keys != cdRawNamesByNormalized.keys) {
+            throw BookValidationException("EPUB local headers and central directory entry sets diverge")
+        }
+        for ((normalizedName, localRawName) in localRawNamesByNormalized) {
+            if (cdRawNamesByNormalized[normalizedName] != localRawName) {
+                throw BookValidationException("EPUB local header and central directory entry name mismatch for '$normalizedName'")
+            }
+            if (cdSizesByNormalized[normalizedName] != localSizesByNormalized[normalizedName]) {
+                throw BookValidationException("EPUB local header and central directory entry size mismatch for '$normalizedName'")
+            }
+        }
+
+        val verifiedMimetype = cdMimetypeContent
+        if (verifiedMimetype != EXPECTED_MIMETYPE) {
+            throw BookValidationException("Missing or invalid EPUB central-directory mimetype entry")
+        }
+        if (!cdHasContainerXml || cdContainerXmlBytes <= 0L) {
+            throw BookValidationException("Missing or empty required META-INF/container.xml entry in central directory")
         }
 
         return EpubValidationResult(
             fileSizeBytes = fileSize,
-            entryCount = entryCount,
-            totalUncompressedBytes = totalUncompressed,
+            entryCount = cdEntryCount,
+            totalUncompressedBytes = maxOf(localTotalUncompressed, cdTotalUncompressed),
             mimetype = verifiedMimetype,
-            maxSingleEntryBytesObserved = maxSingleObserved,
+            maxSingleEntryBytesObserved = maxOf(localMaxSingleObserved, cdMaxSingleObserved),
         )
     }
 

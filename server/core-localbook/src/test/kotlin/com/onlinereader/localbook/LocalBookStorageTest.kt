@@ -1,8 +1,10 @@
 package com.onlinereader.localbook
 
 import java.io.ByteArrayInputStream
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -161,6 +163,35 @@ class LocalBookStorageTest {
             // deleteBookById works on remaining book
             assertEquals(1, storage.deleteBookById(other.bookId).deletedCount)
             assertFalse(Files.exists(other.absolutePath))
+        }
+    }
+
+    @Test
+    fun `creates staging temp files inside storage dot-tmp with safe prefix validation`() {
+        withStorage { _, storage ->
+            val tmpDir = storage.rootPath().resolve(".tmp")
+            val staged = storage.createStagingTempFile("upload-")
+            try {
+                assertTrue(Files.isRegularFile(staged))
+                assertEquals(tmpDir, staged.parent)
+                assertTrue(staged.fileName.toString().startsWith("upload-"))
+                assertTrue(staged.fileName.toString().endsWith(".tmp"))
+
+                val supportsPosix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+                if (supportsPosix) {
+                    assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(tmpDir)))
+                    assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(staged)))
+                }
+            } finally {
+                Files.deleteIfExists(staged)
+            }
+
+            val badPrefixes = listOf("", "ab", "../evil-", "sub/dir-", "a\\b-", "bad..pre-", "bad prefix-")
+            for (prefix in badPrefixes) {
+                assertFailsWith<BookValidationException>("expected rejection for prefix '$prefix'") {
+                    storage.createStagingTempFile(prefix)
+                }
+            }
         }
     }
 

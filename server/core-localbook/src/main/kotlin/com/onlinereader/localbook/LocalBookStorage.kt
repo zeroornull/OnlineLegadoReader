@@ -4,11 +4,13 @@ import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileSystemException
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -131,12 +133,18 @@ class LocalBookStorage(
     )
     private val realRoot: Path
     private val stagingDir: Path
+    private val safeTempPrefixRegex = Regex("""^[A-Za-z0-9._-]{3,64}$""")
+    private val supportsPosix: Boolean = try {
+        FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+    } catch (_: Exception) {
+        false
+    }
 
     init {
         Files.createDirectories(rootDir)
         realRoot = rootDir.toRealPath()
         stagingDir = realRoot.resolve(".tmp")
-        Files.createDirectories(stagingDir)
+        ensureStagingDir()
     }
 
     fun rootPath(): Path = realRoot
@@ -340,9 +348,44 @@ class LocalBookStorage(
         return dest
     }
 
-    internal fun createStagingTempFile(prefix: String): Path {
-        Files.createDirectories(stagingDir)
-        return Files.createTempFile(stagingDir, prefix, ".tmp")
+    /**
+     * Creates a private staging temp file inside `<rootDir>/.tmp` (never OS `/tmp`) with
+     * owner-only POSIX permissions (`rw-------`) when supported by the filesystem.
+     */
+    fun createStagingTempFile(prefix: String = "upload-"): Path {
+        if (!safeTempPrefixRegex.matches(prefix) || prefix.contains("..")) {
+            throw BookValidationException("Invalid staging temp file prefix")
+        }
+        ensureStagingDir()
+        return if (supportsPosix) {
+            val attrs = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))
+            Files.createTempFile(stagingDir, prefix, ".tmp", attrs)
+        } else {
+            Files.createTempFile(stagingDir, prefix, ".tmp")
+        }
+    }
+
+    private fun ensureStagingDir() {
+        if (supportsPosix) {
+            val dirPerms = PosixFilePermissions.fromString("rwx------")
+            if (!Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(stagingDir, PosixFilePermissions.asFileAttribute(dirPerms))
+            } else {
+                if (Files.isSymbolicLink(stagingDir) || !Files.isDirectory(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
+                    throw BookValidationException("Staging directory is invalid or a symbolic link")
+                }
+                try {
+                    Files.setPosixFilePermissions(stagingDir, dirPerms)
+                } catch (_: Exception) {
+                    // Best effort when directory permissions cannot be tightened
+                }
+            }
+        } else {
+            Files.createDirectories(stagingDir)
+            if (Files.isSymbolicLink(stagingDir) || !Files.isDirectory(stagingDir, LinkOption.NOFOLLOW_LINKS)) {
+                throw BookValidationException("Staging directory is invalid or a symbolic link")
+            }
+        }
     }
 
     /**
