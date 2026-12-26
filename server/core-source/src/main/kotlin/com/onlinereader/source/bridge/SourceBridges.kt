@@ -2,12 +2,19 @@ package com.onlinereader.source.bridge
 
 import com.github.benmanes.caffeine.cache.Caffeine
 import com.jayway.jsonpath.JsonPath
+import com.onlinereader.source.rhino.RhinoExecutionState
+import com.onlinereader.source.rhino.SandboxAbortError
+import com.onlinereader.source.rule.InterruptibleCharSequence
 import com.onlinereader.source.rule.ParsedRule
+import com.onlinereader.source.rule.RegexTimeoutException
 import com.onlinereader.source.rule.RuleParser
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URI
 import java.time.Duration
+import java.util.WeakHashMap
+import java.util.concurrent.TimeUnit
+import java.util.regex.Matcher
 import java.util.regex.Pattern
 
 /**
@@ -53,11 +60,41 @@ class BridgeUrl(val fullUrl: String) {
 }
 
 /**
+ * Non-allowlisted constructor token preventing untrusted Rhino scripts from directly
+ * instantiating [BridgeElement] wrappers.
+ */
+internal object BridgeNodeToken
+
+/**
+ * Non-allowlisted identity registry holding raw Jsoup nodes off [BridgeElement]'s JVM
+ * surface so no `getRawNode*` getter is ever exposed to Rhino reflection (L-2).
+ */
+internal object BridgeNodeRegistry {
+    private val lock = Any()
+    private val nodes = WeakHashMap<BridgeElement, Any>()
+
+    fun create(rawNode: Any?): BridgeElement {
+        val wrapper = BridgeElement(rawNode, BridgeNodeToken)
+        if (rawNode != null) {
+            synchronized(lock) {
+                nodes[wrapper] = rawNode
+            }
+        }
+        return wrapper
+    }
+
+    fun unwrap(element: BridgeElement): Any? = synchronized(lock) {
+        nodes[element]
+    }
+}
+
+/**
  * Safe DOM element wrapper exposed to Rhino scripts from `java.getElements(...)`.
  * Prevents untrusted scripts from accessing arbitrary Jsoup internals directly.
  */
-class BridgeElement(
-    internal val rawNode: Any?,
+class BridgeElement internal constructor(
+    private val rawNode: Any?,
+    @Suppress("UNUSED_PARAMETER") token: BridgeNodeToken,
 ) {
     private val element: Element? = rawNode as? Element
 
@@ -86,18 +123,18 @@ class BridgeElement(
 
     fun select(cssQuery: String): ArrayList<BridgeElement> {
         val el = element ?: return ArrayList()
-        return el.select(cssQuery).mapTo(ArrayList()) { BridgeElement(it) }
+        return el.select(cssQuery).mapTo(ArrayList()) { BridgeNodeRegistry.create(it) }
     }
 
     fun selectFirst(cssQuery: String): BridgeElement? =
-        element?.selectFirst(cssQuery)?.let { BridgeElement(it) }
+        element?.selectFirst(cssQuery)?.let { BridgeNodeRegistry.create(it) }
 
     fun children(): ArrayList<BridgeElement> {
         val el = element ?: return ArrayList()
-        return el.children().mapTo(ArrayList()) { BridgeElement(it) }
+        return el.children().mapTo(ArrayList()) { BridgeNodeRegistry.create(it) }
     }
 
-    fun parent(): BridgeElement? = element?.parent()?.let { BridgeElement(it) }
+    fun parent(): BridgeElement? = element?.parent()?.let { BridgeNodeRegistry.create(it) }
 
     override fun toString(): String = when {
         element != null -> element.outerHtml()
@@ -249,11 +286,22 @@ data class SourceExecutionContext(
 
 /**
  * Pre-compiled regex / parsed rule / JSONPath metadata cache keyed by sourceHash + expression.
+ * Enforces pattern length, input length, and deadline-aware [InterruptibleCharSequence] wrapping
+ * for rule regex execution (H-2).
  */
 class RuleCompilerCache(
     maxEntries: Long = 4_096,
     expireAfterAccess: Duration = Duration.ofMinutes(30),
+    val maxPatternLength: Int = DEFAULT_MAX_PATTERN_LENGTH,
+    val maxInputLength: Int = DEFAULT_MAX_INPUT_LENGTH,
+    val defaultRegexTimeoutMs: Long = DEFAULT_REGEX_TIMEOUT_MS,
 ) {
+    init {
+        require(maxPatternLength >= 1) { "maxPatternLength must be >= 1" }
+        require(maxInputLength >= 1) { "maxInputLength must be >= 1" }
+        require(defaultRegexTimeoutMs >= 1L) { "defaultRegexTimeoutMs must be >= 1" }
+    }
+
     private val regexCache = Caffeine.newBuilder()
         .maximumSize(maxEntries)
         .expireAfterAccess(expireAfterAccess)
@@ -270,8 +318,52 @@ class RuleCompilerCache(
         .build<String, JsonPath>()
 
     fun compileRegex(sourceHash: String, pattern: String, flags: Int = 0): Pattern {
+        require(pattern.length <= maxPatternLength) {
+            "Regex pattern exceeds maximum length ($maxPatternLength)"
+        }
         val key = "$sourceHash:$flags:$pattern"
         return regexCache.get(key) { Pattern.compile(pattern, flags) }
+    }
+
+    /**
+     * Returns a [Matcher] over an [InterruptibleCharSequence] bounded by both [timeoutMs]
+     * and any enclosing Rhino execution deadline, rejecting oversized patterns or inputs.
+     */
+    fun matcher(
+        sourceHash: String,
+        pattern: String,
+        input: CharSequence,
+        flags: Int = 0,
+        timeoutMs: Long = defaultRegexTimeoutMs,
+    ): Matcher {
+        require(timeoutMs >= 1L) { "timeoutMs must be >= 1" }
+        require(input.length <= maxInputLength) {
+            "Regex input exceeds maximum length ($maxInputLength)"
+        }
+        val compiled = compileRegex(sourceHash, pattern, flags)
+        val now = System.nanoTime()
+        val localDeadline = now + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val active = RhinoExecutionState.current()
+        val rhinoDeadline = active?.deadlineNanos
+        val effectiveDeadline = if (rhinoDeadline != null) minOf(localDeadline, rhinoDeadline) else localDeadline
+        if (active != null && (now > rhinoDeadline!! || Thread.currentThread().isInterrupted)) {
+            throw SandboxAbortError("Rhino script execution timed out before regex evaluation")
+        }
+        if (now > effectiveDeadline || Thread.currentThread().isInterrupted) {
+            throw RegexTimeoutException("Regex execution exceeded deadline")
+        }
+        val onAbort: (() -> Throwable?)? = if (active != null) {
+            {
+                if (active.isDeadlineExceeded() || Thread.currentThread().isInterrupted) {
+                    SandboxAbortError("Rhino script execution timed out during regex evaluation")
+                } else {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        return compiled.matcher(InterruptibleCharSequence(input, effectiveDeadline, onAbort))
     }
 
     fun parseRule(sourceHash: String, rawRule: String, allowReversePrefix: Boolean = false): ParsedRule {
@@ -288,5 +380,11 @@ class RuleCompilerCache(
         regexCache.invalidateAll()
         parsedRuleCache.invalidateAll()
         jsonPathCache.invalidateAll()
+    }
+
+    companion object {
+        const val DEFAULT_MAX_PATTERN_LENGTH: Int = 2_048
+        const val DEFAULT_MAX_INPUT_LENGTH: Int = 4 * 1024 * 1024
+        const val DEFAULT_REGEX_TIMEOUT_MS: Long = 250L
     }
 }

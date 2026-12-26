@@ -7,6 +7,7 @@ import com.jayway.jsonpath.Option
 import com.jayway.jsonpath.PathNotFoundException
 import com.onlinereader.source.bridge.BridgeBook
 import com.onlinereader.source.bridge.BridgeElement
+import com.onlinereader.source.bridge.BridgeNodeRegistry
 import com.onlinereader.source.bridge.RuleCompilerCache
 import com.onlinereader.source.bridge.SourceExecutionContext
 import com.onlinereader.source.http.UserSourceContext
@@ -141,13 +142,14 @@ class RuleEvaluator(
     ): String {
         if (text.isEmpty() || rep.pattern.isEmpty()) return text
         return try {
-            val compiled = compilerCache.compileRegex(sourceHash, rep.pattern)
-            val matcher = compiled.matcher(text)
+            val matcher = compilerCache.matcher(sourceHash, rep.pattern, text)
             if (rep.replaceFirst) {
                 matcher.replaceFirst(rep.replacement)
             } else {
                 matcher.replaceAll(rep.replacement)
             }
+        } catch (e: RegexTimeoutException) {
+            throw e
         } catch (e: Exception) {
             warnings?.add("Invalid regex '${rep.pattern}': ${e.message}")
             text
@@ -200,11 +202,11 @@ class RuleEvaluator(
     }
 
     private fun wrapForJs(value: Any?): Any? = when (value) {
-        is RuleItem.HtmlElement -> BridgeElement(value.element)
+        is RuleItem.HtmlElement -> BridgeNodeRegistry.create(value.element)
         is RuleItem.JsonValue -> value.value
         is RuleItem.RegexGroups -> ArrayList(value.groups)
         is RuleItem.TextValue -> value.text
-        is Element -> BridgeElement(value)
+        is Element -> BridgeNodeRegistry.create(value)
         is BridgeElement -> value
         is List<*> -> value.mapTo(ArrayList()) { wrapForJs(it) }
         else -> value
@@ -547,7 +549,7 @@ class RuleEvaluator(
         is JXDocument -> content
         is Document -> JXDocument.create(content)
         is Element -> JXDocument.create(Elements(content))
-        is BridgeElement -> (content.rawNode as? Element)?.let { JXDocument.create(Elements(it)) }
+        is BridgeElement -> (BridgeNodeRegistry.unwrap(content) as? Element)?.let { JXDocument.create(Elements(it)) }
             ?: JXDocument.create(content.toString())
         is RuleItem.HtmlElement -> JXDocument.create(Elements(content.element))
         is List<*> -> {
@@ -555,7 +557,7 @@ class RuleEvaluator(
             content.forEach { item ->
                 when (item) {
                     is Element -> els.add(item)
-                    is BridgeElement -> (item.rawNode as? Element)?.let(els::add)
+                    is BridgeElement -> (BridgeNodeRegistry.unwrap(item) as? Element)?.let(els::add)
                     is RuleItem.HtmlElement -> els.add(item.element)
                 }
             }
@@ -586,9 +588,15 @@ class RuleEvaluator(
         }
         if (text.isEmpty()) return emptyForTarget(target)
 
-        val compiled = runCatching { compilerCache.compileRegex(sourceHash, pattern) }.getOrNull()
-            ?: return emptyForTarget(target)
-        val matcher = compiled.matcher(text)
+        val matcher = try {
+            compilerCache.matcher(sourceHash, pattern, text)
+        } catch (e: RegexTimeoutException) {
+            throw e
+        } catch (_: IllegalArgumentException) {
+            return emptyForTarget(target)
+        } catch (_: java.util.regex.PatternSyntaxException) {
+            return emptyForTarget(target)
+        }
 
         return when (target) {
             StageTarget.ELEMENTS -> {
@@ -909,7 +917,7 @@ class RuleEvaluator(
     private fun toJsoupElements(content: Any?): List<Element> = when (content) {
         null -> emptyList()
         is Element -> listOf(content)
-        is BridgeElement -> (content.rawNode as? Element)?.let(::listOf)
+        is BridgeElement -> (BridgeNodeRegistry.unwrap(content) as? Element)?.let(::listOf)
             ?: listOf(Jsoup.parseBodyFragment(content.outerHtml()).body())
         is RuleItem.HtmlElement -> listOf(content.element)
         is List<*> -> content.flatMap(::toJsoupElements)
@@ -925,7 +933,7 @@ class RuleEvaluator(
         is List<*> -> value.flatMap(::toRuleItems)
         is RuleItem -> listOf(value)
         is Element -> listOf(RuleItem.HtmlElement(value))
-        is BridgeElement -> when (val raw = value.rawNode) {
+        is BridgeElement -> when (val raw = BridgeNodeRegistry.unwrap(value)) {
             is Element -> listOf(RuleItem.HtmlElement(raw))
             else -> listOf(RuleItem.TextValue(value.text()))
         }

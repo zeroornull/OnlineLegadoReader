@@ -54,6 +54,7 @@ class ChapterPrefetcher(
         val cacheKey: String,
         val chapterIndex: Int,
         val loader: suspend (chapterIndex: Int) -> CachedChapter,
+        val persistResult: Boolean,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -79,12 +80,16 @@ class ChapterPrefetcher(
     /**
      * Enqueues prefetch requests for explicit [chapterIndices] of [bookKey].
      * Returns the number of newly queued tasks (excluding cached, duplicate, or dropped).
+     *
+     * Set [persistResult] to `false` when [loader] already writes the loaded chapter to [cache]
+     * so redundant L2 writes (and post-load cache checks) are skipped.
      */
     fun prefetch(
         bookKey: String,
         chapterIndices: Collection<Int>,
         loader: suspend (chapterIndex: Int) -> CachedChapter,
         keyBuilder: (bookKey: String, chapterIndex: Int) -> String = { b, idx -> "$b:$idx" },
+        persistResult: Boolean = true,
     ): Int {
         if (closed.get() || chapterIndices.isEmpty()) return 0
         require(bookKey.isNotBlank()) { "bookKey must not be blank" }
@@ -105,7 +110,7 @@ class ChapterPrefetcher(
                 continue
             }
 
-            val sendResult = channel.trySend(PrefetchTask(cacheKey, index, loader))
+            val sendResult = channel.trySend(PrefetchTask(cacheKey, index, loader, persistResult))
             if (sendResult.isSuccess) {
                 queuedCount.incrementAndGet()
                 newlyQueued++
@@ -130,6 +135,7 @@ class ChapterPrefetcher(
         count: Int = prefetchAhead,
         loader: suspend (chapterIndex: Int) -> CachedChapter,
         keyBuilder: (bookKey: String, chapterIndex: Int) -> String = { b, idx -> "$b:$idx" },
+        persistResult: Boolean = true,
     ): Int {
         if (count <= 0 || currentChapterIndex < 0) return 0
         val upperExclusive = totalChapters ?: (currentChapterIndex + 1 + count)
@@ -141,6 +147,7 @@ class ChapterPrefetcher(
             chapterIndices = (start..endInclusive).toList(),
             loader = loader,
             keyBuilder = keyBuilder,
+            persistResult = persistResult,
         )
     }
 
@@ -194,11 +201,13 @@ class ChapterPrefetcher(
                 } else {
                     fetched.copy(cacheKey = task.cacheKey)
                 }
-                cache.put(normalized)
+                if (task.persistResult && !cache.contains(task.cacheKey)) {
+                    cache.put(normalized)
+                }
                 normalized
             }
             // Ensure chapter is cached even when an external SingleFlight leader fetched it without caching.
-            if (!cache.contains(task.cacheKey)) {
+            if (task.persistResult && !cache.contains(task.cacheKey)) {
                 val normalized = if (loaded.cacheKey == task.cacheKey) {
                     loaded
                 } else {

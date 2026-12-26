@@ -1,5 +1,6 @@
 package com.onlinereader.source.rhino
 
+import com.onlinereader.source.bridge.BridgeElement
 import com.onlinereader.source.bridge.CacheBridge
 import com.onlinereader.source.bridge.SourceExecutionContext
 import kotlin.test.Test
@@ -22,6 +23,13 @@ class SandboxedRhinoEngineTest {
         assertFalse(SandboxClassShutter.visibleToScripts("java.lang.ClassLoader"))
         assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.RuleCompilerCache"))
         assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.DefaultJavaBridge"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeNodeRegistry"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeNodeToken"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.util.Collections"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.lang.StringBuilder"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.lang.StringBuffer"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.util.regex.Pattern"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.util.regex.Matcher"))
 
         assertTrue(SandboxClassShutter.visibleToScripts("java.lang.String"))
         assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.JavaBridge"))
@@ -67,6 +75,12 @@ class SandboxedRhinoEngineTest {
             "''.getClass().forName('java.lang.Runtime')",
             "new java.net.URL('http://127.0.0.1:8080').openStream()",
             "new Packages.com.onlinereader.source.bridge.RuleCompilerCache()",
+            "java.util.Collections.nCopies(1000000000, 'x').toString()",
+            "new java.lang.StringBuilder('abc').append('def')",
+            "new java.lang.StringBuffer('abc')",
+            "java.util.regex.Pattern.compile('(a+)+$')",
+            "Packages.java.util.regex.Matcher",
+            "new Packages.com.onlinereader.source.bridge.BridgeElement('raw', Packages.com.onlinereader.source.bridge.BridgeNodeToken)",
         )
 
         SandboxedRhinoEngine().use { engine ->
@@ -103,6 +117,20 @@ class SandboxedRhinoEngineTest {
             assertEquals("two", arr[1])
             assertEquals("v", (arr[2] as Map<*, *>)["k"])
         }
+    }
+
+    @Test
+    fun `BridgeElement does not expose rawNode JVM getter or constructor`() {
+        val publicMethods = BridgeElement::class.java.methods.map { it.name }
+        val declaredMethods = BridgeElement::class.java.declaredMethods.map { it.name }
+        assertFalse(
+            publicMethods.any { it.contains("rawNode", ignoreCase = true) },
+            "Unexpected rawNode public method on BridgeElement: $publicMethods",
+        )
+        assertFalse(
+            declaredMethods.any { it.contains("rawNode", ignoreCase = true) },
+            "Unexpected rawNode declared method on BridgeElement: $declaredMethods",
+        )
     }
 
     @Test

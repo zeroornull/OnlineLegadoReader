@@ -6,6 +6,16 @@ import org.mozilla.javascript.ClassShutter
  * Defense-in-depth ClassShutter for untrusted Legado book-source JS:
  * 1. Explicit denylist for dangerous JVM / reflection / OS / IO / script / network packages & classes.
  * 2. Strict allowlist of safe value types and explicit bridge contracts.
+ *
+ * Security notes:
+ * - `java.util.Collections`, `java.lang.StringBuilder`, and `java.lang.StringBuffer` are excluded
+ *   to block trivial heap-exhaustion primitives (e.g. `Collections.nCopies(1e9, "x").toString()`).
+ * - `java.util.regex.Pattern` and `java.util.regex.Matcher` are excluded so scripts cannot invoke
+ *   unbounded Java backtracking directly. Note that Rhino's built-in JS `RegExp` engine
+ *   (`org.mozilla.javascript.regexp.NativeRegExp`) runs its own Java backtracking NFA without
+ *   invoking `observeInstructionCount` or checking thread interrupts; caller-side `future.get`
+ *   still bounds wall-clock wait time for JS `RegExp`, while rule regexes use
+ *   `InterruptibleCharSequence` with explicit deadlines and length caps.
  */
 object SandboxClassShutter : ClassShutter {
     private val deniedExact = setOf(
@@ -42,8 +52,6 @@ object SandboxClassShutter : ClassShutter {
     private val allowedExact = setOf(
         "java.lang.Object",
         "java.lang.String",
-        "java.lang.StringBuilder",
-        "java.lang.StringBuffer",
         "java.lang.CharSequence",
         "java.lang.Number",
         "java.lang.Byte",
@@ -63,9 +71,6 @@ object SandboxClassShutter : ClassShutter {
         "java.util.LinkedHashMap",
         "java.util.Set",
         "java.util.HashSet",
-        "java.util.Collections",
-        "java.util.regex.Pattern",
-        "java.util.regex.Matcher",
         "com.onlinereader.source.bridge.JavaBridge",
         "com.onlinereader.source.bridge.SafeJavaBridge",
         "com.onlinereader.source.bridge.SourceBridge",
