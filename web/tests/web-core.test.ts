@@ -4,10 +4,13 @@ import { SseParser } from '../src/api/sse.ts'
 import {
   buildChapterCacheKey,
   chapterCache,
+  isCacheKeyForScopedBook,
   selectEvictionKeys,
 } from '../src/services/chapterCache.ts'
 import { CoverBlobCache } from '../src/services/coverCache.ts'
 import {
+  buildSwitchedReaderQuery,
+  clampDebugPage,
   formatHitRate,
   formatPct,
   formatSize,
@@ -226,4 +229,52 @@ test('CoverBlobCache deduplicates concurrent fetches, isolates users, and revoke
   assert.equal(staleResult, null)
   assert.equal(cache.size(), 0)
   assert.equal(revoked.length, 3)
+})
+
+test('switch-source query builder, debug page clamping, and book prefix guard behave safely', async () => {
+  assert.equal(clampDebugPage(undefined), 1)
+  assert.equal(clampDebugPage(''), 1)
+  assert.equal(clampDebugPage(0), 1)
+  assert.equal(clampDebugPage(3.9), 3)
+  assert.equal(clampDebugPage(99), 50)
+  assert.equal(clampDebugPage('bad'), 1)
+
+  const nextQuery = buildSwitchedReaderQuery(
+    { type: 'ONLINE', title: 'Old Title', chapter: '2', extra: 'keep', arr: ['ignored'] },
+    { type: 'ONLINE', name: 'New Title', progressChapterIdx: 1 },
+    'ONLINE',
+    'Fallback',
+    5,
+  )
+  assert.deepEqual(nextQuery, {
+    type: 'ONLINE',
+    title: 'New Title',
+    chapter: '5',
+    extra: 'keep',
+  })
+
+  assert.equal(isCacheKeyForScopedBook('u:1::ONLINE:10::3', 'u:1::ONLINE:10'), true)
+  assert.equal(isCacheKeyForScopedBook('u:1::ONLINE:100::3', 'u:1::ONLINE:10'), false)
+  assert.equal(isCacheKeyForScopedBook('u:2::ONLINE:10::3', 'u:1::ONLINE:10'), false)
+
+  // In-flight prefetch for an evicted oldBookId must not repopulate the cache after deleteBook
+  await chapterCache.clear()
+  let resolvePrefetch!: (val: { title: string; content: string }) => void
+  chapterCache.schedulePrefetch(
+    1,
+    'ONLINE:10',
+    0,
+    5,
+    () =>
+      new Promise((resolve) => {
+        resolvePrefetch = resolve
+      }),
+    [1],
+  )
+  await new Promise((r) => setTimeout(r, 10))
+  await chapterCache.deleteBook(1, 'ONLINE:10')
+  resolvePrefetch({ title: 'Stale', content: 'Old source body' })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(await chapterCache.get(1, 'ONLINE:10', 1), null)
+  await chapterCache.clear()
 })

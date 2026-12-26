@@ -134,10 +134,12 @@ async function deleteAllState() {
     resetInputs()
     stateMeta.value = {
       sourceId: props.source.id,
+      configured: false,
       hasCookies: false,
       hasLoginHeader: false,
+      cookieKeys: [],
       variableKeys: [],
-      updatedAt: Date.now(),
+      updatedAt: null,
     }
     notice.value = '已清除当前账号在该书源上的全部加密凭据与变量。'
   } catch (e) {
@@ -276,6 +278,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
               placeholder='{"siteToken":"..."}'
               class="mono-input"
             />
+            <span class="muted" style="font-size: 0.78rem">
+              留空则保持已有变量不变；提交 <code>{}</code> 可清空已保存的变量。
+            </span>
           </label>
 
           <div class="row" style="justify-content: space-between">
