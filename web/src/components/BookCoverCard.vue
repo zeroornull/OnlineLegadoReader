@@ -73,6 +73,7 @@ onBeforeUnmount(() => {
       :alt="name"
       class="book-cover-img"
       loading="lazy"
+      referrerpolicy="no-referrer"
       @error="imgFailed = true"
     />
     <div v-else class="book-cover-fallback">

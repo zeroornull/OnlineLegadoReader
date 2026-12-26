@@ -211,7 +211,12 @@ async function openEditModal(source: BookSourceDto) {
   editUrl.value = source.sourceUrl
   editGroup.value = source.groupName ?? ''
   editError.value = ''
-  editRawJson.value = await sourcesStore.exportSourceJson(source)
+  editRawJson.value = ''
+  try {
+    editRawJson.value = await sourcesStore.exportSourceJson(source)
+  } catch (e) {
+    editError.value = e instanceof Error ? e.message : '加载书源定义失败'
+  }
 }
 
 async function saveEdit() {
@@ -225,7 +230,13 @@ async function saveEdit() {
       groupName: editGroup.value.trim() || null,
       rawJson: editRawJson.value,
     })
-    if (ok) editingSource.value = null
+    if (ok) {
+      editingSource.value = null
+    } else {
+      editError.value = sourcesStore.error || sourcesStore.notice || '保存失败'
+      sourcesStore.error = ''
+      sourcesStore.notice = ''
+    }
   } catch (e) {
     editError.value = e instanceof Error ? e.message : '保存失败'
   } finally {
@@ -234,6 +245,7 @@ async function saveEdit() {
 }
 
 async function exportSingle(source: BookSourceDto) {
+  if (source.scope === 'PUBLIC' && !auth.isAdmin) return
   try {
     const json = await sourcesStore.exportSourceJson(source)
     downloadJsonFile(`${source.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.json`, json)
@@ -244,27 +256,54 @@ async function exportSingle(source: BookSourceDto) {
 }
 
 async function exportScopeBatch() {
+  if (!canEditCurrentScope.value) return
   const list = displayedSources.value
   if (list.length === 0) return
-  const payload = await Promise.all(
-    list.map(async (src) => {
-      try {
-        return JSON.parse(await sourcesStore.exportSourceJson(src)) as unknown
-      } catch {
-        return {
-          bookSourceName: src.name,
-          bookSourceUrl: src.sourceUrl,
-          bookSourceGroup: src.groupName ?? '',
-          enabled: src.enabled,
+  sourcesStore.error = ''
+  try {
+    const settled = await Promise.allSettled(
+      list.map(async (src) => {
+        const raw = await sourcesStore.exportSourceJson(src)
+        try {
+          return JSON.parse(raw) as unknown
+        } catch {
+          return {
+            bookSourceName: src.name,
+            bookSourceUrl: src.sourceUrl,
+            bookSourceGroup: src.groupName ?? '',
+            enabled: src.enabled,
+          }
+        }
+      }),
+    )
+    const payload: unknown[] = []
+    let failedCount = 0
+    let firstError = ''
+    for (const res of settled) {
+      if (res.status === 'fulfilled') {
+        payload.push(res.value)
+      } else {
+        failedCount += 1
+        if (!firstError) {
+          firstError = res.reason instanceof Error ? res.reason.message : '导出失败'
         }
       }
-    }),
-  )
-  downloadJsonFile(
-    `online-reader-${manageScope.value.toLowerCase()}-sources.json`,
-    JSON.stringify(payload, null, 2),
-  )
-  actionNotice.value = `已导出 ${list.length} 条 ${manageScope.value} 书源`
+    }
+    if (payload.length === 0) {
+      sourcesStore.error = firstError || '导出书源失败'
+      return
+    }
+    downloadJsonFile(
+      `online-reader-${manageScope.value.toLowerCase()}-sources.json`,
+      JSON.stringify(payload, null, 2),
+    )
+    if (failedCount > 0) {
+      sourcesStore.error = `部分书源导出失败（${failedCount} 条）：${firstError}`
+    }
+    actionNotice.value = `已导出 ${payload.length} 条 ${manageScope.value} 书源`
+  } catch (e) {
+    sourcesStore.error = e instanceof Error ? e.message : '导出书源失败'
+  }
 }
 
 function downloadJsonFile(filename: string, content: string) {
@@ -464,7 +503,7 @@ onBeforeUnmount(() => {
         <div class="row" style="gap: 8px">
           <input v-model="sourceFilter" type="search" placeholder="筛选名称/域名/分组..." style="min-width: 170px" />
           <button
-            v-if="displayedSources.length > 0"
+            v-if="canEditCurrentScope && displayedSources.length > 0"
             type="button"
             class="btn-ghost btn-sm"
             @click="exportScopeBatch"
@@ -577,7 +616,14 @@ onBeforeUnmount(() => {
             >
               编辑
             </button>
-            <button type="button" class="btn-ghost btn-xs" @click="exportSingle(src)">导出</button>
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="exportSingle(src)"
+            >
+              导出
+            </button>
             <button
               v-if="canEditCurrentScope"
               type="button"

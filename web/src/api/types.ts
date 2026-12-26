@@ -162,6 +162,9 @@ export interface TxtChapterMeta {
   title: string
   startLine: number
   endLine: number
+  byteStart?: number
+  byteEnd?: number
+  charCount?: number
 }
 
 export interface TxtChapterContent {
@@ -219,6 +222,10 @@ export interface SearchDoneEvent {
   query?: string
   resultCount?: number
   elapsedMs?: number
+  totalSources?: number
+  succeededSources?: number
+  failedSources?: number
+  skippedSources?: number
 }
 
 export interface ApiErrorInit {

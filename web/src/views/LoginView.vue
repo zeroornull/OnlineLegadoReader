@@ -39,7 +39,10 @@ async function submit() {
       await auth.register(username.value, password.value, inviteCode.value || undefined)
     }
     const rawRedirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/bookshelf'
-    const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/bookshelf'
+    const safeRedirect =
+      rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && !rawRedirect.startsWith('/\\')
+        ? rawRedirect
+        : '/bookshelf'
     await router.push(safeRedirect)
   } catch (e) {
     error.value = e instanceof Error ? e.message : '操作失败'
