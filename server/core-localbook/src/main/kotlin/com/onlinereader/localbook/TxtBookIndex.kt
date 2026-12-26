@@ -10,6 +10,7 @@ import java.nio.channels.FileChannel
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
@@ -99,6 +100,8 @@ class TxtBookIndexService(
     private val maxSingleChapterChars: Int = 200_000,
     private val maxLineChars: Int = TxtChapterSplitter.DEFAULT_MAX_LINE_CHARS,
     private val maxChapterReadBytes: Long = 4L * 1024 * 1024,
+    private val maxChapters: Int = DEFAULT_MAX_CHAPTERS,
+    private val maxIndexBytes: Long = DEFAULT_MAX_INDEX_BYTES,
 ) {
     init {
         require(fallbackMinChunkChars in 1..fallbackTargetChunkChars) {
@@ -109,6 +112,12 @@ class TxtBookIndexService(
         }
         require(maxSingleChapterChars >= fallbackMaxChunkChars) {
             "maxSingleChapterChars must be >= fallbackMaxChunkChars"
+        }
+        require(maxChapters > 0) {
+            "maxChapters must be positive"
+        }
+        require(maxIndexBytes in 1L until MAX_LOADABLE_INDEX_BYTES) {
+            "maxIndexBytes must be in 1 until $MAX_LOADABLE_INDEX_BYTES"
         }
     }
 
@@ -131,31 +140,107 @@ class TxtBookIndexService(
         if (maxBytes <= 0L) {
             throw BookValidationException("Upload byte limit must be positive")
         }
-        val storedTxtName = storage.txtFilename(bookId)
-        val storedIdxName = storage.indexFilename(bookId)
+        storage.txtFilename(bookId)
+        storage.indexFilename(bookId)
 
         val rawTemp = storage.streamToTempFile(inputStream, maxBytes, prefix = "txt-raw-")
+        return ingestTxtFromFileInternal(
+            rawTempFile = rawTemp.path,
+            originalFilename = safeOriginalName,
+            maxBytes = maxBytes,
+            bookId = bookId,
+            usedBytes = usedBytes,
+            maxQuotaBytes = maxQuotaBytes,
+            deleteSourceOnFinish = true,
+            knownSizeBytes = rawTemp.sizeBytes,
+            knownSha256 = rawTemp.sha256,
+        )
+    }
+
+    /**
+     * Validates, detects charset, normalizes to UTF-8, indexes chapters, and stores `<bookId>.txt` +
+     * `<bookId>.idx.json` directly from an already-staged [rawTempFile] without creating a duplicate
+     * raw copy on disk.
+     *
+     * When [deleteSourceOnFinish] is `true`, [rawTempFile] is deleted once read or on failure.
+     */
+    fun ingestTxtFromFile(
+        rawTempFile: Path,
+        originalFilename: String,
+        maxBytes: Long = 50L * 1024 * 1024,
+        bookId: String = storage.allocateBookId(),
+        usedBytes: Long = 0L,
+        maxQuotaBytes: Long? = null,
+        deleteSourceOnFinish: Boolean = false,
+    ): LocalTxtIngestResult = ingestTxtFromFileInternal(
+        rawTempFile = rawTempFile,
+        originalFilename = originalFilename,
+        maxBytes = maxBytes,
+        bookId = bookId,
+        usedBytes = usedBytes,
+        maxQuotaBytes = maxQuotaBytes,
+        deleteSourceOnFinish = deleteSourceOnFinish,
+        knownSizeBytes = null,
+        knownSha256 = null,
+    )
+
+    private fun ingestTxtFromFileInternal(
+        rawTempFile: Path,
+        originalFilename: String,
+        maxBytes: Long,
+        bookId: String,
+        usedBytes: Long,
+        maxQuotaBytes: Long?,
+        deleteSourceOnFinish: Boolean,
+        knownSizeBytes: Long?,
+        knownSha256: String?,
+    ): LocalTxtIngestResult {
         var normalizedTemp: Path? = null
         var committedTxt = false
+        var sourceDeleted = false
 
         try {
-            if (rawTemp.sizeBytes <= 0L) {
-                throw BookValidationException("Uploaded TXT file is empty")
+            val safeOriginalName = sanitizeOriginalFilename(originalFilename)
+            if (!safeOriginalName.lowercase().endsWith(".txt")) {
+                throw BookValidationException("Only .txt files are accepted for TXT uploads")
             }
-            if (maxQuotaBytes != null) {
-                storage.checkUserQuota(usedBytes, rawTemp.sizeBytes, maxQuotaBytes)
+            if (maxBytes <= 0L) {
+                throw BookValidationException("Upload byte limit must be positive")
+            }
+            val storedTxtName = storage.txtFilename(bookId)
+            val storedIdxName = storage.indexFilename(bookId)
+
+            if (!Files.isRegularFile(rawTempFile, LinkOption.NOFOLLOW_LINKS)) {
+                throw BookValidationException("Uploaded TXT temp file does not exist or is invalid")
             }
 
-            val detectedCharset = TxtChapterSplitter.detectCharset(rawTemp.path)
+            val rawSizeBytes = knownSizeBytes ?: Files.size(rawTempFile)
+            if (rawSizeBytes <= 0L) {
+                throw BookValidationException("Uploaded TXT file is empty")
+            }
+            if (rawSizeBytes > maxBytes) {
+                throw BookValidationException("Upload exceeds maximum allowed size ($maxBytes bytes)")
+            }
+            if (maxQuotaBytes != null) {
+                storage.checkUserQuota(usedBytes, rawSizeBytes, maxQuotaBytes)
+            }
+
+            val rawSha256 = knownSha256 ?: storage.computeSha256(rawTempFile)
+            val detectedCharset = TxtChapterSplitter.detectCharset(rawTempFile)
             val maxNormalizedBytes = if (maxBytes > Long.MAX_VALUE / 3L) Long.MAX_VALUE else maxBytes * 3L
 
             normalizedTemp = storage.createStagingTempFile("txt-utf8-")
             val buildResult = normalizeAndIndex(
-                rawPath = rawTemp.path,
+                rawPath = rawTempFile,
                 normalizedPath = normalizedTemp,
                 charset = detectedCharset,
                 maxNormalizedBytes = maxNormalizedBytes,
             )
+
+            // Release the staged raw upload as soon as normalization finishes to minimize peak disk usage.
+            if (deleteSourceOnFinish) {
+                sourceDeleted = deleteRegularOrSymlinkQuietly(rawTempFile)
+            }
 
             if (buildResult.totalNonWhitespaceChars == 0L) {
                 throw BookValidationException("Uploaded TXT file contains no readable text")
@@ -169,25 +254,48 @@ class TxtBookIndexService(
                 preambleLines = buildResult.preambleLines,
             )
 
-            val bookIndex = TxtBookIndex(
-                version = TxtBookIndex.INDEX_VERSION,
-                bookId = bookId,
-                storedFilename = storedTxtName,
-                originalFilename = safeOriginalName,
-                detectedCharset = detectedCharset.name(),
-                normalizedCharset = "UTF-8",
-                sha256 = rawTemp.sha256,
-                normalizedSha256 = buildResult.normalizedSha256,
-                originalSizeBytes = rawTemp.sizeBytes,
-                fileSizeBytes = buildResult.normalizedSizeBytes,
-                totalChars = buildResult.totalChars,
-                inferredTitle = inferredTitle,
-                inferredAuthor = inferredAuthor,
-                usedFallbackChunking = buildResult.usedFallbackChunking,
-                chapters = buildResult.chapters,
-            )
+            fun buildIndex(chapters: List<TxtChapterIndexEntry>, usedFallback: Boolean): TxtBookIndex =
+                TxtBookIndex(
+                    version = TxtBookIndex.INDEX_VERSION,
+                    bookId = bookId,
+                    storedFilename = storedTxtName,
+                    originalFilename = safeOriginalName,
+                    detectedCharset = detectedCharset.name(),
+                    normalizedCharset = "UTF-8",
+                    sha256 = rawSha256,
+                    normalizedSha256 = buildResult.normalizedSha256,
+                    originalSizeBytes = rawSizeBytes,
+                    fileSizeBytes = buildResult.normalizedSizeBytes,
+                    totalChars = buildResult.totalChars,
+                    inferredTitle = inferredTitle,
+                    inferredAuthor = inferredAuthor,
+                    usedFallbackChunking = usedFallback,
+                    chapters = chapters,
+                )
 
-            val indexBytes = json.encodeToString(bookIndex).toByteArray(Charsets.UTF_8)
+            var chosenChapters = buildResult.chapters
+            var usedFallback = buildResult.usedFallbackChunking
+            var bookIndex = buildIndex(chosenChapters, usedFallback)
+            var indexBytes = json.encodeToString(bookIndex).toByteArray(Charsets.UTF_8)
+
+            // Guarantee .idx.json stays strictly within maxIndexBytes and maxChapters.
+            if (!usedFallback && (chosenChapters.size > maxChapters || indexBytes.size.toLong() > maxIndexBytes)) {
+                val fallback = buildResult.fallbackChapters
+                    ?: throw BookValidationException(
+                        "TXT chapter index exceeds safety limit (chapters=${chosenChapters.size}/$maxChapters, bytes=${indexBytes.size}/$maxIndexBytes)",
+                    )
+                chosenChapters = fallback
+                usedFallback = true
+                bookIndex = buildIndex(chosenChapters, true)
+                indexBytes = json.encodeToString(bookIndex).toByteArray(Charsets.UTF_8)
+            }
+
+            if (chosenChapters.size > maxChapters || indexBytes.size.toLong() > maxIndexBytes) {
+                throw BookValidationException(
+                    "TXT chapter index exceeds safety limit (chapters=${chosenChapters.size}/$maxChapters, bytes=${indexBytes.size}/$maxIndexBytes)",
+                )
+            }
+
             val finalTxtPath = storage.moveStagedFile(normalizedTemp, storedTxtName)
             normalizedTemp = null
             committedTxt = true
@@ -199,16 +307,16 @@ class TxtBookIndexService(
                 filePath = finalTxtPath,
                 indexFilename = storedIdxName,
                 indexPath = finalIdxPath,
-                sha256 = rawTemp.sha256,
+                sha256 = rawSha256,
                 normalizedSha256 = buildResult.normalizedSha256,
-                originalSizeBytes = rawTemp.sizeBytes,
+                originalSizeBytes = rawSizeBytes,
                 fileSizeBytes = buildResult.normalizedSizeBytes,
                 detectedCharset = detectedCharset.name(),
-                chapterCount = buildResult.chapters.size,
+                chapterCount = chosenChapters.size,
                 totalChars = buildResult.totalChars,
                 inferredTitle = inferredTitle,
                 inferredAuthor = inferredAuthor,
-                usedFallbackChunking = buildResult.usedFallbackChunking,
+                usedFallbackChunking = usedFallback,
             )
         } catch (t: Throwable) {
             if (committedTxt) {
@@ -220,7 +328,9 @@ class TxtBookIndexService(
             }
             throw t
         } finally {
-            Files.deleteIfExists(rawTemp.path)
+            if (deleteSourceOnFinish && !sourceDeleted) {
+                deleteRegularOrSymlinkQuietly(rawTempFile)
+            }
             if (normalizedTemp != null) {
                 Files.deleteIfExists(normalizedTemp)
             }
@@ -278,6 +388,8 @@ class TxtBookIndexService(
             minChars = fallbackMinChunkChars,
             targetChars = fallbackTargetChunkChars,
             maxChars = fallbackMaxChunkChars,
+            maxChunks = maxChapters,
+            maxIndexBytes = maxIndexBytes,
         )
         val preambleLines = mutableListOf<String>()
 
@@ -285,6 +397,8 @@ class TxtBookIndexService(
         var totalChars = 0L
         var totalNonWhitespaceChars = 0L
         var sawHeading = false
+        var headingOverflowed = false
+        var estimatedHeadingIndexBytes = INDEX_ENVELOPE_OVERHEAD_BYTES
         var lineIndex = 0
         val effectiveMaxLineChars = minOf(maxLineChars, fallbackMaxChunkChars).coerceAtLeast(16)
 
@@ -298,20 +412,40 @@ class TxtBookIndexService(
 
         val chapters = mutableListOf<TxtChapterIndexEntry>()
 
+        fun tripHeadingOverflow() {
+            headingOverflowed = true
+            currentChapterTitle = null
+            chapters.clear()
+            if (fallbackBuilder.isOverflowed) {
+                throw BookValidationException(
+                    "TXT chapter index exceeds safety limit (maxChapters=$maxChapters, maxIndexBytes=$maxIndexBytes)",
+                )
+            }
+        }
+
         fun emitChapter(title: String, byteStart: Long, byteEnd: Long, charCount: Long) {
-            if (byteEnd < byteStart) return
-            chapters.add(
-                TxtChapterIndexEntry(
-                    index = chapters.size,
-                    title = title,
-                    byteStart = byteStart,
-                    byteEnd = byteEnd,
-                    charCount = charCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
-                ),
+            if (headingOverflowed || byteEnd < byteStart) return
+            val entry = TxtChapterIndexEntry(
+                index = chapters.size,
+                title = title,
+                byteStart = byteStart,
+                byteEnd = byteEnd,
+                charCount = charCount.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
             )
+            val nextBytes = estimatedHeadingIndexBytes + estimateJsonEntryBytes(entry)
+            if (chapters.size >= maxChapters || nextBytes > maxIndexBytes) {
+                tripHeadingOverflow()
+                return
+            }
+            estimatedHeadingIndexBytes = nextBytes
+            chapters.add(entry)
         }
 
         fun closeCurrentHeadingChapter() {
+            if (headingOverflowed) {
+                currentChapterTitle = null
+                return
+            }
             val activeTitle = currentChapterTitle ?: return
             emitChapter(
                 title = activeTitle,
@@ -367,75 +501,89 @@ class TxtBookIndexService(
                         totalNonWhitespaceChars += lineText.count { !it.isWhitespace() }
                     }
 
-                    // Check chapter headings only on physical line starts
-                    val headingTitle = if (!segment.isContinuation) {
-                        TxtChapterSplitter.matchChapterTitle(lineText)
-                    } else {
-                        null
+                    // Always keep paragraph-boundary fallback chunks ready so an oversized heading index
+                    // can fall back seamlessly in a single streaming pass without re-reading disk.
+                    fallbackBuilder.observeLine(
+                        lineStartByte = lineStartByte,
+                        lineStartChar = lineStartChar,
+                        lineEndByteWithoutNewline = lineEndByteWithoutNewline,
+                        lineEndCharWithoutNewline = lineEndCharWithoutNewline,
+                        isBlank = isBlank,
+                        isContinuation = segment.isContinuation,
+                    )
+                    if (headingOverflowed && fallbackBuilder.isOverflowed) {
+                        throw BookValidationException(
+                            "TXT chapter index exceeds safety limit (maxChapters=$maxChapters, maxIndexBytes=$maxIndexBytes)",
+                        )
                     }
 
-                    if (headingTitle != null) {
-                        if (!sawHeading) {
-                            sawHeading = true
-                            // Save non-blank preamble as 前言
-                            if (headingBuilder.hasNonBlankContent) {
-                                emitChapter(
-                                    title = "前言",
-                                    byteStart = headingBuilder.startByte,
-                                    byteEnd = headingBuilder.lastNonBlankEndByte,
-                                    charCount = headingBuilder.lastNonBlankEndChar - headingBuilder.startChar,
-                                )
-                            }
+                    if (!headingOverflowed) {
+                        // Check chapter headings only on physical line starts
+                        val headingTitle = if (!segment.isContinuation) {
+                            TxtChapterSplitter.matchChapterTitle(lineText)
                         } else {
-                            closeCurrentHeadingChapter()
+                            null
                         }
-                        currentChapterBaseTitle = headingTitle
-                        currentChapterSubPart = 1
-                        currentChapterTitle = headingTitle
-                        currentChapterStartByte = lineStartByte
-                        currentChapterStartChar = lineStartChar
-                        currentChapterLastNonBlankEndByte = lineEndByteWithoutNewline
-                        currentChapterLastNonBlankEndChar = lineEndCharWithoutNewline
-                    } else if (!sawHeading) {
-                        headingBuilder.observeLine(
-                            lineStartByte = lineStartByte,
-                            lineStartChar = lineStartChar,
-                            lineEndByteWithoutNewline = lineEndByteWithoutNewline,
-                            lineEndCharWithoutNewline = lineEndCharWithoutNewline,
-                            isBlank = isBlank,
-                        )
-                        fallbackBuilder.observeLine(
-                            lineStartByte = lineStartByte,
-                            lineStartChar = lineStartChar,
-                            lineEndByteWithoutNewline = lineEndByteWithoutNewline,
-                            lineEndCharWithoutNewline = lineEndCharWithoutNewline,
-                            isBlank = isBlank,
-                            isContinuation = segment.isContinuation,
-                        )
-                    } else {
-                        // Inside an explicit heading chapter; guard against huge single-chapter files
-                        val activeCharsIfAdded = lineEndCharWithoutNewline - currentChapterStartChar
-                        if (!isBlank && activeCharsIfAdded > maxSingleChapterChars && currentChapterLastNonBlankEndByte > currentChapterStartByte) {
-                            // Split current oversized chapter cleanly at the previous line boundary
-                            val firstTitle = if (currentChapterSubPart == 1) {
-                                TxtChapterSplitter.cleanTitle("$currentChapterBaseTitle (1)")
+
+                        if (headingTitle != null) {
+                            if (!sawHeading) {
+                                sawHeading = true
+                                // Save non-blank preamble as 前言
+                                if (headingBuilder.hasNonBlankContent) {
+                                    emitChapter(
+                                        title = "前言",
+                                        byteStart = headingBuilder.startByte,
+                                        byteEnd = headingBuilder.lastNonBlankEndByte,
+                                        charCount = headingBuilder.lastNonBlankEndChar - headingBuilder.startChar,
+                                    )
+                                }
                             } else {
-                                currentChapterTitle!!
+                                closeCurrentHeadingChapter()
                             }
-                            emitChapter(
-                                title = firstTitle,
-                                byteStart = currentChapterStartByte,
-                                byteEnd = currentChapterLastNonBlankEndByte,
-                                charCount = currentChapterLastNonBlankEndChar - currentChapterStartChar,
+                            if (!headingOverflowed) {
+                                currentChapterBaseTitle = headingTitle
+                                currentChapterSubPart = 1
+                                currentChapterTitle = headingTitle
+                                currentChapterStartByte = lineStartByte
+                                currentChapterStartChar = lineStartChar
+                                currentChapterLastNonBlankEndByte = lineEndByteWithoutNewline
+                                currentChapterLastNonBlankEndChar = lineEndCharWithoutNewline
+                            }
+                        } else if (!sawHeading) {
+                            headingBuilder.observeLine(
+                                lineStartByte = lineStartByte,
+                                lineStartChar = lineStartChar,
+                                lineEndByteWithoutNewline = lineEndByteWithoutNewline,
+                                lineEndCharWithoutNewline = lineEndCharWithoutNewline,
+                                isBlank = isBlank,
                             )
-                            currentChapterSubPart++
-                            currentChapterTitle = TxtChapterSplitter.cleanTitle("$currentChapterBaseTitle ($currentChapterSubPart)")
-                            currentChapterStartByte = lineStartByte
-                            currentChapterStartChar = lineStartChar
-                        }
-                        if (!isBlank) {
-                            currentChapterLastNonBlankEndByte = lineEndByteWithoutNewline
-                            currentChapterLastNonBlankEndChar = lineEndCharWithoutNewline
+                        } else {
+                            // Inside an explicit heading chapter; guard against huge single-chapter files
+                            val activeCharsIfAdded = lineEndCharWithoutNewline - currentChapterStartChar
+                            if (!isBlank && activeCharsIfAdded > maxSingleChapterChars && currentChapterLastNonBlankEndByte > currentChapterStartByte) {
+                                // Split current oversized chapter cleanly at the previous line boundary
+                                val firstTitle = if (currentChapterSubPart == 1) {
+                                    TxtChapterSplitter.cleanTitle("$currentChapterBaseTitle (1)")
+                                } else {
+                                    currentChapterTitle!!
+                                }
+                                emitChapter(
+                                    title = firstTitle,
+                                    byteStart = currentChapterStartByte,
+                                    byteEnd = currentChapterLastNonBlankEndByte,
+                                    charCount = currentChapterLastNonBlankEndChar - currentChapterStartChar,
+                                )
+                                if (!headingOverflowed) {
+                                    currentChapterSubPart++
+                                    currentChapterTitle = TxtChapterSplitter.cleanTitle("$currentChapterBaseTitle ($currentChapterSubPart)")
+                                    currentChapterStartByte = lineStartByte
+                                    currentChapterStartChar = lineStartChar
+                                }
+                            }
+                            if (!isBlank && !headingOverflowed) {
+                                currentChapterLastNonBlankEndByte = lineEndByteWithoutNewline
+                                currentChapterLastNonBlankEndChar = lineEndCharWithoutNewline
+                            }
                         }
                     }
 
@@ -445,16 +593,24 @@ class TxtBookIndexService(
             out.flush()
         }
 
-        val finalChapters = if (sawHeading) {
+        val fallbackChapters = fallbackBuilder.finish()
+        if (sawHeading && !headingOverflowed) {
             closeCurrentHeadingChapter()
+        }
+
+        val useHeading = sawHeading && !headingOverflowed
+        val finalChapters = if (useHeading) {
             chapters
         } else {
-            fallbackBuilder.finish()
+            fallbackChapters ?: throw BookValidationException(
+                "TXT chapter index exceeds safety limit (maxChapters=$maxChapters, maxIndexBytes=$maxIndexBytes)",
+            )
         }
 
         return NormalizeBuildResult(
             chapters = finalChapters,
-            usedFallbackChunking = !sawHeading,
+            fallbackChapters = fallbackChapters,
+            usedFallbackChunking = !useHeading,
             normalizedSizeBytes = currentByteOffset,
             normalizedSha256 = digest.digest().toHexLower(),
             totalChars = totalChars,
@@ -499,6 +655,8 @@ class TxtBookIndexService(
         private val minChars: Int,
         private val targetChars: Int,
         private val maxChars: Int,
+        private val maxChunks: Int,
+        private val maxIndexBytes: Long,
     ) {
         private val chunks = mutableListOf<TxtChapterIndexEntry>()
         private var inChunk = false
@@ -506,6 +664,9 @@ class TxtBookIndexService(
         private var startChar = 0L
         private var lastNonBlankEndByte = 0L
         private var lastNonBlankEndChar = 0L
+        private var estimatedBytes = INDEX_ENVELOPE_OVERHEAD_BYTES
+        var isOverflowed: Boolean = false
+            private set
 
         fun observeLine(
             lineStartByte: Long,
@@ -515,6 +676,7 @@ class TxtBookIndexService(
             isBlank: Boolean,
             isContinuation: Boolean,
         ) {
+            if (isOverflowed) return
             if (!inChunk) {
                 if (isBlank) return
                 inChunk = true
@@ -536,6 +698,7 @@ class TxtBookIndexService(
             val candidateLen = lineEndCharWithoutNewline - startChar
             if (candidateLen > maxChars || (currentLen >= targetChars && !isContinuation)) {
                 emitCurrent()
+                if (isOverflowed) return
                 inChunk = true
                 startByte = lineStartByte
                 startChar = lineStartChar
@@ -548,30 +711,38 @@ class TxtBookIndexService(
             lastNonBlankEndChar = lineEndCharWithoutNewline
         }
 
-        fun finish(): List<TxtChapterIndexEntry> {
-            if (inChunk) {
+        fun finish(): List<TxtChapterIndexEntry>? {
+            if (inChunk && !isOverflowed) {
                 emitCurrent()
             }
-            return chunks
+            return if (isOverflowed) null else chunks
         }
 
         private fun emitCurrent() {
             val charCount = (lastNonBlankEndChar - startChar).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-            chunks.add(
-                TxtChapterIndexEntry(
-                    index = chunks.size,
-                    title = "第 ${chunks.size + 1} 节",
-                    byteStart = startByte,
-                    byteEnd = lastNonBlankEndByte,
-                    charCount = charCount,
-                ),
+            val entry = TxtChapterIndexEntry(
+                index = chunks.size,
+                title = "第 ${chunks.size + 1} 节",
+                byteStart = startByte,
+                byteEnd = lastNonBlankEndByte,
+                charCount = charCount,
             )
+            val nextBytes = estimatedBytes + estimateJsonEntryBytes(entry)
+            if (chunks.size >= maxChunks || nextBytes > maxIndexBytes) {
+                isOverflowed = true
+                chunks.clear()
+                inChunk = false
+                return
+            }
+            estimatedBytes = nextBytes
+            chunks.add(entry)
             inChunk = false
         }
     }
 
     private data class NormalizeBuildResult(
         val chapters: List<TxtChapterIndexEntry>,
+        val fallbackChapters: List<TxtChapterIndexEntry>?,
         val usedFallbackChunking: Boolean,
         val normalizedSizeBytes: Long,
         val normalizedSha256: String,
@@ -581,6 +752,10 @@ class TxtBookIndexService(
     )
 
     companion object {
+        const val DEFAULT_MAX_CHAPTERS: Int = 50_000
+        const val MAX_LOADABLE_INDEX_BYTES: Long = 32L * 1024 * 1024
+        const val DEFAULT_MAX_INDEX_BYTES: Long = 16L * 1024 * 1024
+        private const val INDEX_ENVELOPE_OVERHEAD_BYTES: Long = 512L
         private val NEWLINE_BYTE = byteArrayOf('\n'.code.toByte())
         private val json = Json {
             ignoreUnknownKeys = true
@@ -592,12 +767,57 @@ class TxtBookIndexService(
         private val filenameAuthorRegex = Regex("""作者\s*[:：\s]\s*([^\s/\\|_()（）\[\]]{1,40})""")
         private val filenameBookMarkRegex = Regex("""《([^》]{1,80})》""")
 
+        private fun deleteRegularOrSymlinkQuietly(path: Path): Boolean = runCatching {
+            if (Files.isSymbolicLink(path) || Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(path)
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        private fun estimateJsonEntryBytes(entry: TxtChapterIndexEntry): Long {
+            // Fixed syntax: {"index":,"title":"","byteStart":,"byteEnd":,"charCount":},
+            var bytes = 59L +
+                decimalLength(entry.index.toLong()) +
+                decimalLength(entry.byteStart) +
+                decimalLength(entry.byteEnd) +
+                decimalLength(entry.charCount.toLong())
+            val title = entry.title
+            var i = 0
+            while (i < title.length) {
+                val ch = title[i]
+                when {
+                    ch == '"' || ch == '\\' -> bytes += 2L
+                    ch.code < 0x20 -> bytes += 6L
+                    ch.code < 0x80 -> bytes += 1L
+                    ch.code < 0x800 -> bytes += 2L
+                    Character.isHighSurrogate(ch) && i + 1 < title.length && Character.isLowSurrogate(title[i + 1]) -> {
+                        bytes += 4L
+                        i++
+                    }
+                    else -> bytes += 3L
+                }
+                i++
+            }
+            return bytes
+        }
+
+        private fun decimalLength(value: Long): Long {
+            var v = if (value < 0L) -value else value
+            var len = if (value < 0L) 2L else 1L
+            while (v >= 10L) {
+                v /= 10L
+                len++
+            }
+            return len
+        }
+
         fun loadIndex(indexPath: Path): TxtBookIndex {
             if (!Files.isRegularFile(indexPath)) {
                 throw BookValidationException("TXT index file does not exist")
             }
             val size = Files.size(indexPath)
-            if (size <= 0L || size > 32L * 1024 * 1024) {
+            if (size <= 0L || size > MAX_LOADABLE_INDEX_BYTES) {
                 throw BookValidationException("TXT index file size ($size bytes) is invalid")
             }
             return try {

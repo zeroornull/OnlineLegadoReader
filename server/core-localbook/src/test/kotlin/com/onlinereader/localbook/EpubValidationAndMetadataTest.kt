@@ -1,10 +1,14 @@
 package com.onlinereader.localbook
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -491,5 +495,254 @@ class EpubValidationAndMetadataTest {
                 validator.validate("corrupt.epub", corrupt)
             }
         }
+    }
+
+    @Test
+    fun `rejects ZipInputStream vs ZipFile polyglot archives and forged central-directory sizes`() {
+        withTempDir { dir ->
+            val validator = EpubValidator(
+                maxFileBytes = 5 * 1024 * 1024,
+                maxEntries = 10,
+                maxUncompressedBytes = 1024 * 1024,
+                maxCompressionRatio = 40.0,
+                maxSingleEntryBytes = 512 * 1024,
+            )
+            val extractor = EpubMetadataExtractor(validator = validator)
+
+            val validEntries = listOf(
+                "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                "META-INF/container.xml" to defaultContainerXml.toByteArray(Charsets.UTF_8),
+                "OEBPS/ch1.xhtml" to "<html><body>Tiny chapter</body></html>".toByteArray(Charsets.UTF_8),
+            )
+
+            // 1. Extra benign entry present ONLY in central directory (concatenated ZIP polyglot)
+            val extraCdEpub = dir.resolve("polyglot-extra-cd.epub")
+            Files.write(
+                extraCdEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries,
+                    centralEntries = validEntries + ("OEBPS/hidden.xhtml" to "<html>hidden</html>".toByteArray()),
+                ),
+            )
+            // Sanity check the synthetic polyglot actually causes ZipInputStream vs ZipFile divergence
+            assertEquals(3, countZipInputStreamEntries(extraCdEpub))
+            assertEquals(4, countZipFileEntries(extraCdEpub))
+            assertFailsWith<BookValidationException> {
+                validator.validate("polyglot-extra-cd.epub", extraCdEpub)
+            }
+            assertFailsWith<BookValidationException> {
+                extractor.validateAndExtract("polyglot-extra-cd.epub", extraCdEpub)
+            }
+
+            // 2. Identical entry names, hidden Zip Bomb ONLY in central directory
+            val hiddenBombEpub = dir.resolve("polyglot-cd-bomb.epub")
+            Files.write(
+                hiddenBombEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries,
+                    centralEntries = listOf(
+                        "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                        "META-INF/container.xml" to defaultContainerXml.toByteArray(Charsets.UTF_8),
+                        "OEBPS/ch1.xhtml" to ByteArray(400 * 1024),
+                    ),
+                ),
+            )
+            assertEquals(3, countZipInputStreamEntries(hiddenBombEpub))
+            assertEquals(3, countZipFileEntries(hiddenBombEpub))
+            assertFailsWith<BookValidationException> {
+                validator.validate("polyglot-cd-bomb.epub", hiddenBombEpub)
+            }
+            assertFailsWith<BookValidationException> {
+                extractor.validateAndExtract("polyglot-cd-bomb.epub", hiddenBombEpub)
+            }
+
+            // 3. Extra Zip Slip entry hidden in central directory
+            val cdSlipEpub = dir.resolve("polyglot-cd-slip.epub")
+            Files.write(
+                cdSlipEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries,
+                    centralEntries = validEntries + ("../evil.txt" to "pwn".toByteArray()),
+                ),
+            )
+            assertFailsWith<BookValidationException> {
+                extractor.validateAndExtract("polyglot-cd-slip.epub", cdSlipEpub)
+            }
+
+            // 4. Entry present only in local headers (missing from central directory)
+            val onlyLocalEpub = dir.resolve("polyglot-only-local.epub")
+            Files.write(
+                onlyLocalEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries + ("OEBPS/only-local.xhtml" to "local".toByteArray()),
+                    centralEntries = validEntries,
+                ),
+            )
+            assertFailsWith<BookValidationException> {
+                validator.validate("polyglot-only-local.epub", onlyLocalEpub)
+            }
+
+            // 5. Same normalized name set, mismatched raw entry name ('OEBPS/ch1.xhtml' vs 'OEBPS/./ch1.xhtml')
+            val rawMismatchEpub = dir.resolve("polyglot-raw-mismatch.epub")
+            Files.write(
+                rawMismatchEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries,
+                    centralEntries = listOf(
+                        "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                        "META-INF/container.xml" to defaultContainerXml.toByteArray(Charsets.UTF_8),
+                        "OEBPS/./ch1.xhtml" to "<html><body>Tiny chapter</body></html>".toByteArray(Charsets.UTF_8),
+                    ),
+                ),
+            )
+            assertFailsWith<BookValidationException> {
+                validator.validate("polyglot-raw-mismatch.epub", rawMismatchEpub)
+            }
+
+            // 6. Same entry names, same total size cap, forged central-directory uncompressed size header (claims 10 bytes)
+            val forgedSizeEpub = dir.resolve("forged-cd-size.epub")
+            val oversizedStored = ByteArray(600 * 1024) { (it * 31 + 7).toByte() }
+            createZip(
+                forgedSizeEpub,
+                listOf(
+                    "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                    "META-INF/container.xml" to defaultContainerXml.toByteArray(Charsets.UTF_8),
+                    "OEBPS/big.bin" to oversizedStored,
+                ),
+                compressionLevel = Deflater.NO_COMPRESSION,
+            )
+            val forgedBytes = forgeCentralDirectoryEntrySize(forgedSizeEpub, "OEBPS/big.bin", fakeUncompressedSize = 10)
+            Files.write(forgedSizeEpub, forgedBytes)
+            assertFailsWith<BookValidationException> {
+                validator.validate("forged-cd-size.epub", forgedSizeEpub)
+            }
+
+            // 7. Identical entry names, mismatched decompressed size between LFH and CDH
+            val sizeMismatchEpub = dir.resolve("polyglot-size-mismatch.epub")
+            Files.write(
+                sizeMismatchEpub,
+                buildConcatenatedPolyglotZip(
+                    localEntries = validEntries,
+                    centralEntries = listOf(
+                        "mimetype" to "application/epub+zip".toByteArray(Charsets.US_ASCII),
+                        "META-INF/container.xml" to defaultContainerXml.toByteArray(Charsets.UTF_8),
+                        "OEBPS/ch1.xhtml" to "<html><body>Different length chapter content</body></html>".toByteArray(Charsets.UTF_8),
+                    ),
+                ),
+            )
+            assertFailsWith<BookValidationException> {
+                validator.validate("polyglot-size-mismatch.epub", sizeMismatchEpub)
+            }
+        }
+    }
+
+    private fun countZipInputStreamEntries(zipPath: Path): Int {
+        var count = 0
+        ZipInputStream(Files.newInputStream(zipPath)).use { zis ->
+            while (zis.nextEntry != null) {
+                count++
+                zis.closeEntry()
+            }
+        }
+        return count
+    }
+
+    private fun countZipFileEntries(zipPath: Path): Int = ZipFile(zipPath.toFile()).use { zip ->
+        var count = 0
+        val e = zip.entries()
+        while (e.hasMoreElements()) {
+            e.nextElement()
+            count++
+        }
+        count
+    }
+
+    private fun buildZipBytes(
+        entries: List<Pair<String, ByteArray>>,
+        compressionLevel: Int = Deflater.DEFAULT_COMPRESSION,
+    ): ByteArray {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            zos.setLevel(compressionLevel)
+            for ((name, bytes) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    /**
+     * Concatenates two valid ZIPs (`localZip + shiftedCentralZip`) so that:
+     * - Byte offset 0 begins with `localZip`'s `PK\x03\x04` headers (seen by `ZipInputStream`).
+     * - The trailing EOCD points to `shiftedCentralZip`'s central directory (seen by `ZipFile` / `foliate-js`).
+     */
+    private fun buildConcatenatedPolyglotZip(
+        localEntries: List<Pair<String, ByteArray>>,
+        centralEntries: List<Pair<String, ByteArray>>,
+    ): ByteArray {
+        val zipA = buildZipBytes(localEntries)
+        val zipB = buildZipBytes(centralEntries)
+        val shift = zipA.size
+
+        val patchedB = zipB.copyOf()
+        val buf = ByteBuffer.wrap(patchedB).order(ByteOrder.LITTLE_ENDIAN)
+        val eocdOffset = findEocdOffset(patchedB)
+        val cdOffset = buf.getInt(eocdOffset + 16)
+        val cdEntryCount = buf.getShort(eocdOffset + 10).toInt() and 0xFFFF
+
+        // Shift every central-directory entry's relative local header offset by zipA.size
+        var pos = cdOffset
+        repeat(cdEntryCount) {
+            check(buf.getInt(pos) == 0x02014B50) { "Invalid CDH signature at $pos" }
+            val relOffset = buf.getInt(pos + 42)
+            buf.putInt(pos + 42, relOffset + shift)
+            val nameLen = buf.getShort(pos + 28).toInt() and 0xFFFF
+            val extraLen = buf.getShort(pos + 30).toInt() and 0xFFFF
+            val commentLen = buf.getShort(pos + 32).toInt() and 0xFFFF
+            pos += 46 + nameLen + extraLen + commentLen
+        }
+        // Shift EOCD central directory offset by zipA.size
+        buf.putInt(eocdOffset + 16, cdOffset + shift)
+        return zipA + patchedB
+    }
+
+    private fun forgeCentralDirectoryEntrySize(zipPath: Path, targetName: String, fakeUncompressedSize: Int): ByteArray {
+        val data = Files.readAllBytes(zipPath)
+        val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val eocdOffset = findEocdOffset(data)
+        val cdOffset = buf.getInt(eocdOffset + 16)
+        val cdEntryCount = buf.getShort(eocdOffset + 10).toInt() and 0xFFFF
+
+        var pos = cdOffset
+        var patched = false
+        repeat(cdEntryCount) {
+            check(buf.getInt(pos) == 0x02014B50) { "Invalid CDH signature at $pos" }
+            val nameLen = buf.getShort(pos + 28).toInt() and 0xFFFF
+            val extraLen = buf.getShort(pos + 30).toInt() and 0xFFFF
+            val commentLen = buf.getShort(pos + 32).toInt() and 0xFFFF
+            val name = String(data, pos + 46, nameLen, Charsets.UTF_8)
+            if (name == targetName) {
+                buf.putInt(pos + 24, fakeUncompressedSize)
+                patched = true
+            }
+            pos += 46 + nameLen + extraLen + commentLen
+        }
+        check(patched) { "Entry $targetName not found in central directory" }
+        return data
+    }
+
+    private fun findEocdOffset(data: ByteArray): Int {
+        for (i in data.size - 22 downTo 0) {
+            if (data[i] == 0x50.toByte() &&
+                data[i + 1] == 0x4B.toByte() &&
+                data[i + 2] == 0x05.toByte() &&
+                data[i + 3] == 0x06.toByte()
+            ) {
+                return i
+            }
+        }
+        error("EOCD not found")
     }
 }

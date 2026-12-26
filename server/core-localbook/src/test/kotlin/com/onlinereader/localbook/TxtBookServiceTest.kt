@@ -358,4 +358,200 @@ class TxtBookServiceTest {
             }
         }
     }
+
+    @Test
+    fun `ingestTxtFromFile avoids duplicate raw temp copy and honors deleteSourceOnFinish`() {
+        withStorage { tempDir, storage, service ->
+            val tmpDir = storage.rootPath().resolve(".tmp")
+            val novel = "第一章 起点\n微风吹过山坡。\n第二章 远行\n夕阳洒在溪水上。"
+            val bytes = novel.toByteArray(Charsets.UTF_8)
+
+            // 1. deleteSourceOnFinish = false keeps source file intact
+            val stagedKeep = storage.createStagingTempFile("upload-")
+            Files.write(stagedKeep, bytes)
+            val keepResult = service.ingestTxtFromFile(
+                rawTempFile = stagedKeep,
+                originalFilename = "keep.txt",
+                maxBytes = 1024 * 1024,
+                bookId = storage.allocateBookId(),
+                usedBytes = 0L,
+                maxQuotaBytes = 1024 * 1024,
+                deleteSourceOnFinish = false,
+            )
+            assertTrue(Files.exists(stagedKeep), "source temp file should be retained when deleteSourceOnFinish=false")
+            assertEquals(sha256(bytes), keepResult.sha256)
+            assertEquals(2, keepResult.chapterCount)
+            assertEquals("第一章 起点\n微风吹过山坡。", service.readChapter(keepResult.bookId, 0).content)
+            assertTrue(
+                Files.list(tmpDir).use { stream ->
+                    stream.noneMatch { it.fileName.toString().startsWith("txt-raw-") }
+                },
+                "ingestTxtFromFile must not create a duplicate txt-raw-*.tmp copy",
+            )
+            Files.deleteIfExists(stagedKeep)
+            assertEquals(0L, Files.list(tmpDir).use { it.count() })
+
+            // 2. deleteSourceOnFinish = true deletes source on success
+            val stagedDelete = storage.createStagingTempFile("upload-")
+            Files.write(stagedDelete, bytes)
+            val delResult = service.ingestTxtFromFile(
+                rawTempFile = stagedDelete,
+                originalFilename = "delete.txt",
+                maxBytes = 1024 * 1024,
+                bookId = storage.allocateBookId(),
+                usedBytes = 0L,
+                maxQuotaBytes = 1024 * 1024,
+                deleteSourceOnFinish = true,
+            )
+            assertFalse(Files.exists(stagedDelete), "source temp file should be deleted when deleteSourceOnFinish=true")
+            assertEquals(0L, Files.list(tmpDir).use { it.count() })
+            assertEquals("第二章 远行\n夕阳洒在溪水上。", service.readChapter(delResult.bookId, 1).content)
+
+            // 3. deleteSourceOnFinish = true deletes source on validation/quota errors
+            val stagedOverQuota = storage.createStagingTempFile("upload-")
+            Files.write(stagedOverQuota, bytes)
+            assertFailsWith<QuotaExceededException> {
+                service.ingestTxtFromFile(
+                    rawTempFile = stagedOverQuota,
+                    originalFilename = "quota.txt",
+                    maxBytes = 1024 * 1024,
+                    usedBytes = 50,
+                    maxQuotaBytes = 60,
+                    deleteSourceOnFinish = true,
+                )
+            }
+            assertFalse(Files.exists(stagedOverQuota))
+            assertEquals(0L, Files.list(tmpDir).use { it.count() })
+
+            val stagedOversized = storage.createStagingTempFile("upload-")
+            Files.write(stagedOversized, bytes)
+            assertFailsWith<BookValidationException> {
+                service.ingestTxtFromFile(
+                    rawTempFile = stagedOversized,
+                    originalFilename = "big.txt",
+                    maxBytes = 8,
+                    deleteSourceOnFinish = true,
+                )
+            }
+            assertFalse(Files.exists(stagedOversized))
+
+            // 4. Rejects non-existent path and symlink (best-effort on Windows)
+            assertFailsWith<BookValidationException> {
+                service.ingestTxtFromFile(
+                    rawTempFile = tempDir.resolve("does-not-exist.txt"),
+                    originalFilename = "missing.txt",
+                    maxBytes = 1024,
+                    deleteSourceOnFinish = true,
+                )
+            }
+            val outsideFile = tempDir.resolve("outside.txt")
+            Files.write(outsideFile, bytes)
+            val linkPath = tmpDir.resolve("link-upload.tmp")
+            val symlinkCreated = try {
+                Files.createSymbolicLink(linkPath, outsideFile)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (symlinkCreated) {
+                assertFailsWith<BookValidationException> {
+                    service.ingestTxtFromFile(
+                        rawTempFile = linkPath,
+                        originalFilename = "symlink.txt",
+                        maxBytes = 1024 * 1024,
+                        deleteSourceOnFinish = true,
+                    )
+                }
+                assertTrue(Files.exists(outsideFile), "must never delete symlink target")
+                assertFalse(Files.exists(linkPath))
+            }
+        }
+    }
+
+    @Test
+    fun `falls back cleanly when TXT exceeds maxChapters or maxIndexBytes and rejects impossible caps`() {
+        withStorage { _, storage, _ ->
+            // 1. Validate constructor rejects maxIndexBytes >= loadIndex read cap (32 MB) and non-positive maxChapters
+            assertFailsWith<IllegalArgumentException> {
+                TxtBookIndexService(storage = storage, maxChapters = 0)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                TxtBookIndexService(storage = storage, maxIndexBytes = TxtBookIndexService.MAX_LOADABLE_INDEX_BYTES)
+            }
+
+            // 2. Spammy 1-line headings exceeding maxChapters fall back to paragraph-boundary chunking
+            val spamLines = buildString {
+                repeat(200) { idx ->
+                    appendLine("第${idx + 1}章 短标题")
+                }
+            }
+            val spamBytes = spamLines.toByteArray(Charsets.UTF_8)
+            val chapterCappedSvc = TxtBookIndexService(
+                storage = storage,
+                maxChapters = 25,
+                maxIndexBytes = 1024L * 1024L,
+            )
+            val capResult = chapterCappedSvc.ingestTxt(ByteArrayInputStream(spamBytes), "spam-chapters.txt", 5 * 1024 * 1024)
+            assertTrue(capResult.usedFallbackChunking, "expected fallback chunking when headings exceed maxChapters")
+            assertTrue(capResult.chapterCount in 1..25)
+            assertTrue(Files.size(capResult.indexPath) <= 1024L * 1024L)
+            val loadedCapIndex = chapterCappedSvc.loadIndex(capResult.indexPath)
+            assertTrue(loadedCapIndex.usedFallbackChunking)
+            val firstChunk = chapterCappedSvc.readChapter(capResult.bookId, 0)
+            assertTrue(firstChunk.content.contains("第1章 短标题"))
+            assertTrue(firstChunk.content.contains("第200章 短标题"))
+
+            // 3. Headings fit maxChapters, but serialized .idx.json exceeds maxIndexBytes -> falls back cleanly
+            val longTitleSpam = buildString {
+                repeat(30) { idx ->
+                    appendLine("第${idx + 1}章 " + "长".repeat(40))
+                }
+            }
+            val sizeCappedSvc = TxtBookIndexService(
+                storage = storage,
+                maxChapters = 1_000,
+                maxIndexBytes = 1_500L,
+            )
+            val sizeResult = sizeCappedSvc.ingestTxt(
+                ByteArrayInputStream(longTitleSpam.toByteArray(Charsets.UTF_8)),
+                "spam-index-bytes.txt",
+                5 * 1024 * 1024,
+            )
+            assertTrue(sizeResult.usedFallbackChunking, "expected fallback chunking when headings exceed maxIndexBytes")
+            assertTrue(Files.size(sizeResult.indexPath) <= 1_500L)
+            val loadedSizeIndex = sizeCappedSvc.loadIndex(sizeResult.indexPath)
+            assertTrue(loadedSizeIndex.usedFallbackChunking)
+            assertTrue(sizeCappedSvc.readChapter(sizeResult.bookId, 0).content.contains("第1章"))
+
+            // 4. Default maxChapters (50_000) tripped by 55_000 1-line headings -> fallback keeps .idx.json tiny and readable
+            val hugeSpam = buildString {
+                repeat(55_000) { idx ->
+                    appendLine("第${idx + 1}章")
+                }
+            }.toByteArray(Charsets.UTF_8)
+            val defaultSvc = TxtBookIndexService(storage = storage)
+            val hugeResult = defaultSvc.ingestTxt(ByteArrayInputStream(hugeSpam), "55k-headings.txt", 10 * 1024 * 1024)
+            assertTrue(hugeResult.usedFallbackChunking)
+            assertTrue(hugeResult.chapterCount <= TxtBookIndexService.DEFAULT_MAX_CHAPTERS)
+            assertTrue(Files.size(hugeResult.indexPath) <= TxtBookIndexService.DEFAULT_MAX_INDEX_BYTES)
+            val lastChunk = defaultSvc.readChapter(hugeResult.bookId, hugeResult.chapterCount - 1)
+            assertTrue(lastChunk.content.contains("第55000章"))
+
+            // 5. Impossible cap where even fallback chunking cannot fit -> throws BookValidationException with no leaks
+            val impossibleSvc = TxtBookIndexService(
+                storage = storage,
+                fallbackMinChunkChars = 100,
+                fallbackTargetChunkChars = 120,
+                fallbackMaxChunkChars = 150,
+                maxChapters = 2,
+                maxIndexBytes = 1024L * 1024L,
+            )
+            val tmpDir = storage.rootPath().resolve(".tmp")
+            val manyChars = "普通正文句子。".repeat(200).toByteArray(Charsets.UTF_8)
+            assertFailsWith<BookValidationException> {
+                impossibleSvc.ingestTxt(ByteArrayInputStream(manyChars), "impossible.txt", 5 * 1024 * 1024)
+            }
+            assertEquals(0L, Files.list(tmpDir).use { it.count() })
+        }
+    }
 }
