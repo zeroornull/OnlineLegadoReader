@@ -1,10 +1,17 @@
 package com.onlinereader.cache
 
+import com.github.luben.zstd.Zstd
 import java.nio.file.Files
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class TwoTierChapterCacheTest {
     @Test
@@ -14,7 +21,7 @@ class TwoTierChapterCacheTest {
             val l2 = FileL2ChapterStore(dir)
             val cacheA = TwoTierChapterCache(l2)
             val chapter = CachedChapter(
-                cacheKey = "public:book1:ch1",
+                cacheKey = ChapterCacheKey.publicChapterKey("src1", "book1", "https://example.com/ch/1"),
                 title = "第一章 初见",
                 content = "这是一段用于测试 Zstd 压缩和二级缓存的章节正文。\n".repeat(40),
                 fetchedAt = 1_700_000_000_000L,
@@ -26,9 +33,194 @@ class TwoTierChapterCacheTest {
             val restored = cacheB.get(chapter.cacheKey)
             assertNotNull(restored)
             assertEquals(chapter, restored)
+            assertTrue(cacheB.contains(chapter.cacheKey))
+
+            // Verify zero stray .tmp files and two-level SHA-256 sharded path strictly inside root
+            val allFiles = Files.walk(dir).use { s -> s.filter { Files.isRegularFile(it) }.toList() }
+            assertEquals(1, allFiles.size)
+            assertTrue(allFiles.single().fileName.toString().endsWith(".zst"))
+            assertTrue(allFiles.single().normalize().startsWith(dir.toAbsolutePath().normalize()))
 
             cacheB.invalidate(chapter.cacheKey)
             assertNull(cacheB.get(chapter.cacheKey))
+            assertFalse(cacheB.contains(chapter.cacheKey))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `isolates PUBLIC and PRIVATE cache keys across users and blocks delimiter injection`() {
+        val dir = Files.createTempDirectory("online-reader-scope-test")
+        try {
+            val l2 = FileL2ChapterStore(dir)
+            val cache = TwoTierChapterCache(l2)
+
+            val pubKey = ChapterCacheKey.publicChapterKey("s1", "b1", "/ch/1")
+            val u1Key = ChapterCacheKey.privateChapterKey("user1", "s1", "b1", "/ch/1")
+            val u2Key = ChapterCacheKey.privateChapterKey("user2", "s1", "b1", "/ch/1")
+
+            assertEquals(CacheScope.PUBLIC, ChapterCacheKey.scopeOf(pubKey))
+            assertEquals(CacheScope.PRIVATE, ChapterCacheKey.scopeOf(u1Key))
+            assertNotEquals(pubKey, u1Key)
+            assertNotEquals(u1Key, u2Key)
+
+            // PRIVATE without userId must fail
+            assertFailsWith<IllegalArgumentException> {
+                ChapterCacheKey.chapterKey(CacheScope.PRIVATE, "s1", "b1", "/ch/1", userId = null)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                ChapterCacheKey.tocKey(CacheScope.PRIVATE, "s1", "b1", userId = "  ")
+            }
+
+            // Delimiter-injection cannot collide across field boundaries
+            val kA = ChapterCacheKey.privateChapterKey("u1|s=2", "x", "b", "/c")
+            val kB = ChapterCacheKey.privateChapterKey("u1", "s=2|x", "b", "/c")
+            assertNotEquals(kA, kB)
+
+            // Path-traversal strings are safely hashed inside root
+            val traversalKey = ChapterCacheKey.publicChapterKey("../../etc", "../passwd", "../../secret")
+            val resolved = l2.pathFor(traversalKey)
+            assertTrue(resolved.startsWith(dir.toAbsolutePath().normalize()))
+
+            cache.put(CachedChapter(pubKey, "Public", "public-body", 1_000L))
+            cache.put(CachedChapter(u1Key, "U1", "user1-secret", 1_000L))
+            cache.put(CachedChapter(u2Key, "U2", "user2-secret", 1_000L))
+
+            assertEquals("public-body", cache.get(pubKey)?.content)
+            assertEquals("user1-secret", cache.get(u1Key)?.content)
+            assertEquals("user2-secret", cache.get(u2Key)?.content)
+
+            cache.invalidate(u1Key)
+            assertNull(cache.get(u1Key))
+            assertEquals("public-body", cache.get(pubKey)?.content)
+            assertEquals("user2-secret", cache.get(u2Key)?.content)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `stores TOC metadata separately from chapters and rejects raw HTML documents`() {
+        val dir = Files.createTempDirectory("online-reader-toc-test")
+        try {
+            val l2 = FileL2ChapterStore(dir)
+            val cache = TwoTierChapterCache(l2)
+
+            val tocKey = ChapterCacheKey.publicTocKey("src1", "book1")
+            val toc = CachedToc(
+                cacheKey = tocKey,
+                bookKey = "book1",
+                sourceId = "src1",
+                title = "示例书籍",
+                author = "测试作者",
+                intro = "纯文本简介",
+                chapters = listOf(
+                    CachedTocEntry(0, "第一卷", "", isVolume = true),
+                    CachedTocEntry(1, "第一章", "https://example.com/1"),
+                    CachedTocEntry(2, "第二章", "https://example.com/2"),
+                ),
+                fetchedAt = 1_700_000_000_000L,
+            )
+            cache.putToc(toc)
+            assertTrue(cache.contains(tocKey))
+
+            val coldCache = TwoTierChapterCache(l2)
+            assertEquals(toc, coldCache.getToc(tocKey))
+            coldCache.invalidateToc(tocKey)
+            assertNull(coldCache.getToc(tocKey))
+
+            // Reject raw HTML pages
+            val chKey = ChapterCacheKey.publicChapterKey("src1", "book1", "/ch/raw")
+            assertFailsWith<IllegalArgumentException> {
+                cache.put(
+                    CachedChapter(
+                        cacheKey = chKey,
+                        title = "Bad",
+                        content = "<!DOCTYPE html><html><body><p>raw</p></body></html>",
+                        fetchedAt = 1_000L,
+                    ),
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                cache.putToc(toc.copy(intro = "<html><script>alert(1)</script></html>"))
+            }
+            // Normal angle-bracket dialogue in novels stays allowed
+            val dialogue = CachedChapter(chKey, "Dialogue", "【系统提示】<<<警告：能量过载>>>", 1_000L)
+            cache.put(dialogue)
+            assertEquals(dialogue, cache.get(chKey))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `enforces entry size cap, decompression cap, TTL sweep, and max-bytes eviction`() {
+        val dir = Files.createTempDirectory("online-reader-evict-test")
+        try {
+            val clock = AtomicLong(1_000L)
+            val l2 = FileL2ChapterStore(dir, maxEntryBytes = 1024, clockMs = { clock.get() })
+            val cache = TwoTierChapterCache(
+                l2 = l2,
+                l2Ttl = Duration.ofSeconds(10),
+                maxUncompressedBytes = 4096,
+                clockMs = { clock.get() },
+            )
+
+            // Reject oversized compressed L2 write
+            assertFailsWith<IllegalArgumentException> {
+                l2.put("too-big", ByteArray(1025) { 1 })
+            }
+
+            // Reject oversized Zstd frame on read (decompression bomb protection)
+            val bombRaw = ByteArray(5000) { 'Z'.code.toByte() }
+            val bombCompressed = Zstd.compress(bombRaw, 3)
+            assertTrue(bombCompressed.size < 1024)
+            l2.put("bomb-key", bombCompressed)
+            assertNull(cache.get("bomb-key"))
+            l2.delete("bomb-key")
+
+            val k1 = ChapterCacheKey.publicChapterKey("s", "b", "/1")
+            val k2 = ChapterCacheKey.publicChapterKey("s", "b", "/2")
+            val k3 = ChapterCacheKey.publicChapterKey("s", "b", "/3")
+
+            clock.set(1_000L)
+            cache.put(CachedChapter(k1, "1", "a".repeat(200) + "1", clock.get()))
+
+            clock.set(5_000L)
+            cache.put(CachedChapter(k2, "2", "b".repeat(200) + "2", clock.get()))
+
+            clock.set(8_000L)
+            cache.put(CachedChapter(k3, "3", "c".repeat(200) + "3", clock.get()))
+            assertEquals(3, l2.entryCount())
+
+            // At t=12_000ms: k1 (age 11s) is expired by 10s TTL; k2 (7s) and k3 (4s) stay
+            clock.set(12_000L)
+            val expiredDeleted = cache.evictExpired(Duration.ofSeconds(10), nowMs = clock.get())
+            assertEquals(1, expiredDeleted)
+            assertFalse(l2.exists(k1))
+            assertTrue(l2.exists(k2))
+            assertTrue(l2.exists(k3))
+
+            // Read-time TTL check on TOC and chapter
+            val tocKey = ChapterCacheKey.publicTocKey("s", "b")
+            cache.putToc(CachedToc(tocKey, "b", "s", chapters = listOf(CachedTocEntry(0, "1", "/1")), fetchedAt = 1_000L))
+            assertFalse(cache.contains(tocKey))
+
+            // Trim L2 down to fit only 1 of the remaining 2 chapters -> oldest (k2) evicted first
+            val k3Size = l2.get(k3)!!.size.toLong()
+            val stats = cache.trimL2ToMaxBytes(k3Size)
+            assertEquals(1, stats.deletedEntries)
+            assertEquals(1, stats.remainingEntries)
+            assertFalse(l2.exists(k2))
+            assertTrue(l2.exists(k3))
+
+            // Trim to 0 removes everything and prunes empty shard dirs
+            cache.trimL2ToMaxBytes(0L)
+            assertEquals(0, l2.entryCount())
+            assertEquals(0L, l2.totalBytes())
+            val remainingDirs = Files.list(dir).use { it.toList() }
+            assertTrue(remainingDirs.isEmpty())
         } finally {
             dir.toFile().deleteRecursively()
         }
