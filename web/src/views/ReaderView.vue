@@ -11,13 +11,15 @@ import {
 import EpubReaderPane from '../components/EpubReaderPane.vue'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet.vue'
 import StatusBanner from '../components/StatusBanner.vue'
+import SwitchSourceModal from '../components/SwitchSourceModal.vue'
 import VirtualTocDrawer, { type TocDrawerItem } from '../components/VirtualTocDrawer.vue'
 import type { FlattenedTocEntry, FoliateRelocateDetail } from '../reader/foliateAdapter'
 import { chapterCache } from '../services/chapterCache'
 import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderPrefsStore } from '../stores/readerPrefs'
-import { formatDateTime, splitParagraphs } from '../utils/format'
+import type { SwitchCandidateDto } from '../api/types'
+import { formatDateTime, splitParagraphs, stripLeadingDuplicateHeading } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -40,12 +42,17 @@ const chromeVisible = ref(true)
 const tocOpen = ref(false)
 const settingsOpen = ref(false)
 const bookmarksOpen = ref(false)
+const switchSourceOpen = ref(false)
+const currentSourceId = ref<number | null>(null)
 
 // Text reader state (LOCAL_TXT & ONLINE)
 const chapters = ref<ChapterMetaDto[]>([])
 const currentChapterIdx = ref(0)
 const chapterTitle = ref('')
 const paragraphs = ref<string[]>([])
+const displayParagraphs = computed(() =>
+  stripLeadingDuplicateHeading(chapterTitle.value, paragraphs.value),
+)
 const servedFromCache = ref(false)
 const optionalNotice = ref('')
 
@@ -437,7 +444,7 @@ async function toggleBookmark() {
     } else {
       const excerpt = isEpub.value
         ? `EPUB 进度 ${epubPct.value.toFixed(1)}%`
-        : (paragraphs.value[0] ?? chapterTitle.value).slice(0, 80)
+        : (displayParagraphs.value[0] ?? chapterTitle.value).slice(0, 80)
       const created = await api.createBookmark(bookId.value, {
         chapterIdx: currentChapterIdx.value,
         locator: currentLocator.value,
@@ -479,9 +486,22 @@ function jumpToBookmark(bm: BookmarkDto) {
 
 // ---------- Keyboard Shortcuts ----------
 function handleKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    if (switchSourceOpen.value || bookmarksOpen.value || tocOpen.value || settingsOpen.value) {
+      ev.preventDefault()
+      switchSourceOpen.value = false
+      bookmarksOpen.value = false
+      tocOpen.value = false
+      settingsOpen.value = false
+      return
+    }
+    chromeVisible.value = true
+    return
+  }
+
   const target = ev.target as HTMLElement | null
   if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
-  if (tocOpen.value || settingsOpen.value || bookmarksOpen.value) return
+  if (switchSourceOpen.value || tocOpen.value || settingsOpen.value || bookmarksOpen.value) return
 
   if (ev.key === 'ArrowRight' || ev.key === 'PageDown') {
     ev.preventDefault()
@@ -501,8 +521,34 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if (ev.key === 'b' || ev.key === 'B') {
     ev.preventDefault()
     void toggleBookmark()
-  } else if (ev.key === 'Escape') {
-    chromeVisible.value = true
+  }
+}
+
+async function handleSourceSwitched(candidate: SwitchCandidateDto) {
+  switchSourceOpen.value = false
+  const prevChapterIdx = currentChapterIdx.value
+  currentSourceId.value = candidate.sourceId
+  if (auth.user?.id !== undefined) {
+    await chapterCache.deleteBook(auth.user.id, bookKey.value)
+  }
+  loading.value = true
+  error.value = ''
+  optionalNotice.value = ''
+  try {
+    const list = await api.listBookChapters(bookId.value)
+    chapters.value = list
+    if (list.length === 0) {
+      chapterTitle.value = bookTitle.value || '在线书籍'
+      paragraphs.value = ['换源成功，但新书源未返回章节目录。']
+      return
+    }
+    const targetIdx = Math.min(Math.max(0, prevChapterIdx), list.length - 1)
+    await loadTextChapter(targetIdx)
+    syncHint.value = `已切换至「${candidate.sourceName}」`
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '换源后加载目录失败'
+  } finally {
+    loading.value = false
   }
 }
 
@@ -544,6 +590,7 @@ async function initReader() {
   if (shelfItem) {
     if (!route.query.type) resolvedType.value = shelfItem.type
     if (!bookTitle.value) bookTitle.value = shelfItem.name
+    currentSourceId.value = shelfItem.sourceId ?? null
     epubInitialCfi.value = shelfItem.progressCfi
     epubCfi.value = shelfItem.progressCfi
     epubPct.value = shelfItem.progressPct
@@ -591,7 +638,12 @@ async function initReader() {
       if (isOptionalEndpointError(err)) return null
       throw err
     })
-    if (detail && !bookTitle.value) bookTitle.value = detail.name
+    if (detail) {
+      if (!bookTitle.value) bookTitle.value = detail.name
+      if (detail.sourceId !== undefined && detail.sourceId !== null) {
+        currentSourceId.value = detail.sourceId
+      }
+    }
 
     const list = await api.listBookChapters(bookId.value)
     chapters.value = list
@@ -700,6 +752,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="row" style="gap: 6px; flex-wrap: nowrap">
           <button
+            v-if="resolvedType === 'ONLINE'"
+            type="button"
+            class="reader-icon-btn"
+            title="一键换源"
+            @click="switchSourceOpen = true"
+          >
+            换源
+          </button>
+          <button
             type="button"
             class="reader-icon-btn"
             :class="{ active: Boolean(currentBookmark) }"
@@ -774,7 +835,7 @@ onBeforeUnmount(() => {
           :style="pagedColumnStyle"
         >
           <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
-          <p v-for="(para, i) in paragraphs" :key="i" class="reader-paragraph">{{ para }}</p>
+          <p v-for="(para, i) in displayParagraphs" :key="i" class="reader-paragraph">{{ para }}</p>
         </article>
 
         <!-- Left / Center / Right tap zones -->
@@ -821,7 +882,7 @@ onBeforeUnmount(() => {
         </div>
         <article v-else class="reader-article">
           <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
-          <p v-for="(para, i) in paragraphs" :key="i" class="reader-paragraph">{{ para }}</p>
+          <p v-for="(para, i) in displayParagraphs" :key="i" class="reader-paragraph">{{ para }}</p>
 
           <div v-if="chapters.length > 0" class="reader-chapter-nav" @click.stop>
             <button
@@ -897,6 +958,16 @@ onBeforeUnmount(() => {
 
     <!-- Typography & Theme Settings Sheet -->
     <ReaderSettingsSheet :open="settingsOpen" :is-epub="isEpub" @close="settingsOpen = false" />
+
+    <!-- Switch Source Modal (Online books) -->
+    <SwitchSourceModal
+      :open="switchSourceOpen"
+      :book-id="bookId"
+      :book-title="bookTitle"
+      :current-source-id="currentSourceId"
+      @close="switchSourceOpen = false"
+      @switched="handleSourceSwitched"
+    />
 
     <!-- Bookmarks Drawer -->
     <Teleport to="body">

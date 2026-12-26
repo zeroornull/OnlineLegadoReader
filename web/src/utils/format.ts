@@ -42,6 +42,55 @@ export function splitParagraphs(content: string): string[] {
 }
 
 /**
+ * Normalizes whitespace (including full-width spaces and NBSP) for heading comparison.
+ */
+export function normalizeHeadingText(text: string): string {
+  return text.replace(/[\s\u3000\u00a0]+/g, ' ').trim()
+}
+
+/**
+ * Drops the first non-empty paragraph when it duplicates the chapter title verbatim
+ * (after whitespace normalization). Belt-and-suspenders companion to backend trimming.
+ */
+export function stripLeadingDuplicateHeading(
+  chapterTitle: string,
+  paragraphs: ReadonlyArray<string>,
+): string[] {
+  const normalizedTitle = normalizeHeadingText(chapterTitle)
+  if (!normalizedTitle || paragraphs.length === 0) {
+    return [...paragraphs]
+  }
+  const firstNonEmptyIdx = paragraphs.findIndex((p) => normalizeHeadingText(p).length > 0)
+  if (firstNonEmptyIdx === -1) {
+    return [...paragraphs]
+  }
+  if (normalizeHeadingText(paragraphs[firstNonEmptyIdx] ?? '') === normalizedTitle) {
+    return paragraphs.slice(firstNonEmptyIdx + 1)
+  }
+  return [...paragraphs]
+}
+
+/**
+ * Formats a cache hit rate from either a [0..1] fraction, [0..100] percentage,
+ * or raw hits/misses counts.
+ */
+export function formatHitRate(
+  rate?: number | null,
+  hits?: number | null,
+  misses?: number | null,
+): string {
+  if (typeof rate === 'number' && Number.isFinite(rate)) {
+    const pct = rate <= 1 && rate >= 0 ? rate * 100 : rate
+    return formatPct(pct)
+  }
+  const h = typeof hits === 'number' && Number.isFinite(hits) ? Math.max(0, hits) : 0
+  const m = typeof misses === 'number' && Number.isFinite(misses) ? Math.max(0, misses) : 0
+  const total = h + m
+  if (total <= 0) return '—'
+  return formatPct((h / total) * 100)
+}
+
+/**
  * Allows only safe http/https or same-origin relative URLs for book cover images.
  */
 export function sanitizeImageUrl(url: string | null | undefined): string | null {

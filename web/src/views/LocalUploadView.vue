@@ -9,11 +9,14 @@ import {
 } from '../api/client'
 import BookCoverCard from '../components/BookCoverCard.vue'
 import StatusBanner from '../components/StatusBanner.vue'
+import { coverCache } from '../services/coverCache'
+import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { formatRelativeTime, formatSize } from '../utils/format'
 
 const MAX_CLIENT_BYTES = 50 * 1024 * 1024 // 50 MB client-side guard (matches server MAX_UPLOAD_BYTES)
 
+const auth = useAuthStore()
 const bookshelf = useBookshelfStore()
 const books = ref<LocalBookDto[]>([])
 const loading = ref(true)
@@ -127,6 +130,9 @@ async function deleteBook(book: LocalBookDto) {
   notice.value = ''
   try {
     await api.deleteLocalBook(book.id)
+    if (auth.user?.id !== undefined) {
+      coverCache.invalidateBook(auth.user.id, book.id)
+    }
     books.value = books.value.filter((b) => b.id !== book.id)
     void bookshelf.load(true)
     notice.value = `已删除《${book.name}》`

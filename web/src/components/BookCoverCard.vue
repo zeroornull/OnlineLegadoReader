@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api, type BookType } from '../api/client'
+import { coverCache } from '../services/coverCache'
+import { useAuthStore } from '../stores/auth'
 import { getBookCoverGradient, sanitizeImageUrl } from '../utils/format'
 
 const props = defineProps<{
@@ -12,8 +14,10 @@ const props = defineProps<{
   compact?: boolean
 }>()
 
+const auth = useAuthStore()
 const imgFailed = ref(false)
 const blobObjectUrl = ref<string | null>(null)
+let reqSeq = 0
 
 const safeCoverUrl = computed(() => {
   if (imgFailed.value) return null
@@ -29,36 +33,24 @@ const typeLabel = computed(() => {
 
 const gradientBg = computed(() => getBookCoverGradient(`${props.type}:${props.name}:${props.author ?? ''}`))
 
-function revokeBlobUrl() {
-  if (blobObjectUrl.value) {
-    URL.revokeObjectURL(blobObjectUrl.value)
-    blobObjectUrl.value = null
-  }
-}
-
 watch(
-  () => [props.bookId, props.type, props.coverUrl] as const,
-  async ([bookId, type, coverUrl]) => {
+  () => [auth.user?.id, props.bookId, props.type, props.coverUrl] as const,
+  async ([userId, bookId, type, coverUrl]) => {
+    const seq = ++reqSeq
     imgFailed.value = false
-    revokeBlobUrl()
-    // For local EPUBs without a direct public coverUrl, opportunistically try authenticated cover endpoint
-    if (type === 'LOCAL_EPUB' && bookId && !coverUrl) {
-      try {
-        const blob = await api.fetchLocalBookCoverBlob(bookId)
-        if (blob) {
-          blobObjectUrl.value = URL.createObjectURL(blob)
-        }
-      } catch {
-        // Optional endpoint; ignore silently
+    blobObjectUrl.value = null
+    // For local EPUBs without a direct public coverUrl, deduplicate via module-level user-scoped cache
+    if (type === 'LOCAL_EPUB' && bookId && !coverUrl && userId !== undefined) {
+      const cachedUrl = await coverCache.getOrFetch(userId, bookId, () =>
+        api.fetchLocalBookCoverBlob(bookId),
+      )
+      if (seq === reqSeq && auth.user?.id === userId) {
+        blobObjectUrl.value = cachedUrl
       }
     }
   },
   { immediate: true },
 )
-
-onBeforeUnmount(() => {
-  revokeBlobUrl()
-})
 </script>
 
 <template>

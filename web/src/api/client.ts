@@ -2,6 +2,8 @@ import { consumeSseStream } from './sse'
 import {
   ApiError,
   type AddBookshelfPayload,
+  type AdminDiagnosticsResponse,
+  type ApiKeyDto,
   type AuthResponse,
   type BookDetailDto,
   type BookmarkDto,
@@ -10,8 +12,13 @@ import {
   type BookSourceDto,
   type ChapterContentDto,
   type ChapterMetaDto,
+  type CheckUpdatesResult,
+  type CreateApiKeyPayload,
+  type CreateApiKeyResponse,
   type CreateBookmarkPayload,
   type CreateSourcePayload,
+  type CreateSubscriptionPayload,
+  type ExploreCategoriesResponse,
   type HealthResponse,
   type ImportSourcesResult,
   type InviteCodeDto,
@@ -19,12 +26,21 @@ import {
   type SearchDoneEvent,
   type SearchResultItem,
   type SearchStatusEvent,
+  type SourceDebugRequest,
+  type SourceDebugResponse,
   type SourceScope,
+  type SourceSubscriptionDto,
+  type SubscriptionSyncResult,
+  type SwitchCandidateDto,
+  type SwitchSourcePayload,
   type TxtChapterContent,
   type TxtChapterMeta,
   type UpdateProgressPayload,
   type UpdateSourcePayload,
+  type UpdateSubscriptionPayload,
+  type UpdateUserSourceStatePayload,
   type UserProfile,
+  type UserSourceStateDto,
 } from './types'
 import { parseSourceImportJson } from '../utils/format'
 
@@ -115,10 +131,43 @@ function normalizeSearchResult(raw: unknown, fallbackIndex: number): SearchResul
     author,
     coverUrl: typeof obj.coverUrl === 'string' ? obj.coverUrl : null,
     intro: typeof obj.intro === 'string' ? obj.intro : null,
-    latestChapter: typeof obj.latestChapter === 'string' ? obj.latestChapter : null,
+    latestChapter:
+      typeof obj.latestChapter === 'string'
+        ? obj.latestChapter
+        : typeof obj.lastChapter === 'string'
+          ? obj.lastChapter
+          : null,
     kind: typeof obj.kind === 'string' ? obj.kind : null,
     latencyMs: typeof obj.latencyMs === 'number' ? obj.latencyMs : null,
     healthScore: typeof obj.healthScore === 'number' ? obj.healthScore : null,
+  }
+}
+
+function normalizeSwitchCandidate(raw: unknown): SwitchCandidateDto | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const sourceId = typeof obj.sourceId === 'number' ? obj.sourceId : null
+  const bookUrl = typeof obj.bookUrl === 'string' ? obj.bookUrl.trim() : ''
+  if (sourceId === null || !bookUrl) return null
+  return {
+    sourceId,
+    sourceName: String(obj.sourceName ?? obj.originName ?? `书源 #${sourceId}`).trim(),
+    sourceScope:
+      obj.sourceScope === 'PUBLIC' || obj.sourceScope === 'PRIVATE' ? obj.sourceScope : undefined,
+    bookUrl,
+    name: String(obj.name ?? obj.bookName ?? '').trim(),
+    author: typeof obj.author === 'string' ? obj.author : undefined,
+    latestChapter:
+      typeof obj.latestChapter === 'string'
+        ? obj.latestChapter
+        : typeof obj.lastChapter === 'string'
+          ? obj.lastChapter
+          : null,
+    coverUrl: typeof obj.coverUrl === 'string' ? obj.coverUrl : null,
+    healthScore: typeof obj.healthScore === 'number' ? obj.healthScore : null,
+    latencyMs: typeof obj.latencyMs === 'number' ? obj.latencyMs : null,
+    chapterCount: typeof obj.chapterCount === 'number' ? obj.chapterCount : null,
+    matchScore: typeof obj.matchScore === 'number' ? obj.matchScore : null,
   }
 }
 
@@ -466,4 +515,112 @@ export const api = {
   /** Optional contract: DELETE /api/bookmarks/{id} */
   deleteBookmark: (bookmarkId: number) =>
     request<void>(`/bookmarks/${bookmarkId}`, { method: 'DELETE' }),
+
+  // ---------- Phase 2: Source Debug & Explore ----------
+  debugSource: (sourceId: number, payload: SourceDebugRequest) =>
+    request<SourceDebugResponse>(`/sources/${sourceId}/debug`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getExploreCategories: (sourceId: number) =>
+    request<ExploreCategoriesResponse>(`/sources/${sourceId}/explore`),
+
+  getExploreBooks: async (
+    sourceId: number,
+    categoryUrl: string,
+    page = 1,
+  ): Promise<SearchResultItem[]> => {
+    const params = new URLSearchParams({ url: categoryUrl, page: String(page) })
+    const raw = await request<unknown>(`/sources/${sourceId}/explore/books?${params.toString()}`)
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as { books?: unknown[] }).books)
+        ? (raw as { books: unknown[] }).books
+        : []
+    const normalized: SearchResultItem[] = []
+    list.forEach((item, idx) => {
+      const entry = normalizeSearchResult(item, idx)
+      if (entry) {
+        if (entry.sourceId === null) entry.sourceId = sourceId
+        normalized.push(entry)
+      }
+    })
+    return normalized
+  },
+
+  // ---------- Phase 2: Source Subscriptions ----------
+  listSubscriptions: () => request<SourceSubscriptionDto[]>('/subscriptions'),
+
+  createSubscription: (payload: CreateSubscriptionPayload) =>
+    request<SourceSubscriptionDto>('/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateSubscription: (id: number, payload: UpdateSubscriptionPayload) =>
+    request<SourceSubscriptionDto>(`/subscriptions/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSubscription: (id: number) =>
+    request<void>(`/subscriptions/${id}`, { method: 'DELETE' }),
+
+  syncSubscription: (id: number) =>
+    request<SubscriptionSyncResult>(`/subscriptions/${id}/sync`, { method: 'POST' }),
+
+  // ---------- Phase 2: API Keys ----------
+  listApiKeys: () => request<ApiKeyDto[]>('/keys'),
+
+  createApiKey: (payload: CreateApiKeyPayload) =>
+    request<CreateApiKeyResponse>('/keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  revokeApiKey: (id: number) =>
+    request<void>(`/keys/${id}`, { method: 'DELETE' }),
+
+  // ---------- Phase 2: Encrypted Per-User Source State ----------
+  getSourceState: (sourceId: number) =>
+    request<UserSourceStateDto>(`/sources/${sourceId}/state`),
+
+  updateSourceState: (sourceId: number, payload: UpdateUserSourceStatePayload) =>
+    request<UserSourceStateDto>(`/sources/${sourceId}/state`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSourceState: (sourceId: number) =>
+    request<void>(`/sources/${sourceId}/state`, { method: 'DELETE' }),
+
+  // ---------- Phase 2: Switch Source & Check Updates ----------
+  getSwitchCandidates: async (bookId: number, keyword?: string): Promise<SwitchCandidateDto[]> => {
+    const raw = await request<unknown>(`/books/${bookId}/switch-candidates`, {
+      method: 'POST',
+      body: JSON.stringify(keyword ? { keyword } : {}),
+    })
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as { candidates?: unknown[] }).candidates)
+        ? (raw as { candidates: unknown[] }).candidates
+        : []
+    return list
+      .map((item) => normalizeSwitchCandidate(item))
+      .filter((item): item is SwitchCandidateDto => item !== null)
+  },
+
+  switchBookSource: (bookId: number, payload: SwitchSourcePayload) =>
+    request<BookDetailDto | undefined>(`/books/${bookId}/switch-source`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  checkBookshelfUpdates: () =>
+    request<CheckUpdatesResult>('/bookshelf/check-updates', { method: 'POST' }),
+
+  // ---------- Phase 2: Admin Diagnostics ----------
+  getAdminDiagnostics: () =>
+    request<AdminDiagnosticsResponse>('/admin/diagnostics'),
 }
