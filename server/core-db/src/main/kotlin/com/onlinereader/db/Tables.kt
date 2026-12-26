@@ -53,6 +53,7 @@ object UserSourceStateTable : Table("user_source_state") {
     val sourceId = long("source_id").references(BookSourcesTable.id)
     val cookiesEnc = text("cookies_enc").nullable()
     val variablesJson = text("variables_json").nullable()
+    val variablesEnc = text("variables_enc").nullable()
     val loginHeaderEnc = text("login_header_enc").nullable()
     val updatedAt = long("updated_at")
 
@@ -73,6 +74,9 @@ object BooksTable : Table("books") {
     val fileHash = varchar("file_hash", 64).nullable()
     val fileSize = long("file_size").default(0L)
     val latestChapter = varchar("latest_chapter", 255).nullable()
+    val lastCheckedAt = long("last_checked_at").nullable()
+    val lastCheckError = text("last_check_error").nullable()
+    val latestChapterCount = integer("latest_chapter_count").nullable()
     val updatedAt = long("updated_at")
 
     override val primaryKey = PrimaryKey(id)
@@ -131,6 +135,50 @@ object BootstrapLockTable : Table("bootstrap_lock") {
     override val primaryKey = PrimaryKey(id)
 }
 
+object SourceSubscriptionsTable : Table("source_subscriptions") {
+    val id = long("id").autoIncrement()
+    val scope = varchar("scope", 16) // PUBLIC | PRIVATE
+    val ownerId = long("owner_id").references(UsersTable.id).nullable()
+    val name = varchar("name", 255)
+    val subscriptionUrl = varchar("subscription_url", 1024)
+    val enabled = bool("enabled").default(true)
+    val syncIntervalMinutes = integer("sync_interval_minutes").default(360)
+    val lastSyncedAt = long("last_synced_at").nullable()
+    val lastStatus = varchar("last_status", 32).nullable()
+    val lastError = text("last_error").nullable()
+    val lastAddedCount = integer("last_added_count").default(0)
+    val lastUpdatedCount = integer("last_updated_count").default(0)
+    val lastHash = varchar("last_hash", 64).nullable()
+    val createdAt = long("created_at")
+    val updatedAt = long("updated_at")
+
+    override val primaryKey = PrimaryKey(id)
+
+    init {
+        index(isUnique = false, scope, ownerId)
+        index(isUnique = false, enabled)
+    }
+}
+
+object ApiKeysTable : Table("api_keys") {
+    val id = long("id").autoIncrement()
+    val userId = long("user_id").references(UsersTable.id)
+    val name = varchar("name", 128)
+    val keyPrefix = varchar("key_prefix", 32)
+    val keyHash = varchar("key_hash", 64).uniqueIndex()
+    val scopes = varchar("scopes", 512)
+    val lastUsedAt = long("last_used_at").nullable()
+    val expiresAt = long("expires_at").nullable()
+    val revoked = bool("revoked").default(false)
+    val createdAt = long("created_at")
+
+    override val primaryKey = PrimaryKey(id)
+
+    init {
+        index(isUnique = false, userId)
+    }
+}
+
 val ALL_TABLES = arrayOf(
     UsersTable,
     InviteCodesTable,
@@ -141,4 +189,6 @@ val ALL_TABLES = arrayOf(
     ChapterCacheTable,
     UserBookmarksTable,
     BootstrapLockTable,
+    SourceSubscriptionsTable,
+    ApiKeysTable,
 )

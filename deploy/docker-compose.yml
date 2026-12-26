@@ -8,8 +8,9 @@ services:
     ports:
       # Bind to loopback only by default; place a TLS reverse proxy in front for production.
       - "127.0.0.1:${APP_PORT:-8080}:8080"
-    # Authoritative runtime config (AUTH_SECRET, DB_TYPE, REQUIRE_INVITE_CODE,
-    # MAX_UPLOAD_BYTES, JAVA_OPTS, PostgreSQL credentials, etc.) comes from ../.env.
+    # Authoritative runtime config (AUTH_SECRET, SOURCE_STATE_ENC_KEY, DB_TYPE,
+    # REQUIRE_INVITE_CODE, MAX_UPLOAD_BYTES, JAVA_OPTS, PostgreSQL credentials, etc.)
+    # comes from ../.env.
     env_file:
       - path: ../.env
         required: false
@@ -35,16 +36,42 @@ services:
   # Optional headless Chromium CDP sidecar for Legado webView sources.
   # Enable explicitly via: docker compose -f deploy/docker-compose.yml --profile webview up -d
   # Isolated from app_net and binds no host ports.
+  #
+  # Host firewall / isolation hardening (N-3 Phase 2):
+  # Docker Compose alone cannot restrict outbound destinations on a bridge network.
+  # Before enabling --profile webview in production, enforce host iptables/nftables rules
+  # (e.g. in the DOCKER-USER chain for the webview_egress bridge interface) to:
+  #   1. DROP egress from webview_egress to RFC1918 private ranges
+  #      (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) and IPv6 ULA (fc00::/7).
+  #   2. DROP egress from webview_egress to link-local / cloud IMDS
+  #      (169.254.0.0/16, including 169.254.169.254, and fe80::/10) and host loopback.
+  #   3. On webview_ipc, DROP new connections initiated from chromium-webview toward
+  #      online-reader:8080 (allow only ESTABLISHED,RELATED return traffic for CDP).
+  # Example iptables pattern (replace <webview_egress_br> / <webview_ipc_br> with the
+  # bridge names shown by `docker network ls` / `docker network inspect`):
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 10.0.0.0/8 -j DROP
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 172.16.0.0/12 -j DROP
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 192.168.0.0/16 -j DROP
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 169.254.0.0/16 -j DROP
+  #   iptables -I DOCKER-USER -i <webview_ipc_br> -m conntrack --ctstate NEW -p tcp --dport 8080 -j DROP
   chromium-webview:
     profiles: ["webview"]
     image: chromedp/headless-shell:stable
     restart: unless-stopped
     init: true
     read_only: true
+    mem_limit: 1g
+    pids_limit: 256
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Passed through /headless-shell/run.sh directly to headless-shell while preserving
+    # the entrypoint's 9222 -> 127.0.0.1:9223 socat forwarding.
+    command:
+      - --disable-dev-shm-usage
+      - --no-first-run
+      - --disable-extensions
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m
     shm_size: 512m
@@ -58,8 +85,12 @@ volumes:
 networks:
   app_net:
     driver: bridge
+  # Internal IPC bridge shared only between online-reader and chromium-webview.
+  # Apply host firewall rules above so chromium-webview cannot initiate connections to port 8080.
   webview_ipc:
     driver: bridge
     internal: true
+  # Outbound internet bridge for chromium-webview only.
+  # Apply host DOCKER-USER iptables/nftables rules above to block RFC1918 and IMDS 169.254.169.254.
   webview_egress:
     driver: bridge
