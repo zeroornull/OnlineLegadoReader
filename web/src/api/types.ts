@@ -276,6 +276,7 @@ export interface SourceDebugRequest {
   stage: SourceDebugStage
   keyword?: string
   url?: string
+  page?: number
 }
 
 export interface SourceDebugStepDto {
@@ -288,6 +289,7 @@ export interface SourceDebugStepDto {
   statusCode?: number | null
   detectedCharset?: string | null
   rawPreview?: string | null
+  extractedSummary?: string | null
   matchedCount?: number | null
   sampleItems?: string[] | null
   jsLogs?: string[] | null
@@ -299,6 +301,9 @@ export interface SourceDebugResponse {
   sourceName: string
   ok: boolean
   steps: SourceDebugStepDto[]
+  truncated?: boolean
+  totalBytes?: number | null
+  extractedSummary?: string | null
 }
 
 export interface ExploreCategoryDto {
@@ -339,6 +344,7 @@ export interface UpdateSubscriptionPayload {
   name?: string
   subscriptionUrl?: string
   enabled?: boolean
+  syncIntervalMinutes?: number
 }
 
 export interface SubscriptionSyncResult {

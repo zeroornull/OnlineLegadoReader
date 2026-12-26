@@ -197,3 +197,38 @@ export function getBookCoverGradient(seed: string): string {
   const palette = COVER_PALETTES[Math.abs(hash) % COVER_PALETTES.length] ?? COVER_PALETTES[0]
   return `linear-gradient(145deg, ${palette[0]} 0%, ${palette[1]} 100%)`
 }
+
+/**
+ * Clamps a source debugger page input to an integer within [min, max], defaulting to 1.
+ */
+export function clampDebugPage(raw: unknown, min = 1, max = 50): number {
+  const num = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(num)) return min
+  return Math.min(max, Math.max(min, Math.trunc(num)))
+}
+
+/**
+ * Builds query params for router.replace after switching book source,
+ * preserving unrelated string query values and the caller's best-effort chapter index.
+ */
+export function buildSwitchedReaderQuery(
+  currentQuery: Readonly<Record<string, unknown>>,
+  switched: { type?: string; name?: string; progressChapterIdx?: number },
+  fallbackType: string,
+  fallbackTitle: string,
+  currentChapterIdx: number,
+): Record<string, string> {
+  const next: Record<string, string> = {}
+  for (const [k, v] of Object.entries(currentQuery)) {
+    if (typeof v === 'string') next[k] = v
+  }
+  next.type = switched.type || fallbackType
+  const title = switched.name || fallbackTitle
+  if (title) next.title = title
+  else delete next.title
+  const chapterIdx = Number.isInteger(currentChapterIdx)
+    ? currentChapterIdx
+    : (switched.progressChapterIdx ?? 0)
+  next.chapter = String(Math.max(0, chapterIdx))
+  return next
+}

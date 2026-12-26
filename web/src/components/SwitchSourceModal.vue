@@ -4,6 +4,7 @@ import {
   api,
   isOptionalEndpointError,
   isServiceUnavailableError,
+  type BookshelfItemDto,
   type SwitchCandidateDto,
 } from '../api/client'
 import StatusBanner from './StatusBanner.vue'
@@ -17,7 +18,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  switched: [candidate: SwitchCandidateDto]
+  switched: [item: BookshelfItemDto, candidate: SwitchCandidateDto]
 }>()
 
 const loading = ref(false)
@@ -65,14 +66,18 @@ async function applySwitch(candidate: SwitchCandidateDto) {
   error.value = ''
   notice.value = ''
   try {
-    await api.switchBookSource(props.bookId, {
+    const switchedItem = await api.switchBookSource(props.bookId, {
       sourceId: candidate.sourceId,
       bookUrl: candidate.bookUrl,
       sourceName: candidate.sourceName,
       latestChapter: candidate.latestChapter,
       coverUrl: candidate.coverUrl,
     })
-    emit('switched', candidate)
+    if (!switchedItem || !Number.isFinite(switchedItem.bookId) || switchedItem.bookId <= 0) {
+      error.value = '换源响应缺少有效的书籍 ID，请刷新书架后重试。'
+      return
+    }
+    emit('switched', switchedItem, candidate)
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
       notice.value = '后端尚未启用换源切换接口（POST /api/books/{id}/switch-source）。'

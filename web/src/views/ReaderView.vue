@@ -5,6 +5,7 @@ import {
   api,
   isOptionalEndpointError,
   type BookmarkDto,
+  type BookshelfItemDto,
   type BookType,
   type ChapterMetaDto,
 } from '../api/client'
@@ -19,7 +20,12 @@ import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderPrefsStore } from '../stores/readerPrefs'
 import type { SwitchCandidateDto } from '../api/types'
-import { formatDateTime, splitParagraphs, stripLeadingDuplicateHeading } from '../utils/format'
+import {
+  buildSwitchedReaderQuery,
+  formatDateTime,
+  splitParagraphs,
+  stripLeadingDuplicateHeading,
+} from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -87,9 +93,19 @@ const error = ref('')
 const syncHint = ref('')
 
 // Debounced progress sync state
+type ProgressSnapshot = {
+  bookId: number
+  chapterIdx: number
+  cfi: string | null
+  pct: number
+  textPos: number
+}
 let progressTimer: ReturnType<typeof setTimeout> | null = null
-let pendingProgress: { chapterIdx: number; cfi: string | null; pct: number; textPos: number } | null = null
-let latestProgress: { chapterIdx: number; cfi: string | null; pct: number; textPos: number } | null = null
+let progressTimerBookId: number | null = null
+let pendingProgress: ProgressSnapshot | null = null
+let latestProgress: ProgressSnapshot | null = null
+let switchingFromBookId: number | null = null
+let readerInitGen = 0
 
 const isEpub = computed(() => resolvedType.value === 'LOCAL_EPUB')
 
@@ -157,8 +173,30 @@ const pagedColumnStyle = computed(() => {
 })
 
 // ---------- Progress Sync ----------
+function cancelPendingProgress(targetBookId?: number) {
+  if (
+    progressTimer &&
+    (targetBookId === undefined || progressTimerBookId === null || progressTimerBookId === targetBookId)
+  ) {
+    clearTimeout(progressTimer)
+    progressTimer = null
+    progressTimerBookId = null
+  }
+  if (targetBookId === undefined || pendingProgress?.bookId === targetBookId) {
+    pendingProgress = null
+  }
+  if (targetBookId === undefined || latestProgress?.bookId === targetBookId) {
+    latestProgress = null
+  }
+}
+
 function recordProgress(payload: { chapterIdx: number; cfi: string | null; pct: number; textPos?: number }, flushNow = false) {
-  const next = {
+  const activeBookId = bookId.value
+  if (!Number.isFinite(activeBookId) || activeBookId <= 0) return
+  if (switchingFromBookId !== null && switchingFromBookId === activeBookId) return
+
+  const next: ProgressSnapshot = {
+    bookId: activeBookId,
     chapterIdx: payload.chapterIdx,
     cfi: payload.cfi,
     pct: Math.max(0, Math.min(100, payload.pct)),
@@ -166,17 +204,19 @@ function recordProgress(payload: { chapterIdx: number; cfi: string | null; pct: 
   }
   latestProgress = next
   pendingProgress = next
-  bookshelf.patchLocalProgress({ bookId: bookId.value, ...next })
+  bookshelf.patchLocalProgress(next)
 
   if (progressTimer) {
     clearTimeout(progressTimer)
     progressTimer = null
+    progressTimerBookId = null
   }
   if (flushNow) {
     void flushProgress()
     return
   }
   syncHint.value = '待同步...'
+  progressTimerBookId = activeBookId
   progressTimer = setTimeout(() => {
     void flushProgress()
   }, 3000)
@@ -186,23 +226,40 @@ async function flushProgress(useKeepalive = false) {
   if (progressTimer) {
     clearTimeout(progressTimer)
     progressTimer = null
+    progressTimerBookId = null
   }
   const payload = pendingProgress
-  if (!payload || !Number.isFinite(bookId.value) || bookId.value <= 0) return
+  if (!payload || !Number.isFinite(payload.bookId) || payload.bookId <= 0) return
+  if (switchingFromBookId !== null && switchingFromBookId === payload.bookId) {
+    pendingProgress = null
+    latestProgress = null
+    return
+  }
   pendingProgress = null
 
   if (useKeepalive) {
-    api.updateProgressKeepalive({ bookId: bookId.value, ...payload })
+    api.updateProgressKeepalive(payload)
     return
   }
 
   try {
-    await api.updateProgress({ bookId: bookId.value, ...payload })
-    syncHint.value = '已同步'
+    await api.updateProgress(payload)
+    if (bookId.value === payload.bookId) {
+      syncHint.value = '已同步'
+    }
   } catch {
-    // Re-queue latest if transient error so next save retries
-    pendingProgress = latestProgress
-    syncHint.value = '同步失败'
+    // Re-queue latest only if still on the same book and not switched away
+    if (
+      latestProgress &&
+      latestProgress.bookId === payload.bookId &&
+      switchingFromBookId !== payload.bookId &&
+      !pendingProgress
+    ) {
+      pendingProgress = latestProgress
+    }
+    if (bookId.value === payload.bookId) {
+      syncHint.value = '同步失败'
+    }
   }
 }
 
@@ -218,7 +275,9 @@ async function fetchChapterFromNetwork(idx: number): Promise<{ title: string; co
 
 async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {}) {
   if (chapters.value.length > 0 && (idx < 0 || idx >= chapters.value.length)) return
-  if (pendingProgress) {
+  const activeBookId = bookId.value
+  const activeRunGen = readerInitGen
+  if (pendingProgress && pendingProgress.bookId === activeBookId) {
     void flushProgress()
   }
 
@@ -227,6 +286,9 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
   const userId = auth.user?.id
   const activeBookKey = bookKey.value
   const cached = userId !== undefined ? await chapterCache.get(userId, activeBookKey, idx) : null
+  if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
+    return
+  }
 
   if (cached) {
     currentChapterIdx.value = idx
@@ -238,6 +300,9 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
     loading.value = true
     try {
       const fetched = await fetchChapterFromNetwork(idx)
+      if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
+        return
+      }
       const paras =
         fetched.paragraphs && fetched.paragraphs.length > 0
           ? fetched.paragraphs
@@ -250,6 +315,9 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
         await chapterCache.put(userId, activeBookKey, idx, fetched.title, paras)
       }
     } catch (e) {
+      if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
+        return
+      }
       if (isOptionalEndpointError(e) && resolvedType.value === 'ONLINE') {
         optionalNotice.value =
           '后端尚未启用在线章节读取接口（GET /api/books/{id}/chapters/{idx}），待 app-api 联调后自动生效。'
@@ -259,11 +327,16 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
       loading.value = false
       return
     } finally {
-      loading.value = false
+      if (activeRunGen === readerInitGen && bookId.value === activeBookId) {
+        loading.value = false
+      }
     }
   }
 
   await nextTick()
+  if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
+    return
+  }
   if (prefs.mode === 'paged') {
     measurePagedLayout(opts.goToLastPage ? 'end' : 'start')
   } else if (scrollContainerRef.value) {
@@ -524,31 +597,92 @@ function handleKeydown(ev: KeyboardEvent) {
   }
 }
 
-async function handleSourceSwitched(candidate: SwitchCandidateDto) {
+async function handleSourceSwitched(switched: BookshelfItemDto, candidate: SwitchCandidateDto) {
   switchSourceOpen.value = false
-  const prevChapterIdx = currentChapterIdx.value
-  currentSourceId.value = candidate.sourceId
-  if (auth.user?.id !== undefined) {
-    await chapterCache.deleteBook(auth.user.id, bookKey.value)
+  const oldBookId = bookId.value
+  const oldBookKey = bookKey.value
+  const nextBookId = switched.bookId
+  const preservedChapterIdx = Math.max(
+    0,
+    Number.isInteger(currentChapterIdx.value)
+      ? currentChapterIdx.value
+      : (switched.progressChapterIdx ?? 0),
+  )
+
+  // Block and cancel any pending progress sync for oldBookId immediately so
+  // POST /api/bookshelf/progress can never re-insert the deleted old bookshelf row.
+  if (nextBookId !== oldBookId) {
+    switchingFromBookId = oldBookId
   }
+  cancelPendingProgress(oldBookId)
+  syncHint.value = ''
+
+  if (auth.user?.id !== undefined) {
+    await chapterCache.deleteBook(auth.user.id, oldBookKey)
+    if (nextBookId !== oldBookId) {
+      await chapterCache.deleteBook(
+        auth.user.id,
+        `${switched.type || resolvedType.value}:${nextBookId}`,
+      )
+    }
+  }
+
+  await bookshelf.load(true)
+
+  currentSourceId.value = switched.sourceId ?? candidate.sourceId
+  if (switched.name) bookTitle.value = switched.name
+  if (switched.type) resolvedType.value = switched.type
+
+  if (nextBookId !== oldBookId) {
+    const nextQuery = buildSwitchedReaderQuery(
+      route.query,
+      switched,
+      resolvedType.value,
+      bookTitle.value,
+      preservedChapterIdx,
+    )
+    try {
+      await router.replace({
+        name: 'reader',
+        params: { bookId: String(nextBookId) },
+        query: nextQuery,
+      })
+      if (route.params.bookId !== String(nextBookId)) {
+        switchingFromBookId = null
+      } else {
+        syncHint.value = `已切换至「${candidate.sourceName}」`
+      }
+    } catch (e) {
+      switchingFromBookId = null
+      error.value = e instanceof Error ? e.message : '换源后跳转失败'
+    }
+    return
+  }
+
+  // Same bookId returned (no route param change -> watcher won't fire); reload chapters directly
+  const activeRunGen = ++readerInitGen
   loading.value = true
   error.value = ''
   optionalNotice.value = ''
   try {
-    const list = await api.listBookChapters(bookId.value)
+    const list = await api.listBookChapters(nextBookId)
+    if (activeRunGen !== readerInitGen) return
     chapters.value = list
     if (list.length === 0) {
       chapterTitle.value = bookTitle.value || '在线书籍'
       paragraphs.value = ['换源成功，但新书源未返回章节目录。']
       return
     }
-    const targetIdx = Math.min(Math.max(0, prevChapterIdx), list.length - 1)
+    const targetIdx = Math.min(Math.max(0, preservedChapterIdx), list.length - 1)
     await loadTextChapter(targetIdx)
     syncHint.value = `已切换至「${candidate.sourceName}」`
   } catch (e) {
+    if (activeRunGen !== readerInitGen) return
     error.value = e instanceof Error ? e.message : '换源后加载目录失败'
   } finally {
-    loading.value = false
+    if (activeRunGen === readerInitGen) {
+      loading.value = false
+    }
   }
 }
 
@@ -563,7 +697,20 @@ function handleBeforeUnload() {
 }
 
 // ---------- Init ----------
+function resolveInitialChapterIdx(totalChapters: number, shelfChapterIdx: number | undefined): number {
+  const rawQueryChapter = route.query.chapter
+  if (typeof rawQueryChapter === 'string' && rawQueryChapter.trim() !== '') {
+    const queryChapter = Number(rawQueryChapter)
+    if (Number.isInteger(queryChapter) && queryChapter >= 0) {
+      return Math.min(queryChapter, totalChapters - 1)
+    }
+  }
+  return Math.min(Math.max(0, shelfChapterIdx ?? 0), totalChapters - 1)
+}
+
 async function initReader() {
+  const runGen = ++readerInitGen
+  const activeBookId = bookId.value
   loading.value = true
   epubReady.value = false
   epubInitialCfi.value = null
@@ -575,8 +722,9 @@ async function initReader() {
   chapters.value = []
   paragraphs.value = []
   epubToc.value = []
+  bookmarks.value = []
 
-  if (!Number.isFinite(bookId.value) || bookId.value <= 0) {
+  if (!Number.isFinite(activeBookId) || activeBookId <= 0) {
     error.value = '无效的书籍 ID'
     loading.value = false
     return
@@ -585,8 +733,9 @@ async function initReader() {
   // Load bookshelf metadata if missing so we can resume progress & title
   if (!bookshelf.loaded) {
     await bookshelf.load()
+    if (runGen !== readerInitGen) return
   }
-  const shelfItem = bookshelf.findByBookId(bookId.value)
+  const shelfItem = bookshelf.findByBookId(activeBookId)
   if (shelfItem) {
     if (!route.query.type) resolvedType.value = shelfItem.type
     if (!bookTitle.value) bookTitle.value = shelfItem.name
@@ -606,7 +755,8 @@ async function initReader() {
 
   if (resolvedType.value === 'LOCAL_TXT') {
     try {
-      const list = await api.listTxtChapters(bookId.value)
+      const list = await api.listTxtChapters(activeBookId)
+      if (runGen !== readerInitGen) return
       chapters.value = list.map((ch) => ({
         index: ch.index,
         title: ch.title,
@@ -619,13 +769,10 @@ async function initReader() {
         loading.value = false
         return
       }
-      const queryChapter = Number(route.query.chapter)
-      const startIdx =
-        Number.isInteger(queryChapter) && queryChapter >= 0 && queryChapter < chapters.value.length
-          ? queryChapter
-          : Math.min(Math.max(0, shelfItem?.progressChapterIdx ?? 0), chapters.value.length - 1)
+      const startIdx = resolveInitialChapterIdx(chapters.value.length, shelfItem?.progressChapterIdx)
       await loadTextChapter(startIdx)
     } catch (e) {
+      if (runGen !== readerInitGen) return
       error.value = e instanceof Error ? e.message : '加载 TXT 目录失败'
       loading.value = false
     }
@@ -634,10 +781,11 @@ async function initReader() {
 
   // ONLINE book reading (optional endpoints until app-api wiring)
   try {
-    const detail = await api.getBookDetail(bookId.value).catch((err) => {
+    const detail = await api.getBookDetail(activeBookId).catch((err) => {
       if (isOptionalEndpointError(err)) return null
       throw err
     })
+    if (runGen !== readerInitGen) return
     if (detail) {
       if (!bookTitle.value) bookTitle.value = detail.name
       if (detail.sourceId !== undefined && detail.sourceId !== null) {
@@ -645,7 +793,8 @@ async function initReader() {
       }
     }
 
-    const list = await api.listBookChapters(bookId.value)
+    const list = await api.listBookChapters(activeBookId)
+    if (runGen !== readerInitGen) return
     chapters.value = list
     if (chapters.value.length === 0) {
       chapterTitle.value = bookTitle.value || '在线书籍'
@@ -653,13 +802,10 @@ async function initReader() {
       loading.value = false
       return
     }
-    const queryChapter = Number(route.query.chapter)
-    const startIdx =
-      Number.isInteger(queryChapter) && queryChapter >= 0 && queryChapter < chapters.value.length
-        ? queryChapter
-        : Math.min(Math.max(0, shelfItem?.progressChapterIdx ?? 0), chapters.value.length - 1)
+    const startIdx = resolveInitialChapterIdx(chapters.value.length, shelfItem?.progressChapterIdx)
     await loadTextChapter(startIdx)
   } catch (e) {
+    if (runGen !== readerInitGen) return
     if (isOptionalEndpointError(e)) {
       optionalNotice.value =
         '在线书源阅读接口（GET /api/books/{id}/chapters）尚待 app-api 联调接入；当前可先体验本地 TXT / EPUB 完整阅读、目录虚拟滚动、离线缓存与主题排版。'
@@ -706,7 +852,12 @@ watch(
 watch(
   () => route.params.bookId,
   () => {
-    void flushProgress()
+    if (switchingFromBookId !== null && bookId.value !== switchingFromBookId) {
+      cancelPendingProgress(switchingFromBookId)
+      switchingFromBookId = null
+    } else {
+      void flushProgress()
+    }
     resolvedType.value = normalizeType(route.query.type)
     bookTitle.value = typeof route.query.title === 'string' ? route.query.title : ''
     void initReader()

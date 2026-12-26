@@ -618,7 +618,7 @@ export const api = {
   },
 
   switchBookSource: (bookId: number, payload: SwitchSourcePayload) =>
-    request<BookDetailDto | undefined>(`/books/${bookId}/switch-source`, {
+    request<BookshelfItemDto>(`/books/${bookId}/switch-source`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

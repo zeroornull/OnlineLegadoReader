@@ -8,6 +8,7 @@ import {
   type SourceDebugResponse,
   type SourceDebugStage,
 } from '../api/client'
+import { clampDebugPage, formatSize } from '../utils/format'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -30,13 +31,17 @@ const stages: ReadonlyArray<{ id: SourceDebugStage; label: string }> = [
 const stage = ref<SourceDebugStage>('FULL')
 const keyword = ref('')
 const url = ref('')
+const page = ref(1)
 const running = ref(false)
 const error = ref('')
 const notice = ref('')
 const result = ref<SourceDebugResponse | null>(null)
 
 const needsKeyword = computed(() => stage.value === 'FULL' || stage.value === 'SEARCH')
-const needsUrl = computed(() => stage.value !== 'SEARCH')
+const needsUrl = computed(() => stage.value !== 'FULL' && stage.value !== 'SEARCH')
+const supportsPage = computed(
+  () => stage.value === 'FULL' || stage.value === 'SEARCH' || stage.value === 'EXPLORE',
+)
 
 async function runDebug() {
   if (!props.source || running.value) return
@@ -45,12 +50,15 @@ async function runDebug() {
   result.value = null
   running.value = true
   try {
-    const trimmedKeyword = keyword.value.trim()
-    const trimmedUrl = url.value.trim()
+    const trimmedKeyword = needsKeyword.value ? keyword.value.trim() : ''
+    const trimmedUrl = needsUrl.value ? url.value.trim() : ''
+    const normalizedPage = supportsPage.value ? clampDebugPage(page.value) : undefined
+    if (normalizedPage !== undefined) page.value = normalizedPage
     result.value = await api.debugSource(props.source.id, {
       stage: stage.value,
       keyword: trimmedKeyword || undefined,
       url: trimmedUrl || undefined,
+      page: normalizedPage,
     })
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
@@ -78,6 +86,7 @@ watch(
     result.value = null
     keyword.value = ''
     url.value = ''
+    page.value = 1
     stage.value = 'FULL'
   },
 )
@@ -126,9 +135,21 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
               v-if="needsUrl"
               v-model="url"
               type="text"
-              :placeholder="stage === 'FULL' ? '目标 URL（可选，覆盖默认链）' : '目标 URL（发现/详情/目录/正文）'"
+              placeholder="目标 URL（发现/详情/目录/正文）"
               style="flex: 1.2; min-width: 220px"
             />
+            <label v-if="supportsPage" class="field-inline">
+              <span>页码</span>
+              <input
+                v-model.number="page"
+                type="number"
+                min="1"
+                max="50"
+                step="1"
+                aria-label="调试页码"
+                style="width: 72px"
+              />
+            </label>
             <button type="submit" :disabled="running">
               {{ running ? '调试中...' : '开始调试' }}
             </button>
@@ -142,8 +163,25 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
           <StatusBanner
             :kind="result.ok ? 'success' : 'warning'"
             :title="result.ok ? '调试通过' : '调试存在失败步骤'"
-            :message="`${result.sourceName} · 共 ${result.steps.length} 个步骤`"
+            :message="`${result.sourceName} · 共 ${result.steps.length} 个步骤${typeof result.totalBytes === 'number' ? ` · ${formatSize(result.totalBytes)}` : ''}`"
           />
+
+          <div
+            v-if="result.truncated || typeof result.totalBytes === 'number' || result.extractedSummary"
+            class="stack"
+            style="gap: 6px"
+          >
+            <div class="row" style="gap: 8px; font-size: 0.8rem">
+              <span v-if="result.truncated" class="badge badge-warn">输出已截断</span>
+              <span v-if="typeof result.totalBytes === 'number'" class="muted">
+                总大小：{{ formatSize(result.totalBytes) }}（{{ result.totalBytes }} B）
+              </span>
+            </div>
+            <div v-if="result.extractedSummary" class="stack" style="gap: 4px">
+              <span class="muted" style="font-size: 0.76rem">提取摘要</span>
+              <pre class="debug-pre">{{ result.extractedSummary }}</pre>
+            </div>
+          </div>
 
           <p v-if="result.steps.length === 0" class="muted" style="margin: 0">
             未返回步骤详情。
@@ -182,6 +220,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
               </div>
 
               <StatusBanner v-if="step.errorMessage" kind="error" :message="step.errorMessage" />
+
+              <div v-if="step.extractedSummary" class="stack" style="gap: 4px">
+                <span class="muted" style="font-size: 0.76rem">提取摘要</span>
+                <pre class="debug-pre">{{ step.extractedSummary }}</pre>
+              </div>
 
               <div v-if="step.sampleItems && step.sampleItems.length > 0" class="stack" style="gap: 4px">
                 <span class="muted" style="font-size: 0.76rem">样本结果（{{ step.sampleItems.length }}）</span>

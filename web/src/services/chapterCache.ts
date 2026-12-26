@@ -34,6 +34,10 @@ export function buildChapterCacheKey(
   return `${buildScopedBookKey(userId, bookKey)}::${chapterIdx}`
 }
 
+export function isCacheKeyForScopedBook(cacheKey: string, scopedBookKey: string): boolean {
+  return cacheKey.startsWith(`${scopedBookKey}::`)
+}
+
 export function estimateChapterBytes(title: string, paragraphs: string[]): number {
   let chars = title.length
   for (let i = 0; i < paragraphs.length; i += 1) {
@@ -81,6 +85,7 @@ class ChapterCacheService {
   private useMemoryFallback = !hasIndexedDb()
   private readonly memoryStore = new Map<string, CachedChapterEntry>()
   private readonly inFlightPrefetch = new Set<string>()
+  private readonly bookGenerations = new Map<string, number>()
   private generation = 0
 
   constructor(maxEntries = DEFAULT_MAX_CACHE_ENTRIES) {
@@ -210,8 +215,14 @@ class ChapterCacheService {
 
   async deleteBook(userId: number | string, bookKey: string): Promise<void> {
     const scopedBookKey = buildScopedBookKey(userId, bookKey)
+    this.bookGenerations.set(scopedBookKey, (this.bookGenerations.get(scopedBookKey) ?? 0) + 1)
+    for (const k of this.inFlightPrefetch) {
+      if (isCacheKeyForScopedBook(k, scopedBookKey)) this.inFlightPrefetch.delete(k)
+    }
     for (const [k, v] of this.memoryStore) {
-      if (v.bookKey === scopedBookKey) this.memoryStore.delete(k)
+      if (v.bookKey === scopedBookKey || isCacheKeyForScopedBook(k, scopedBookKey)) {
+        this.memoryStore.delete(k)
+      }
     }
     if (this.useMemoryFallback) return
     try {
@@ -230,6 +241,7 @@ class ChapterCacheService {
 
   async clear(): Promise<void> {
     this.generation += 1
+    this.bookGenerations.clear()
     this.memoryStore.clear()
     this.inFlightPrefetch.clear()
     if (this.useMemoryFallback) return
@@ -290,6 +302,8 @@ class ChapterCacheService {
     offsets: readonly number[] = [1, 2],
   ): void {
     const gen = this.generation
+    const scopedBookKey = buildScopedBookKey(userId, bookKey)
+    const bookGen = this.bookGenerations.get(scopedBookKey) ?? 0
     for (const offset of offsets) {
       const targetIdx = currentIdx + offset
       if (targetIdx < 0 || (totalChapters > 0 && targetIdx >= totalChapters)) continue
@@ -300,9 +314,9 @@ class ChapterCacheService {
       void (async () => {
         try {
           if (await this.has(userId, bookKey, targetIdx)) return
-          if (gen !== this.generation) return
+          if (gen !== this.generation || (this.bookGenerations.get(scopedBookKey) ?? 0) !== bookGen) return
           const fetched = await fetcher(targetIdx)
-          if (!fetched || gen !== this.generation) return
+          if (!fetched || gen !== this.generation || (this.bookGenerations.get(scopedBookKey) ?? 0) !== bookGen) return
           const body = fetched.paragraphs && fetched.paragraphs.length > 0
             ? fetched.paragraphs
             : fetched.content
@@ -310,7 +324,7 @@ class ChapterCacheService {
         } catch {
           // Prefetch is best-effort for weak networks
         } finally {
-          if (gen === this.generation) {
+          if (gen === this.generation && (this.bookGenerations.get(scopedBookKey) ?? 0) === bookGen) {
             this.inFlightPrefetch.delete(key)
           }
         }
