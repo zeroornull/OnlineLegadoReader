@@ -7,13 +7,16 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import java.nio.file.Files
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DatabaseFactoryTest {
@@ -303,6 +306,22 @@ class DatabaseFactoryTest {
                     """.trimIndent(),
                 )
                 stmt.execute(
+                    """
+                    CREATE TABLE bookshelf_items (
+                        user_id BIGINT NOT NULL REFERENCES users(id),
+                        book_id BIGINT NOT NULL REFERENCES books(id),
+                        group_name VARCHAR(128) NOT NULL DEFAULT 'default',
+                        progress_chapter_idx INTEGER NOT NULL DEFAULT 0,
+                        progress_cfi VARCHAR(512),
+                        progress_pct DOUBLE NOT NULL DEFAULT 0.0,
+                        progress_text_pos INTEGER NOT NULL DEFAULT 0,
+                        last_read_at BIGINT NOT NULL,
+                        has_update BOOLEAN NOT NULL DEFAULT 0,
+                        PRIMARY KEY (user_id, book_id)
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
                     "INSERT INTO users (username, password_hash, role, created_at) " +
                         "VALUES ('legacy_user', 'hash', 'USER', 1000)",
                 )
@@ -317,6 +336,10 @@ class DatabaseFactoryTest {
                 stmt.execute(
                     "INSERT INTO books (type, source_id, book_url, name, author, latest_chapter, updated_at) " +
                         "VALUES ('ONLINE', 1, 'https://legacy.example.com/b/1', 'Legacy Book', 'Author', 'Ch 10', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO bookshelf_items (user_id, book_id, group_name, progress_chapter_idx, last_read_at, has_update) " +
+                        "VALUES (1, 1, 'reading', 4, 1500, 1)",
                 )
             }
         }
@@ -341,6 +364,18 @@ class DatabaseFactoryTest {
                     it[lastCheckedAt] = 2_000L
                     it[lastCheckError] = "timeout"
                     it[latestChapterCount] = 12
+                }
+
+                val shelfRow = BookshelfItemsTable.selectAll().single()
+                assertEquals("reading", shelfRow[BookshelfItemsTable.groupName])
+                assertEquals(4, shelfRow[BookshelfItemsTable.progressChapterIdx])
+                assertTrue(shelfRow[BookshelfItemsTable.hasUpdate])
+                assertNull(shelfRow[BookshelfItemsTable.lastSeenChapterCount])
+
+                BookshelfItemsTable.update({
+                    (BookshelfItemsTable.userId eq shelfRow[BookshelfItemsTable.userId])
+                }) {
+                    it[lastSeenChapterCount] = 10
                 }
             }
 
@@ -376,6 +411,12 @@ class DatabaseFactoryTest {
                 val stateRow = UserSourceStateTable.selectAll().single()
                 assertEquals("""{"k":"v"}""", stateRow[UserSourceStateTable.variablesJson])
 
+                val shelfRow = BookshelfItemsTable.selectAll().single()
+                assertEquals("reading", shelfRow[BookshelfItemsTable.groupName])
+                assertEquals(4, shelfRow[BookshelfItemsTable.progressChapterIdx])
+                assertTrue(shelfRow[BookshelfItemsTable.hasUpdate])
+                assertEquals(10, shelfRow[BookshelfItemsTable.lastSeenChapterCount])
+
                 // Verify new tables accept inserts cleanly.
                 SourceSubscriptionsTable.insert {
                     it[scope] = "PUBLIC"
@@ -388,6 +429,220 @@ class DatabaseFactoryTest {
             }
         } finally {
             secondHandle.close()
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `enforces partial unique indexes on book_sources across public and private scopes`() {
+        val tempDir = Files.createTempDirectory("online-reader-db-source-unique-test")
+        val dbFile = tempDir.resolve("sources.db")
+        val handle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+
+        try {
+            handle.dataSource.connection.use { conn ->
+                val indexNames = mutableSetOf<String>()
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                        while (rs.next()) {
+                            indexNames.add(rs.getString(1))
+                        }
+                    }
+                }
+                assertTrue(indexNames.contains(BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME))
+                assertTrue(indexNames.contains(BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME))
+            }
+
+            var userA = 0L
+            var userB = 0L
+            transaction(handle.database) {
+                userA = UsersTable.insert {
+                    it[username] = "alice"
+                    it[passwordHash] = "hash"
+                    it[role] = "USER"
+                    it[createdAt] = 1_000L
+                }[UsersTable.id]
+                userB = UsersTable.insert {
+                    it[username] = "bob"
+                    it[passwordHash] = "hash"
+                    it[role] = "USER"
+                    it[createdAt] = 1_000L
+                }[UsersTable.id]
+
+                BookSourcesTable.insert {
+                    it[scope] = "PUBLIC"
+                    it[ownerId] = null
+                    it[sourceUrl] = "https://shared.example.com"
+                    it[name] = "Public Source"
+                    it[rawJson] = "{}"
+                    it[sourceHash] = "h1"
+                    it[updatedAt] = 1_000L
+                }
+                // User A mirroring the same URL as PRIVATE is allowed.
+                BookSourcesTable.insert {
+                    it[scope] = "PRIVATE"
+                    it[ownerId] = userA
+                    it[sourceUrl] = "https://shared.example.com"
+                    it[name] = "Alice Mirror"
+                    it[rawJson] = "{}"
+                    it[sourceHash] = "h2"
+                    it[updatedAt] = 1_000L
+                }
+                // User B having the same PRIVATE URL is also allowed.
+                BookSourcesTable.insert {
+                    it[scope] = "PRIVATE"
+                    it[ownerId] = userB
+                    it[sourceUrl] = "https://shared.example.com"
+                    it[name] = "Bob Mirror"
+                    it[rawJson] = "{}"
+                    it[sourceHash] = "h3"
+                    it[updatedAt] = 1_000L
+                }
+            }
+
+            // Duplicate (PUBLIC, source_url) must be rejected.
+            val dupPublicError = assertFailsWith<Throwable> {
+                transaction(handle.database) {
+                    BookSourcesTable.insert {
+                        it[scope] = "PUBLIC"
+                        it[ownerId] = null
+                        it[sourceUrl] = "https://shared.example.com"
+                        it[name] = "Duplicate Public"
+                        it[rawJson] = "{}"
+                        it[sourceHash] = "h4"
+                        it[updatedAt] = 2_000L
+                    }
+                }
+            }
+            assertTrue(
+                generateSequence<Throwable>(dupPublicError) { it.cause }.any { it is SQLException },
+                "Expected SQLException cause for duplicate PUBLIC source_url, got: $dupPublicError",
+            )
+
+            // Duplicate (PRIVATE, owner_id, source_url) must be rejected.
+            val dupPrivateError = assertFailsWith<Throwable> {
+                transaction(handle.database) {
+                    BookSourcesTable.insert {
+                        it[scope] = "PRIVATE"
+                        it[ownerId] = userA
+                        it[sourceUrl] = "https://shared.example.com"
+                        it[name] = "Duplicate Alice Mirror"
+                        it[rawJson] = "{}"
+                        it[sourceHash] = "h5"
+                        it[updatedAt] = 2_000L
+                    }
+                }
+            }
+            assertTrue(
+                generateSequence<Throwable>(dupPrivateError) { it.cause }.any { it is SQLException },
+                "Expected SQLException cause for duplicate PRIVATE (owner_id, source_url), got: $dupPrivateError",
+            )
+
+            // Calling ensureMigrations again remains idempotent.
+            DatabaseFactory.ensureMigrations(handle.database, DbType.SQLITE)
+            assertEquals(3L, transaction(handle.database) { BookSourcesTable.selectAll().count() })
+        } finally {
+            handle.close()
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `skips conflicting partial unique index when legacy duplicates exist without data loss`() {
+        val tempDir = Files.createTempDirectory("online-reader-db-dup-sources-test")
+        val dbFile = tempDir.resolve("legacy-dups.db")
+        val normalizedPath = dbFile.toAbsolutePath().toString().replace('\\', '/')
+
+        DriverManager.getConnection("jdbc:sqlite:$normalizedPath").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role VARCHAR(16) NOT NULL,
+                        quota_bytes BIGINT NOT NULL DEFAULT 209715200,
+                        disabled BOOLEAN NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 0,
+                        created_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE book_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_url VARCHAR(512) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        group_name VARCHAR(255),
+                        raw_json TEXT NOT NULL,
+                        source_hash VARCHAR(64) NOT NULL,
+                        enabled BOOLEAN NOT NULL DEFAULT 1,
+                        health_score DOUBLE NOT NULL DEFAULT 100.0,
+                        avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        fail_streak INTEGER NOT NULL DEFAULT 0,
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, source_url, name, raw_json, source_hash, updated_at) " +
+                        "VALUES ('PUBLIC', 'https://dup.example.com', 'Dup 1', '{}', 'h1', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, source_url, name, raw_json, source_hash, updated_at) " +
+                        "VALUES ('PUBLIC', 'https://dup.example.com', 'Dup 2', '{}', 'h2', 2000)",
+                )
+            }
+        }
+
+        val handle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            // Both legacy rows must remain intact.
+            assertEquals(2L, transaction(handle.database) { BookSourcesTable.selectAll().count() })
+
+            val indexesBeforeCleanup = mutableSetOf<String>()
+            handle.dataSource.connection.use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                        while (rs.next()) {
+                            indexesBeforeCleanup.add(rs.getString(1))
+                        }
+                    }
+                }
+            }
+            assertFalse(indexesBeforeCleanup.contains(BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME))
+            assertTrue(indexesBeforeCleanup.contains(BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME))
+
+            // Once deduplicated, re-running ensureMigrations creates the public partial unique index.
+            handle.dataSource.connection.use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("DELETE FROM book_sources WHERE id = 2")
+                }
+                conn.commit()
+            }
+            DatabaseFactory.ensureMigrations(handle.database, DbType.SQLITE)
+
+            val indexesAfterCleanup = mutableSetOf<String>()
+            handle.dataSource.connection.use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                        while (rs.next()) {
+                            indexesAfterCleanup.add(rs.getString(1))
+                        }
+                    }
+                }
+            }
+            assertTrue(indexesAfterCleanup.contains(BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME))
+        } finally {
+            handle.close()
             tempDir.toFile().deleteRecursively()
         }
     }
@@ -408,5 +663,21 @@ class DatabaseFactoryTest {
         assertTrue(SQLITE_ADD_BOOKS_LAST_CHECK_ERROR_SQL.contains("last_check_error"))
         assertTrue(POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL.contains("IF NOT EXISTS latest_chapter_count"))
         assertTrue(SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL.contains("latest_chapter_count"))
+        assertTrue(
+            POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL.contains(
+                "IF NOT EXISTS last_seen_chapter_count",
+            ),
+        )
+        assertTrue(SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL.contains("last_seen_chapter_count"))
+        assertEquals(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_book_sources_public_url " +
+                "ON book_sources (source_url) WHERE scope = 'PUBLIC'",
+            CREATE_BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_SQL,
+        )
+        assertEquals(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_book_sources_private_owner_url " +
+                "ON book_sources (owner_id, source_url) WHERE scope = 'PRIVATE'",
+            CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL,
+        )
     }
 }

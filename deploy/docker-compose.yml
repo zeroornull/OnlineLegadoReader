@@ -37,26 +37,40 @@ services:
   # Enable explicitly via: docker compose -f deploy/docker-compose.yml --profile webview up -d
   # Isolated from app_net and binds no host ports.
   #
-  # Host firewall / isolation hardening (N-3 Phase 2):
+  # Host firewall / isolation hardening (N-3 Phase 2 / LOW-7):
   # Docker Compose alone cannot restrict outbound destinations on a bridge network.
-  # Before enabling --profile webview in production, enforce host iptables/nftables rules
-  # (e.g. in the DOCKER-USER chain for the webview_egress bridge interface) to:
-  #   1. DROP egress from webview_egress to RFC1918 private ranges
-  #      (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) and IPv6 ULA (fc00::/7).
-  #   2. DROP egress from webview_egress to link-local / cloud IMDS
-  #      (169.254.0.0/16, including 169.254.169.254, and fe80::/10) and host loopback.
+  # Before enabling --profile webview in production, enforce host iptables/ip6tables (or nftables)
+  # rules in the DOCKER-USER chain for the webview_egress and webview_ipc bridge interfaces to:
+  #   1. DROP egress from webview_egress to IPv4 loopback (127.0.0.0/8), RFC1918 private ranges
+  #      (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), CGNAT (100.64.0.0/10), and link-local /
+  #      cloud IMDS (169.254.0.0/16, including 169.254.169.254).
+  #   2. DROP IPv6 egress from webview_egress to loopback (::1/128), ULA (fc00::/7),
+  #      link-local (fe80::/10), and IPv4-mapped IPv6 addresses (::ffff:0:0/96).
   #   3. On webview_ipc, DROP new connections initiated from chromium-webview toward
   #      online-reader:8080 (allow only ESTABLISHED,RELATED return traffic for CDP).
-  # Example iptables pattern (replace <webview_egress_br> / <webview_ipc_br> with the
+  # Example iptables/ip6tables pattern (replace <webview_egress_br> / <webview_ipc_br> with the
   # bridge names shown by `docker network ls` / `docker network inspect`):
+  #   # IPv4 egress blocks on webview_egress
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 127.0.0.0/8 -j DROP
   #   iptables -I DOCKER-USER -i <webview_egress_br> -d 10.0.0.0/8 -j DROP
+  #   iptables -I DOCKER-USER -i <webview_egress_br> -d 100.64.0.0/10 -j DROP
   #   iptables -I DOCKER-USER -i <webview_egress_br> -d 172.16.0.0/12 -j DROP
   #   iptables -I DOCKER-USER -i <webview_egress_br> -d 192.168.0.0/16 -j DROP
   #   iptables -I DOCKER-USER -i <webview_egress_br> -d 169.254.0.0/16 -j DROP
+  #   # IPv6 egress blocks on webview_egress
+  #   ip6tables -I DOCKER-USER -i <webview_egress_br> -d ::1/128 -j DROP
+  #   ip6tables -I DOCKER-USER -i <webview_egress_br> -d fc00::/7 -j DROP
+  #   ip6tables -I DOCKER-USER -i <webview_egress_br> -d fe80::/10 -j DROP
+  #   ip6tables -I DOCKER-USER -i <webview_egress_br> -d ::ffff:0:0/96 -j DROP
+  #   # Block new connections from chromium-webview to online-reader:8080 on webview_ipc
   #   iptables -I DOCKER-USER -i <webview_ipc_br> -m conntrack --ctstate NEW -p tcp --dport 8080 -j DROP
+  #   ip6tables -I DOCKER-USER -i <webview_ipc_br> -m conntrack --ctstate NEW -p tcp --dport 8080 -j DROP
   chromium-webview:
     profiles: ["webview"]
-    image: chromedp/headless-shell:stable
+    # Pin WEBVIEW_IMAGE in ../.env to an explicit version or immutable digest in production, e.g.:
+    #   WEBVIEW_IMAGE=chromedp/headless-shell@sha256:<verified-digest>
+    # instead of relying on the moving :stable tag.
+    image: ${WEBVIEW_IMAGE:-chromedp/headless-shell:stable}
     restart: unless-stopped
     init: true
     read_only: true
@@ -91,6 +105,7 @@ networks:
     driver: bridge
     internal: true
   # Outbound internet bridge for chromium-webview only.
-  # Apply host DOCKER-USER iptables/nftables rules above to block RFC1918 and IMDS 169.254.169.254.
+  # Apply host DOCKER-USER iptables/ip6tables rules above to block loopback, RFC1918,
+  # CGNAT (100.64.0.0/10), IMDS (169.254.0.0/16), and IPv6 private/link-local/mapped ranges.
   webview_egress:
     driver: bridge

@@ -110,8 +110,19 @@ class ApiKeyRepository(
      *
      * Returns the active [ApiKeyRecord] (without checking `users.disabled`; callers should enforce
      * user status policy) or `null` if unknown, malformed, revoked, or expired.
+     *
+     * When [touchLastUsed] is true, `last_used_at` is updated only if it is currently `null` or at
+     * least [touchMinIntervalMs] milliseconds have elapsed since the stored timestamp, avoiding
+     * unnecessary SQLite write-lock contention on frequent API-key reads.
      */
-    fun verifyKey(rawKey: String, touchLastUsed: Boolean = true): ApiKeyRecord? {
+    fun verifyKey(
+        rawKey: String,
+        touchLastUsed: Boolean = true,
+        touchMinIntervalMs: Long = DEFAULT_TOUCH_MIN_INTERVAL_MS,
+    ): ApiKeyRecord? {
+        require(touchMinIntervalMs >= 0L) {
+            "touchMinIntervalMs must be non-negative."
+        }
         if (rawKey.isEmpty() || rawKey.length > MAX_PLAINTEXT_KEY_LENGTH || !rawKey.startsWith(API_KEY_PREFIX)) {
             return null
         }
@@ -141,7 +152,11 @@ class ApiKeyRepository(
             }
 
             val recordId = row[ApiKeysTable.id]
-            val finalLastUsedAt = if (touchLastUsed) {
+            val existingLastUsedAt = row[ApiKeysTable.lastUsedAt]
+            val shouldTouch = touchLastUsed && (
+                existingLastUsedAt == null || now - existingLastUsedAt >= touchMinIntervalMs
+                )
+            val finalLastUsedAt = if (shouldTouch) {
                 val updated = ApiKeysTable.update({
                     (ApiKeysTable.id eq recordId) and (ApiKeysTable.revoked eq false)
                 }) {
@@ -152,7 +167,7 @@ class ApiKeyRepository(
                 }
                 now
             } else {
-                row[ApiKeysTable.lastUsedAt]
+                existingLastUsedAt
             }
 
             toRecord(row, overrideLastUsedAt = finalLastUsedAt)
@@ -177,6 +192,20 @@ class ApiKeyRepository(
             }) {
                 it[revoked] = true
             } > 0
+        }
+
+    /**
+     * Revokes all currently active API keys belonging to [userId] in a single transaction.
+     *
+     * Returns the number of keys transitioned from active to revoked.
+     */
+    fun revokeAllKeysForUser(userId: Long): Int =
+        transaction(database) {
+            ApiKeysTable.update({
+                (ApiKeysTable.userId eq userId) and (ApiKeysTable.revoked eq false)
+            }) {
+                it[revoked] = true
+            }
         }
 
     private fun toRecord(row: ResultRow, overrideLastUsedAt: Long? = row[ApiKeysTable.lastUsedAt]): ApiKeyRecord =
@@ -217,6 +246,7 @@ class ApiKeyRepository(
         const val DISPLAY_PREFIX_RANDOM_CHARS: Int = 4
         const val MAX_NAME_LENGTH: Int = 128
         const val MAX_SCOPES_LENGTH: Int = 512
+        const val DEFAULT_TOUCH_MIN_INTERVAL_MS: Long = 60_000L
 
         private const val SHA256_BYTES_LENGTH: Int = 32
         private const val MAX_PLAINTEXT_KEY_LENGTH: Int = 256
