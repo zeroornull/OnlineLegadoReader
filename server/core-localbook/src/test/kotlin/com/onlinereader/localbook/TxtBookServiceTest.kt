@@ -554,4 +554,103 @@ class TxtBookServiceTest {
             assertEquals(0L, Files.list(tmpDir).use { it.count() })
         }
     }
+
+    @Test
+    fun `infers standalone book-title brackets in preamble while ignoring prose mentions and preserving explicit headers`() {
+        withStorage { _, _, service ->
+            // 1. Standalone 《书名》 in preamble
+            val standalone = """
+                《星海漫游手记》
+
+                第一章 启航
+                飞船缓缓离开港口。
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r1 = service.ingestTxt(ByteArrayInputStream(standalone), "raw-upload-01.txt", 1024 * 1024)
+            assertEquals("星海漫游手记", r1.inferredTitle)
+            assertNull(r1.inferredAuthor)
+
+            // 2. Standalone 《书名》 with trailing 作者：... (and full-width space / English by variants)
+            val withAuthor = """
+                《云巅手记》 作者：李四
+
+                第一章 云海
+                清晨的山顶一片雪白。
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r2 = service.ingestTxt(ByteArrayInputStream(withAuthor), "raw-upload-02.txt", 1024 * 1024)
+            assertEquals("云巅手记", r2.inferredTitle)
+            assertEquals("李四", r2.inferredAuthor)
+
+            val withFullWidthAndBy = """
+                《Star Voyage》 by Jane Doe
+
+                Chapter 1 Launch
+                Engines warmed up silently.
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r2b = service.ingestTxt(ByteArrayInputStream(withFullWidthAndBy), "raw-upload-02b.txt", 1024 * 1024)
+            assertEquals("Star Voyage", r2b.inferredTitle)
+            assertEquals("Jane Doe", r2b.inferredAuthor)
+
+            val withFullWidthSpaceAuthor = """
+                　　《雾岛档案》　作者：王五
+
+                第一章 登陆
+                雾气弥漫在码头上。
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r2c = service.ingestTxt(ByteArrayInputStream(withFullWidthSpaceAuthor), "raw-upload-02c.txt", 1024 * 1024)
+            assertEquals("雾岛档案", r2c.inferredTitle)
+            assertEquals("王五", r2c.inferredAuthor)
+
+            // 3. Prose sentences mentioning 《...》 or trailing punctuation are NOT mistaken for the book title
+            val proseSentence = """
+                他想起去年读过的《旧梦》这本书，不禁叹了口气。
+                《旧梦》是一本好书。
+
+                第一章 往事
+                雨滴敲打着窗棂。
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r3 = service.ingestTxt(ByteArrayInputStream(proseSentence), "fallback-stem.txt", 1024 * 1024)
+            assertEquals("fallback-stem", r3.inferredTitle)
+            assertNull(r3.inferredAuthor)
+
+            // Overlong (>80 chars) standalone 《...》 is rejected
+            val overlongTitle = "《" + "长".repeat(81) + "》\n\n第一章 开头\n正文内容。"
+            val r3b = service.ingestTxt(ByteArrayInputStream(overlongTitle.toByteArray(Charsets.UTF_8)), "overlong-fallback.txt", 1024 * 1024)
+            assertEquals("overlong-fallback", r3b.inferredTitle)
+
+            // Standalone 《...》 after the first 12 non-empty preamble lines is ignored
+            val lateTitle = buildString {
+                repeat(12) { idx -> appendLine("这是第${idx + 1}行普通前言说明文字。") }
+                appendLine("《太晚出现的书名》")
+                appendLine("第一章 开始")
+                appendLine("正文内容。")
+            }
+            val r3c = service.ingestTxt(ByteArrayInputStream(lateTitle.toByteArray(Charsets.UTF_8)), "late-fallback.txt", 1024 * 1024)
+            assertEquals("late-fallback", r3c.inferredTitle)
+
+            // 4. Explicit 书名：... / Title: ... beats standalone 《...》 even when 《...》 comes first or filename has 《...》
+            val explicitBeatsStandalone = """
+                《只是引用书名》
+                书名：真正的书名
+                作者：真正作者
+
+                第一章 序曲
+                灯光亮起。
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r4 = service.ingestTxt(ByteArrayInputStream(explicitBeatsStandalone), "《文件名旧名》 作者：文件作者.txt", 1024 * 1024)
+            assertEquals("真正的书名", r4.inferredTitle)
+            assertEquals("真正作者", r4.inferredAuthor)
+
+            val explicitEnglishBeatsStandalone = """
+                《Reference》
+                Title: Official Book Title
+                Author: Real Author
+
+                Chapter 1 Start
+                Text here.
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val r4b = service.ingestTxt(ByteArrayInputStream(explicitEnglishBeatsStandalone), "other.txt", 1024 * 1024)
+            assertEquals("Official Book Title", r4b.inferredTitle)
+            assertEquals("Real Author", r4b.inferredAuthor)
+        }
+    }
 }

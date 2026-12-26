@@ -762,8 +762,14 @@ class TxtBookIndexService(
             prettyPrint = false
         }
 
+        private const val MAX_STANDALONE_TITLE_PREAMBLE_LINES: Int = 12
+
         private val authorLineRegex = Regex("""^(?:作者|Author|撰文|著)\s*[:：]\s*(.+)$""", RegexOption.IGNORE_CASE)
         private val titleLineRegex = Regex("""^(?:书名|書名|Title)\s*[:：]\s*(.+)$""", RegexOption.IGNORE_CASE)
+        private val standaloneBookTitleRegex = Regex(
+            """^《([^《》]{1,80})》(?:\s*(?:作者|Author|撰文|著)\s*[:：]\s*(.+)|\s+by(?:\s*[:：]\s*|\s+)(.+))?$""",
+            RegexOption.IGNORE_CASE,
+        )
         private val filenameAuthorRegex = Regex("""作者\s*[:：\s]\s*([^\s/\\|_()（）\[\]]{1,40})""")
         private val filenameBookMarkRegex = Regex("""《([^》]{1,80})》""")
 
@@ -936,39 +942,64 @@ class TxtBookIndexService(
             originalFilename: String,
             preambleLines: List<String>,
         ): Pair<String, String?> {
-            var title: String? = null
-            var author: String? = null
-
             val stem = originalFilename.substringBeforeLast('.').trim()
-            filenameAuthorRegex.find(stem)?.groupValues?.getOrNull(1)?.let {
-                author = TxtChapterSplitter.cleanTitle(it, maxLength = 60).ifBlank { null }
+            val filenameAuthor = filenameAuthorRegex.find(stem)?.groupValues?.getOrNull(1)?.let {
+                TxtChapterSplitter.cleanTitle(it, maxLength = 60).ifBlank { null }
             }
-            filenameBookMarkRegex.find(stem)?.groupValues?.getOrNull(1)?.let {
-                title = TxtChapterSplitter.cleanTitle(it, maxLength = 100).ifBlank { null }
+            val filenameTitle = filenameBookMarkRegex.find(stem)?.groupValues?.getOrNull(1)?.let {
+                TxtChapterSplitter.cleanTitle(it, maxLength = 100).ifBlank { null }
             }
 
-            for (line in preambleLines) {
-                if (title == null) {
+            var explicitTitle: String? = null
+            var explicitAuthor: String? = null
+            var standaloneTitle: String? = null
+            var standaloneAuthor: String? = null
+
+            for ((idx, line) in preambleLines.withIndex()) {
+                if (explicitTitle == null) {
                     titleLineRegex.matchEntire(line)?.groupValues?.getOrNull(1)?.let {
-                        title = TxtChapterSplitter.cleanTitle(it, maxLength = 100).ifBlank { null }
+                        explicitTitle = TxtChapterSplitter.cleanTitle(it, maxLength = 100).ifBlank { null }
                     }
                 }
-                if (author == null) {
+                if (explicitAuthor == null) {
                     authorLineRegex.matchEntire(line)?.groupValues?.getOrNull(1)?.let {
-                        author = TxtChapterSplitter.cleanTitle(it, maxLength = 60).ifBlank { null }
+                        explicitAuthor = TxtChapterSplitter.cleanTitle(it, maxLength = 60).ifBlank { null }
                     }
                 }
-                if (title != null && author != null) break
+                if (idx < MAX_STANDALONE_TITLE_PREAMBLE_LINES && standaloneTitle == null) {
+                    val normalizedLine = line.replace('\u3000', ' ').trim()
+                    standaloneBookTitleRegex.matchEntire(normalizedLine)?.let { match ->
+                        val candidateTitle = TxtChapterSplitter.cleanTitle(
+                            match.groupValues[1],
+                            maxLength = TxtChapterSplitter.MAX_TITLE_LENGTH,
+                        ).ifBlank { null }
+                        if (candidateTitle != null) {
+                            standaloneTitle = candidateTitle
+                            if (standaloneAuthor == null) {
+                                val rawAuthor = match.groupValues[2].ifBlank { match.groupValues[3] }
+                                if (rawAuthor.isNotBlank()) {
+                                    standaloneAuthor = TxtChapterSplitter.cleanTitle(rawAuthor, maxLength = 60)
+                                        .ifBlank { null }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (explicitTitle != null && explicitAuthor != null) break
             }
 
-            if (title == null) {
-                val cleanedStem = stem
-                    .replace(filenameAuthorRegex, "")
-                    .trim(' ', '-', '_', '—', '–', '【', '】', '[', ']')
-                title = TxtChapterSplitter.cleanTitle(cleanedStem.ifBlank { stem }, maxLength = 100)
-                    .ifBlank { "Untitled" }
-            }
-            return title to author
+            val resolvedTitle = explicitTitle
+                ?: standaloneTitle
+                ?: filenameTitle
+                ?: run {
+                    val cleanedStem = stem
+                        .replace(filenameAuthorRegex, "")
+                        .trim(' ', '-', '_', '—', '–', '【', '】', '[', ']')
+                    TxtChapterSplitter.cleanTitle(cleanedStem.ifBlank { stem }, maxLength = 100)
+                        .ifBlank { "Untitled" }
+                }
+            val resolvedAuthor = explicitAuthor ?: standaloneAuthor ?: filenameAuthor
+            return resolvedTitle to resolvedAuthor
         }
     }
 }

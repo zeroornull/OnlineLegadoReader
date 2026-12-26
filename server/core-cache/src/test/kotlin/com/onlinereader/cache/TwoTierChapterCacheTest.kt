@@ -322,4 +322,74 @@ class TwoTierChapterCacheTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `TECHNICAL_TEXT scanner stays linear on adversarial script floods and checks beyond 8 KiB`() {
+        // 1. Adversarial repeated "<script " tokens must finish in milliseconds (zero quadratic backtracking)
+        val adversarialLeading = "<script ".repeat(2_000)
+        val adversarialMidBody = "Intro text\n" + "<script ".repeat(2_000)
+        val adversarialWithAttrPrefix = "Intro text\n" + "<script a ".repeat(2_000)
+
+        val startNanos = System.nanoTime()
+        assertTrue(PlainTextGuard.looksLikeRawHtml(adversarialLeading, ChapterContentMode.TECHNICAL_TEXT))
+        assertFalse(PlainTextGuard.looksLikeRawHtml(adversarialMidBody, ChapterContentMode.TECHNICAL_TEXT))
+        assertFalse(PlainTextGuard.looksLikeRawHtml(adversarialWithAttrPrefix, ChapterContentMode.TECHNICAL_TEXT))
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+        assertTrue(elapsedMs < 500L, "Expected linear scan to finish well under 500ms, took ${elapsedMs}ms")
+
+        // 2. Full HTML error docs rejected in both PLAIN_TEXT and TECHNICAL_TEXT
+        val fullErrorDocs = listOf(
+            "<!doctype html><html><head><title>502</title></head><body>Bad Gateway</body></html>",
+            "<!DOCTYPE HTML><HTML><BODY>Error</BODY></HTML>",
+            "Prefix notice\n<script>alert(1)</script>",
+            "Prefix notice\n<SCRIPT async src=\"https://evil.example/x.js\"></SCRIPT>",
+            "Prefix notice\n<style>body{display:none}</style>",
+            "Prefix notice\n<iframe src=\"https://evil.example\"></iframe>",
+            "Prefix notice\n<object data=\"x.swf\"></object>",
+            "Prefix notice\n<embed src=\"x.swf\">",
+            "Prefix notice\n<svg onload=\"alert(1)\">",
+        )
+        for (doc in fullErrorDocs) {
+            assertTrue(
+                PlainTextGuard.looksLikeRawHtml(doc, ChapterContentMode.TECHNICAL_TEXT),
+                "Expected TECHNICAL_TEXT to reject: $doc",
+            )
+        }
+        assertTrue(PlainTextGuard.looksLikeRawHtml(fullErrorDocs[0], ChapterContentMode.PLAIN_TEXT))
+        assertTrue(PlainTextGuard.looksLikeRawHtml(fullErrorDocs[2], ChapterContentMode.PLAIN_TEXT))
+
+        // 3. Payloads placed past 8 KiB are still detected in TECHNICAL_TEXT (no 8 KiB truncation blind spot)
+        val padding = "技术教程正文段落。".repeat(1_200) // > 10 KiB
+        assertTrue(
+            PlainTextGuard.looksLikeRawHtml(
+                "$padding\n<script type=\"text/javascript\">var x = 1;",
+                ChapterContentMode.TECHNICAL_TEXT,
+            ),
+        )
+        assertTrue(
+            PlainTextGuard.looksLikeRawHtml(
+                "$padding\n<script>alert(1)</script>",
+                ChapterContentMode.TECHNICAL_TEXT,
+            ),
+        )
+        assertTrue(
+            PlainTextGuard.looksLikeRawHtml(
+                "$padding\n<!doctype html><html><body>err</body></html>",
+                ChapterContentMode.TECHNICAL_TEXT,
+            ),
+        )
+
+        // 4. Benign technical prose mentioning backticked `<html>` or `<div>` passes in TECHNICAL_TEXT
+        val techProse = listOf(
+            "第一章 文档结构\n使用 `<html>` 作为文档根标签。",
+            "HTML uses <div> elements for layout containers and <header> for page headers.",
+            "SVG 图形可以通过 <svg> 标签嵌入，样式由 <style> 标签说明。",
+        )
+        for (sample in techProse) {
+            assertFalse(
+                PlainTextGuard.looksLikeRawHtml(sample, ChapterContentMode.TECHNICAL_TEXT),
+                "Expected TECHNICAL_TEXT to allow benign prose: $sample",
+            )
+        }
+    }
 }
