@@ -10,6 +10,10 @@ import {
   type SourceScope,
 } from '../api/client'
 import BookCoverCard from '../components/BookCoverCard.vue'
+import SourceDebugModal from '../components/SourceDebugModal.vue'
+import SourceStateModal from '../components/SourceStateModal.vue'
+import SourcesExploreTab from '../components/SourcesExploreTab.vue'
+import SourcesSubscriptionsTab from '../components/SourcesSubscriptionsTab.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
@@ -22,7 +26,14 @@ const bookshelf = useBookshelfStore()
 const route = useRoute()
 const router = useRouter()
 
-const activeTab = ref<'search' | 'manage'>(route.query.tab === 'manage' ? 'manage' : 'search')
+type SourcesTab = 'search' | 'explore' | 'manage' | 'subscriptions'
+
+function resolveTab(raw: unknown): SourcesTab {
+  if (raw === 'manage' || raw === 'explore' || raw === 'subscriptions') return raw
+  return 'search'
+}
+
+const activeTab = ref<SourcesTab>(resolveTab(route.query.tab))
 const manageScope = ref<SourceScope>(
   route.query.scope === 'PUBLIC' ? 'PUBLIC' : 'PRIVATE',
 )
@@ -35,11 +46,39 @@ const searchStatus = ref<SearchStatusEvent | null>(null)
 const searchDone = ref<SearchDoneEvent | null>(null)
 const searchResults = ref<SearchResultItem[]>([])
 const searchLogs = ref<string[]>([])
+const failedSourceDetails = ref<string[]>([])
 const showRawLogs = ref(false)
 const addingKey = ref<string | null>(null)
 const addedKeys = ref<Set<string>>(new Set())
 const searchFeedback = ref('')
 let searchAbort: AbortController | null = null
+
+const failedSourcesCount = computed(() => {
+  if (searchDone.value && typeof searchDone.value.failedSources === 'number') {
+    return searchDone.value.failedSources
+  }
+  return failedSourceDetails.value.length
+})
+
+const failedSummaryMessage = computed(() => {
+  const count = failedSourcesCount.value
+  if (count <= 0) return ''
+  const done = searchDone.value
+  const counts: string[] = [`${count} 个书源搜索失败`]
+  if (done?.succeededSources !== undefined) {
+    counts.push(`成功 ${done.succeededSources}`)
+  }
+  if (done?.totalSources !== undefined) {
+    counts.push(`总计 ${done.totalSources}`)
+  }
+  if (done?.skippedSources) {
+    counts.push(`跳过 ${done.skippedSources}`)
+  }
+  const preview = failedSourceDetails.value.slice(0, 2).join('；')
+  return preview
+    ? `${counts.join(' · ')}。摘要：${preview}（点击下方「事件日志」查看完整明细）`
+    : `${counts.join(' · ')}。请点击「事件日志」查看失败原因（如 SSRF 拦截、超时或规则异常）。`
+})
 
 async function startSearch() {
   const q = query.value.trim()
@@ -47,6 +86,7 @@ async function startSearch() {
   stopSearch()
   searchResults.value = []
   searchLogs.value = []
+  failedSourceDetails.value = []
   searchStatus.value = null
   searchDone.value = null
   searchError.value = ''
@@ -56,6 +96,7 @@ async function startSearch() {
   const controller = new AbortController()
   searchAbort = controller
   const seen = new Set<string>()
+  const seenFailures = new Set<string>()
 
   try {
     await api.streamSearch(
@@ -66,6 +107,13 @@ async function startSearch() {
         },
         onStatus: (status) => {
           searchStatus.value = status
+          if (status.error) {
+            const label = status.sourceName ? `${status.sourceName}: ${status.error}` : status.error
+            if (!seenFailures.has(label)) {
+              seenFailures.add(label)
+              failedSourceDetails.value.push(label)
+            }
+          }
         },
         onResult: (item) => {
           if (seen.has(item.key)) return
@@ -163,9 +211,22 @@ const editRawJson = ref('')
 const editError = ref('')
 const savingEdit = ref(false)
 
-// Export feedback
+// Export feedback & modals
 const actionNotice = ref('')
 const confirmDeleteSource = ref<BookSourceDto | null>(null)
+const debugSource = ref<BookSourceDto | null>(null)
+const stateSource = ref<BookSourceDto | null>(null)
+
+function handleEscape(ev: KeyboardEvent) {
+  if (ev.key !== 'Escape') return
+  if (confirmDeleteSource.value) {
+    confirmDeleteSource.value = null
+  } else if (editingSource.value) {
+    editingSource.value = null
+  } else if (importModalOpen.value) {
+    importModalOpen.value = false
+  }
+}
 
 function openImportModal(scope: SourceScope) {
   importScope.value = scope === 'PUBLIC' && !auth.isAdmin ? 'PRIVATE' : scope
@@ -336,10 +397,12 @@ watch(
 )
 
 onMounted(() => {
+  window.addEventListener('keydown', handleEscape)
   void sourcesStore.load(true)
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleEscape)
   stopSearch()
 })
 </script>
@@ -363,10 +426,24 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
+          :class="{ active: activeTab === 'explore' }"
+          @click="activeTab = 'explore'"
+        >
+          发现页
+        </button>
+        <button
+          type="button"
           :class="{ active: activeTab === 'manage' }"
           @click="activeTab = 'manage'"
         >
           书源管理
+        </button>
+        <button
+          type="button"
+          :class="{ active: activeTab === 'subscriptions' }"
+          @click="activeTab = 'subscriptions'"
+        >
+          书源订阅
         </button>
       </div>
     </div>
@@ -415,6 +492,12 @@ onBeforeUnmount(() => {
         </div>
 
         <StatusBanner v-if="searchError" kind="error" :message="searchError" dismissible @dismiss="searchError = ''" />
+        <StatusBanner
+          v-if="!searching && failedSourcesCount > 0"
+          kind="warning"
+          title="部分书源失败"
+          :message="failedSummaryMessage"
+        />
         <StatusBanner v-if="searchFeedback" kind="info" :message="searchFeedback" dismissible @dismiss="searchFeedback = ''" />
 
         <div v-if="showRawLogs && searchLogs.length > 0" class="log-box">
@@ -473,10 +556,16 @@ onBeforeUnmount(() => {
 
       <div v-else-if="!searching && searchDone" class="card empty-state">
         <p class="muted" style="margin: 0">
-          本次搜索未返回结果。请确认已在「书源管理」中导入并启用 Legado 3.0 书源，或等待后端 core-source 搜索执行器联调。
+          本次搜索未返回结果。请确认已在「书源管理」中导入并启用合法的 Legado 3.0 书源，或调整搜索关键词重试。
         </p>
       </div>
     </template>
+
+    <!-- Explore Tab -->
+    <SourcesExploreTab v-else-if="activeTab === 'explore'" />
+
+    <!-- Subscriptions Tab -->
+    <SourcesSubscriptionsTab v-else-if="activeTab === 'subscriptions'" />
 
     <!-- Manage Tab -->
     <template v-else>
@@ -555,15 +644,24 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-else-if="filteredSources.length === 0" class="card empty-state">
-        <h3 style="margin: 0 0 6px">
-          {{ manageScope === 'PUBLIC' ? '公共书源池为空' : '尚未添加私有书源' }}
-        </h3>
-        <p class="muted" style="margin: 0 0 14px">
-          项目仓库不预置任何书源，请自行导入合法合规的 Legado 3.0 JSON 书源配置。
-        </p>
-        <button v-if="canEditCurrentScope" type="button" @click="openImportModal(manageScope)">
-          导入 Legado JSON
-        </button>
+        <template v-if="displayedSources.length > 0">
+          <p class="muted" style="margin: 0">没有匹配当前筛选条件的书源。</p>
+        </template>
+        <template v-else-if="manageScope === 'PUBLIC' && !auth.isAdmin">
+          <h3 style="margin: 0 0 6px">暂无公共书源</h3>
+          <p class="muted" style="margin: 0">暂无公共书源，请联系管理员添加。</p>
+        </template>
+        <template v-else>
+          <h3 style="margin: 0 0 6px">
+            {{ manageScope === 'PUBLIC' ? '公共书源池为空' : '尚未添加私有书源' }}
+          </h3>
+          <p class="muted" style="margin: 0 0 14px">
+            项目仓库不预置任何书源，请自行导入合法合规的 Legado 3.0 JSON 书源配置。
+          </p>
+          <button v-if="canEditCurrentScope" type="button" @click="openImportModal(manageScope)">
+            导入 Legado JSON
+          </button>
+        </template>
       </div>
 
       <div v-else class="stack">
@@ -600,6 +698,21 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="debugSource = src"
+            >
+              调试
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="stateSource = src"
+            >
+              凭据
+            </button>
             <button
               v-if="canEditCurrentScope"
               type="button"
@@ -719,5 +832,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </Teleport>
+
+    <!-- Source Debug Modal -->
+    <SourceDebugModal :source="debugSource" @close="debugSource = null" />
+
+    <!-- Per-user Encrypted Source State Modal -->
+    <SourceStateModal :source="stateSource" @close="stateSource = null" />
   </section>
 </template>

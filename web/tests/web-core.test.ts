@@ -6,12 +6,15 @@ import {
   chapterCache,
   selectEvictionKeys,
 } from '../src/services/chapterCache.ts'
+import { CoverBlobCache } from '../src/services/coverCache.ts'
 import {
+  formatHitRate,
   formatPct,
   formatSize,
   parseSourceImportJson,
   sanitizeImageUrl,
   splitParagraphs,
+  stripLeadingDuplicateHeading,
 } from '../src/utils/format.ts'
 import { computeScrollTopForIndex, computeVirtualWindow } from '../src/utils/virtualList.ts'
 
@@ -143,4 +146,84 @@ test('format helpers format sizes and percentages safely', () => {
   assert.equal(formatPct(125), '100.0%')
   assert.equal(formatPct(-4), '0.0%')
   assert.equal(formatPct(33.34), '33.3%')
+  assert.equal(formatHitRate(0.856, 0, 0), '85.6%')
+  assert.equal(formatHitRate(72.4, 0, 0), '72.4%')
+  assert.equal(formatHitRate(undefined, 3, 1), '75.0%')
+  assert.equal(formatHitRate(undefined, 0, 0), '—')
+})
+
+test('stripLeadingDuplicateHeading removes matching first non-empty paragraph', () => {
+  assert.deepEqual(
+    stripLeadingDuplicateHeading('第一章 初入江湖', ['  第一章\u3000初入江湖  ', '夜雨微凉。', '灯火初上。']),
+    ['夜雨微凉。', '灯火初上。'],
+  )
+  assert.deepEqual(
+    stripLeadingDuplicateHeading('第一章 初入江湖', ['', '第一章  初入江湖', '正文内容']),
+    ['正文内容'],
+  )
+  assert.deepEqual(
+    stripLeadingDuplicateHeading('第一章 初入江湖', ['正文开头', '第一章 初入江湖']),
+    ['正文开头', '第一章 初入江湖'],
+  )
+  assert.deepEqual(stripLeadingDuplicateHeading('', ['第一章', '正文']), ['第一章', '正文'])
+})
+
+test('CoverBlobCache deduplicates concurrent fetches, isolates users, and revokes on clear', async () => {
+  const cache = new CoverBlobCache()
+  let fetches = 0
+  let seq = 0
+  const revoked: string[] = []
+  const makeUrl = () => `blob:cover-${++seq}`
+  const revokeUrl = (u: string) => {
+    revoked.push(u)
+  }
+  const delayedBlob = () =>
+    new Promise<Blob>((resolve) => {
+      fetches += 1
+      setTimeout(() => resolve(new Blob(['img'])), 15)
+    })
+
+  // Concurrent requests for the same (userId, bookId) share one fetch
+  const [u1a, u1b] = await Promise.all([
+    cache.getOrFetch(1, 42, delayedBlob, makeUrl, revokeUrl),
+    cache.getOrFetch(1, 42, delayedBlob, makeUrl, revokeUrl),
+  ])
+  assert.equal(fetches, 1)
+  assert.equal(u1a, u1b)
+
+  // Repeat read hits memory cache without fetching
+  const u1c = await cache.getOrFetch(1, 42, delayedBlob, makeUrl, revokeUrl)
+  assert.equal(fetches, 1)
+  assert.equal(u1c, u1a)
+
+  // Different userId with same bookId gets isolated entry
+  const u2 = await cache.getOrFetch(2, 42, delayedBlob, makeUrl, revokeUrl)
+  assert.equal(fetches, 2)
+  assert.notEqual(u2, u1a)
+
+  // Clear revokes all object URLs and empties cache
+  cache.clear(revokeUrl)
+  assert.equal(cache.size(), 0)
+  assert.equal(revoked.length, 2)
+  assert.ok(revoked.includes(u1a!))
+  assert.ok(revoked.includes(u2!))
+
+  // In-flight fetch completing after clear immediately revokes its blob URL and does not repopulate cache
+  let resolveSlow!: (b: Blob) => void
+  const slowPromise = cache.getOrFetch(
+    1,
+    99,
+    () =>
+      new Promise<Blob>((resolve) => {
+        resolveSlow = resolve
+      }),
+    makeUrl,
+    revokeUrl,
+  )
+  cache.clear(revokeUrl)
+  resolveSlow(new Blob(['stale']))
+  const staleResult = await slowPromise
+  assert.equal(staleResult, null)
+  assert.equal(cache.size(), 0)
+  assert.equal(revoked.length, 3)
 })

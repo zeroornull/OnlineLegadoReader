@@ -4,12 +4,15 @@ import { RouterLink } from 'vue-router'
 import {
   api,
   isOptionalEndpointError,
+  isServiceUnavailableError,
+  type AdminDiagnosticsResponse,
+  type ApiKeyDto,
   type HealthResponse,
   type InviteCodeDto,
 } from '../api/client'
 import StatusBanner from '../components/StatusBanner.vue'
 import { useSourcesStore } from '../stores/sources'
-import { formatDateTime } from '../utils/format'
+import { formatDateTime, formatHitRate, formatSize } from '../utils/format'
 
 const sourcesStore = useSourcesStore()
 
@@ -26,6 +29,26 @@ const copiedCode = ref('')
 const error = ref('')
 const notice = ref('')
 
+// Diagnostics
+const diagnostics = ref<AdminDiagnosticsResponse | null>(null)
+const diagLoading = ref(true)
+const diagError = ref('')
+const diagUnavailable = ref('')
+
+// API Keys
+const availableScopes = ['read', 'write', 'sources', 'admin'] as const
+const apiKeys = ref<ApiKeyDto[]>([])
+const keysLoading = ref(true)
+const keysError = ref('')
+const keysNotice = ref('')
+const keysUnavailable = ref('')
+const newKeyName = ref('')
+const newKeyScopes = ref<string[]>(['read'])
+const newKeyTtlHours = ref<number>(720)
+const creatingKey = ref(false)
+const revealedPlaintextKey = ref('')
+const copiedKey = ref(false)
+
 async function loadHealth() {
   healthLoading.value = true
   healthError.value = ''
@@ -36,6 +59,119 @@ async function loadHealth() {
   } finally {
     healthLoading.value = false
   }
+}
+
+async function loadDiagnostics() {
+  diagLoading.value = true
+  diagError.value = ''
+  diagUnavailable.value = ''
+  try {
+    diagnostics.value = await api.getAdminDiagnostics()
+  } catch (e) {
+    if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+      diagUnavailable.value = '后端尚未启用管理员诊断接口（GET /api/admin/diagnostics）。'
+    } else {
+      diagError.value = e instanceof Error ? e.message : '加载诊断数据失败'
+    }
+  } finally {
+    diagLoading.value = false
+  }
+}
+
+async function loadApiKeys() {
+  keysLoading.value = true
+  keysError.value = ''
+  keysUnavailable.value = ''
+  try {
+    apiKeys.value = await api.listApiKeys()
+  } catch (e) {
+    if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+      keysUnavailable.value = '后端尚未启用 API Key 接口（/api/keys）。'
+    } else {
+      keysError.value = e instanceof Error ? e.message : '加载 API Key 列表失败'
+    }
+  } finally {
+    keysLoading.value = false
+  }
+}
+
+function toggleKeyScope(scope: string) {
+  if (newKeyScopes.value.includes(scope)) {
+    if (newKeyScopes.value.length > 1) {
+      newKeyScopes.value = newKeyScopes.value.filter((s) => s !== scope)
+    }
+  } else {
+    newKeyScopes.value = [...newKeyScopes.value, scope]
+  }
+}
+
+async function createApiKey() {
+  const name = newKeyName.value.trim()
+  if (!name || creatingKey.value) return
+  creatingKey.value = true
+  keysError.value = ''
+  keysNotice.value = ''
+  revealedPlaintextKey.value = ''
+  copiedKey.value = false
+  try {
+    const res = await api.createApiKey({
+      name,
+      scopes: newKeyScopes.value,
+      ttlHours: newKeyTtlHours.value > 0 ? newKeyTtlHours.value : null,
+    })
+    apiKeys.value = [res.apiKey, ...apiKeys.value]
+    revealedPlaintextKey.value = res.plaintextKey
+    newKeyName.value = ''
+    keysNotice.value = `已创建 API Key「${res.apiKey.name}」，请立即复制并妥善保存明文密钥。`
+  } catch (e) {
+    if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+      keysUnavailable.value = '后端尚未启用 API Key 创建接口（POST /api/keys）。'
+    } else {
+      keysError.value = e instanceof Error ? e.message : '创建 API Key 失败'
+    }
+  } finally {
+    creatingKey.value = false
+  }
+}
+
+async function copyPlaintextKey() {
+  if (!revealedPlaintextKey.value) return
+  try {
+    await navigator.clipboard.writeText(revealedPlaintextKey.value)
+    copiedKey.value = true
+    setTimeout(() => {
+      copiedKey.value = false
+    }, 2000)
+  } catch {
+    keysNotice.value = '无法自动访问剪贴板，请手动选中上方密钥复制。'
+  }
+}
+
+function dismissPlaintextKey() {
+  revealedPlaintextKey.value = ''
+  copiedKey.value = false
+}
+
+async function revokeApiKey(keyItem: ApiKeyDto) {
+  keysError.value = ''
+  keysNotice.value = ''
+  try {
+    await api.revokeApiKey(keyItem.id)
+    apiKeys.value = apiKeys.value.filter((k) => k.id !== keyItem.id)
+    keysNotice.value = `已吊销 API Key「${keyItem.name}」`
+  } catch (e) {
+    if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+      keysUnavailable.value = '后端尚未启用 API Key 吊销接口（DELETE /api/keys/{id}）。'
+    } else {
+      keysError.value = e instanceof Error ? e.message : '吊销 API Key 失败'
+    }
+  }
+}
+
+function healthColor(score: number): string {
+  if (score >= 80) return '#16a34a'
+  if (score >= 50) return '#d97706'
+  return '#dc2626'
 }
 
 async function loadInvites() {
@@ -98,7 +234,7 @@ function isExpired(item: InviteCodeDto): boolean {
 }
 
 onMounted(() => {
-  void Promise.all([loadHealth(), loadInvites(), sourcesStore.load(true)])
+  void Promise.all([loadHealth(), loadInvites(), loadDiagnostics(), loadApiKeys(), sourcesStore.load(true)])
 })
 </script>
 
@@ -221,6 +357,186 @@ onMounted(() => {
               吊销
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Diagnostics Card -->
+    <div class="card stack">
+      <div class="row" style="justify-content: space-between">
+        <h2 style="margin: 0; font-size: 1.05rem">诊断监控（缓存 / 环境 / 书源健康）</h2>
+        <button type="button" class="btn-ghost btn-xs" :disabled="diagLoading" @click="loadDiagnostics">
+          刷新诊断
+        </button>
+      </div>
+
+      <StatusBanner v-if="diagUnavailable" kind="warning" :message="diagUnavailable" />
+      <StatusBanner v-if="diagError" kind="error" :message="diagError" dismissible @dismiss="diagError = ''" />
+
+      <div v-if="diagLoading" class="stack">
+        <div class="skeleton-line" />
+        <div class="skeleton-line" style="width: 78%" />
+      </div>
+
+      <template v-else-if="diagnostics">
+        <div class="stats-grid">
+          <div class="state-chip">
+            <span class="muted" style="font-size: 0.78rem">L1 内存缓存命中率</span>
+            <strong style="font-size: 1.25rem">
+              {{ formatHitRate(diagnostics.cache.l1HitRate, diagnostics.cache.l1Hits, diagnostics.cache.l1Misses) }}
+            </strong>
+            <span class="muted" style="font-size: 0.76rem">
+              条目 {{ diagnostics.cache.l1Entries ?? 0 }} · 命中 {{ diagnostics.cache.l1Hits ?? 0 }} / 未中 {{ diagnostics.cache.l1Misses ?? 0 }}
+            </span>
+          </div>
+          <div class="state-chip">
+            <span class="muted" style="font-size: 0.78rem">L2 落盘缓存命中率</span>
+            <strong style="font-size: 1.25rem">
+              {{ formatHitRate(diagnostics.cache.l2HitRate, diagnostics.cache.l2Hits, diagnostics.cache.l2Misses) }}
+            </strong>
+            <span class="muted" style="font-size: 0.76rem">
+              条目 {{ diagnostics.cache.l2Entries ?? 0 }} · 占用 {{ formatSize(diagnostics.cache.l2Bytes ?? 0) }}
+            </span>
+          </div>
+          <div class="state-chip">
+            <span class="muted" style="font-size: 0.78rem">运行环境开关（activeEnv）</span>
+            <div class="row" style="gap: 6px; margin-top: 2px">
+              <span class="badge badge-public">DB: {{ diagnostics.activeEnv.dbType || 'unknown' }}</span>
+              <span class="badge" :class="diagnostics.activeEnv.webviewEnabled ? 'badge-public' : ''">
+                WebView: {{ diagnostics.activeEnv.webviewEnabled ? '启用' : '关闭' }}
+              </span>
+              <span class="badge" :class="diagnostics.activeEnv.encryptedStateEnabled ? 'badge-public' : 'badge-warn'">
+                加密凭据: {{ diagnostics.activeEnv.encryptedStateEnabled ? '已配置' : '未配置' }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="diagnostics.sources.length > 0" class="table-scroll">
+          <table class="diag-table">
+            <thead>
+              <tr>
+                <th>书源</th>
+                <th>范围</th>
+                <th>状态</th>
+                <th>健康度</th>
+                <th>平均延迟</th>
+                <th>连续失败</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="src in diagnostics.sources" :key="src.id">
+                <td>{{ src.name }}</td>
+                <td>
+                  <span class="badge" :class="src.scope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
+                    {{ src.scope }}
+                  </span>
+                </td>
+                <td>{{ src.enabled ? '启用' : '停用' }}</td>
+                <td :style="{ color: healthColor(src.healthScore), fontWeight: 600 }">
+                  {{ src.healthScore.toFixed(0) }}
+                </td>
+                <td>{{ src.avgLatencyMs }} ms</td>
+                <td>{{ src.failStreak }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="muted" style="margin: 0; font-size: 0.85rem">暂无书源健康统计记录。</p>
+      </template>
+    </div>
+
+    <!-- API Keys Management -->
+    <div class="card stack">
+      <div class="row" style="justify-content: space-between">
+        <div>
+          <h2 style="margin: 0; font-size: 1.05rem">API Keys 管理</h2>
+          <span class="muted" style="font-size: 0.8rem">明文密钥仅在创建瞬间展示一次，服务端仅保存哈希与前缀</span>
+        </div>
+        <button type="button" class="btn-ghost btn-xs" :disabled="keysLoading" @click="loadApiKeys">
+          刷新列表
+        </button>
+      </div>
+
+      <StatusBanner v-if="keysUnavailable" kind="warning" :message="keysUnavailable" />
+      <StatusBanner v-if="keysError" kind="error" :message="keysError" dismissible @dismiss="keysError = ''" />
+      <StatusBanner v-if="keysNotice" kind="success" :message="keysNotice" dismissible @dismiss="keysNotice = ''" />
+
+      <div v-if="revealedPlaintextKey" class="key-reveal-box" role="alert">
+        <div class="row" style="justify-content: space-between">
+          <strong>请立即保存此 API Key（关闭后将无法再次查看）</strong>
+          <button type="button" class="btn-ghost btn-xs" @click="dismissPlaintextKey">我已保存，隐藏</button>
+        </div>
+        <code class="key-reveal-value">{{ revealedPlaintextKey }}</code>
+        <div class="row" style="justify-content: flex-end">
+          <button type="button" class="btn-sm" @click="copyPlaintextKey">
+            {{ copiedKey ? '已复制' : '复制密钥' }}
+          </button>
+        </div>
+      </div>
+
+      <form v-if="!keysUnavailable" class="stack" @submit.prevent="createApiKey">
+        <div class="row">
+          <input
+            v-model="newKeyName"
+            placeholder="密钥名称（如：浏览器扩展同步）"
+            required
+            style="flex: 1; min-width: 200px"
+          />
+          <select v-model.number="newKeyTtlHours" aria-label="有效期">
+            <option :value="24">24 小时</option>
+            <option :value="168">7 天</option>
+            <option :value="720">30 天</option>
+            <option :value="2160">90 天</option>
+            <option :value="0">永不过期</option>
+          </select>
+          <button type="submit" :disabled="creatingKey || !newKeyName.trim()">
+            {{ creatingKey ? '创建中...' : '创建 API Key' }}
+          </button>
+        </div>
+        <div class="scopes-grid">
+          <span class="muted" style="font-size: 0.82rem">权限范围：</span>
+          <label v-for="scope in availableScopes" :key="scope" class="check-label" style="font-size: 0.84rem">
+            <input
+              type="checkbox"
+              :checked="newKeyScopes.includes(scope)"
+              @change="toggleKeyScope(scope)"
+            />
+            <code class="mono-code-track">{{ scope }}</code>
+          </label>
+        </div>
+      </form>
+
+      <div v-if="keysLoading" class="stack">
+        <div class="skeleton-line" />
+        <div class="skeleton-line" style="width: 75%" />
+      </div>
+      <p v-else-if="apiKeys.length === 0 && !keysUnavailable" class="muted" style="margin: 0">
+        暂无 API Key。
+      </p>
+      <div v-else class="invite-list">
+        <div v-for="keyItem in apiKeys" :key="keyItem.id" class="invite-row">
+          <div class="stack" style="gap: 4px">
+            <div class="row" style="gap: 8px">
+              <strong>{{ keyItem.name }}</strong>
+              <code class="invite-code">{{ keyItem.keyPrefix }}...</code>
+              <span v-for="s in keyItem.scopes" :key="s" class="badge">{{ s }}</span>
+              <span v-if="keyItem.revoked" class="badge badge-danger">已吊销</span>
+            </div>
+            <span class="muted" style="font-size: 0.8rem">
+              最近使用：{{ keyItem.lastUsedAt ? formatDateTime(keyItem.lastUsedAt) : '从未使用' }} ·
+              过期时间：{{ formatDateTime(keyItem.expiresAt ?? null) }}
+            </span>
+          </div>
+          <button
+            v-if="!keyItem.revoked"
+            type="button"
+            class="btn-ghost btn-xs"
+            style="color: var(--danger)"
+            @click="revokeApiKey(keyItem)"
+          >
+            吊销
+          </button>
         </div>
       </div>
     </div>

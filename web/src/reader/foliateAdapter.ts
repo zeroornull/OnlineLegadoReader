@@ -370,6 +370,15 @@ export class FoliateEpubController {
 
     await view.open(target)
     this.currentBook = view.book ?? null
+    // Sandbox defense-in-depth note (foliate-js@1.0.1):
+    // Both paginator.js:232-234 and fixed-layout.js:85-87 hardcode
+    // `sandbox="allow-same-origin allow-scripts"` on internal/private iframes
+    // because WebKit bug https://bugs.webkit.org/show_bug.cgi?id=218086 breaks
+    // events without `allow-scripts`, and foliate-js directly accesses
+    // `iframe.contentDocument` (requiring `allow-same-origin`).
+    // Dropping either attribute breaks rendering/events on WebKit/iOS PWA.
+    // Mitigations kept intact: epub.js defaults `allowScript = false` (line 712)
+    // and host CSP enforces `script-src 'self'` (inherited by blob: iframes).
 
     if (options.style) {
       this.applyStyles(options.style)

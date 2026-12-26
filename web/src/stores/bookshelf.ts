@@ -3,12 +3,15 @@ import { defineStore } from 'pinia'
 import {
   api,
   isOptionalEndpointError,
+  isServiceUnavailableError,
   type AddBookshelfPayload,
   type BookshelfItemDto,
   type BookType,
+  type CheckUpdatesResult,
   type UpdateProgressPayload,
 } from '../api/client'
 import { chapterCache } from '../services/chapterCache'
+import { coverCache } from '../services/coverCache'
 import { useAuthStore } from './auth'
 
 export type BookshelfSort = 'lastRead' | 'name' | 'progress'
@@ -143,6 +146,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
       items.value = items.value.filter((i) => i.bookId !== book.bookId)
       if (userId !== undefined) {
         await chapterCache.deleteBook(userId, `${book.type}:${book.bookId}`)
+        coverCache.invalidateBook(userId, book.bookId)
       }
       return true
     } catch (e) {
@@ -154,6 +158,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
             items.value = items.value.filter((i) => i.bookId !== book.bookId)
             if (userId !== undefined) {
               await chapterCache.deleteBook(userId, `${book.type}:${book.bookId}`)
+              coverCache.invalidateBook(userId, book.bookId)
             }
             return true
           } catch (inner) {
@@ -186,6 +191,25 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     await api.updateProgress(payload)
   }
 
+  async function checkUpdates(): Promise<CheckUpdatesResult | null> {
+    error.value = ''
+    notice.value = ''
+    try {
+      const result = await api.checkBookshelfUpdates()
+      await load(true)
+      const failedText = result.failed ? `，失败 ${result.failed} 本` : ''
+      notice.value = `更新检查完成：已检查 ${result.checked} 本，发现更新 ${result.updated} 本${failedText}`
+      return result
+    } catch (e) {
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        notice.value = '后端尚未启用书架更新检查接口（POST /api/bookshelf/check-updates）。'
+        return null
+      }
+      error.value = e instanceof Error ? e.message : '检查更新失败'
+      return null
+    }
+  }
+
   return {
     items,
     filteredItems,
@@ -205,6 +229,7 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     removeBook,
     patchLocalProgress,
     syncProgress,
+    checkUpdates,
     reset,
   }
 })

@@ -10,6 +10,17 @@ import { formatPct, formatRelativeTime } from '../utils/format'
 const bookshelf = useBookshelfStore()
 const confirmBook = ref<BookshelfItemDto | null>(null)
 const deleting = ref(false)
+const checkingUpdates = ref(false)
+
+async function runCheckUpdates() {
+  if (checkingUpdates.value) return
+  checkingUpdates.value = true
+  try {
+    await bookshelf.checkUpdates()
+  } finally {
+    checkingUpdates.value = false
+  }
+}
 
 const filterOptions: ReadonlyArray<{ id: BookshelfFilter; label: string }> = [
   { id: 'ALL', label: '全部' },
@@ -52,6 +63,14 @@ onMounted(() => {
         </p>
       </div>
       <div class="row">
+        <button
+          type="button"
+          class="btn-ghost"
+          :disabled="checkingUpdates"
+          @click="runCheckUpdates"
+        >
+          {{ checkingUpdates ? '检查中...' : '检查更新' }}
+        </button>
         <RouterLink to="/local-upload">
           <button type="button" class="btn-ghost">导入 TXT / EPUB</button>
         </RouterLink>

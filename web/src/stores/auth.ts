@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError, api, type UserProfile } from '../api/client'
 import { chapterCache } from '../services/chapterCache'
+import { coverCache } from '../services/coverCache'
 import { useBookshelfStore } from './bookshelf'
 import { useSourcesStore } from './sources'
 
@@ -27,6 +28,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function clearUserScopedState() {
     void chapterCache.clear()
+    coverCache.clear()
     useBookshelfStore().reset()
     useSourcesStore().reset()
   }

@@ -250,6 +250,11 @@ export class ApiError extends Error {
     return this.status === 404 || this.status === 405 || this.status === 501
   }
 
+  /** True when the backend reports an unconfigured or temporarily disabled feature (e.g. encryption key missing). */
+  get isServiceUnavailable(): boolean {
+    return this.status === 503
+  }
+
   get isUnauthorized(): boolean {
     return this.status === 401
   }
@@ -257,4 +262,188 @@ export class ApiError extends Error {
 
 export function isOptionalEndpointError(err: unknown): boolean {
   return err instanceof ApiError && err.isOptionalUnavailable
+}
+
+export function isServiceUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && err.isServiceUnavailable
+}
+
+// ---------- Phase 2 Contracts ----------
+
+export type SourceDebugStage = 'FULL' | 'SEARCH' | 'EXPLORE' | 'BOOK_INFO' | 'TOC' | 'CONTENT'
+
+export interface SourceDebugRequest {
+  stage: SourceDebugStage
+  keyword?: string
+  url?: string
+}
+
+export interface SourceDebugStepDto {
+  stage: string
+  stepName: string
+  ok: boolean
+  elapsedMs: number
+  requestMethod?: string | null
+  requestUrl?: string | null
+  statusCode?: number | null
+  detectedCharset?: string | null
+  rawPreview?: string | null
+  matchedCount?: number | null
+  sampleItems?: string[] | null
+  jsLogs?: string[] | null
+  errorMessage?: string | null
+}
+
+export interface SourceDebugResponse {
+  sourceId: number
+  sourceName: string
+  ok: boolean
+  steps: SourceDebugStepDto[]
+}
+
+export interface ExploreCategoryDto {
+  title: string
+  url: string
+  isHeader?: boolean
+}
+
+export interface ExploreCategoriesResponse {
+  sourceId: number
+  categories: ExploreCategoryDto[]
+}
+
+export interface SourceSubscriptionDto {
+  id: number
+  name: string
+  url: string
+  scope: SourceScope
+  ownerId?: number | null
+  enabled: boolean
+  autoUpdate?: boolean
+  lastSyncedAt?: number | null
+  lastStatus?: string | null
+  lastError?: string | null
+  sourceCount?: number | null
+  updatedAt?: number | null
+}
+
+export interface CreateSubscriptionPayload {
+  name?: string
+  url: string
+  scope?: SourceScope
+  enabled?: boolean
+}
+
+export interface UpdateSubscriptionPayload {
+  name?: string
+  url?: string
+  enabled?: boolean
+}
+
+export interface SubscriptionSyncResult {
+  added: number
+  updated: number
+  unchanged: number
+  removedCandidates: number
+  invalidCount: number
+}
+
+export interface ApiKeyDto {
+  id: number
+  name: string
+  keyPrefix: string
+  scopes: string[]
+  createdAt?: number | null
+  expiresAt?: number | null
+  lastUsedAt?: number | null
+  revoked?: boolean
+}
+
+export interface CreateApiKeyPayload {
+  name: string
+  scopes: string[]
+  ttlHours?: number | null
+}
+
+export interface CreateApiKeyResponse {
+  apiKey: ApiKeyDto
+  plaintextKey: string
+}
+
+export interface UserSourceStateDto {
+  sourceId: number
+  hasCookies: boolean
+  hasLoginHeader: boolean
+  variableKeys: string[]
+  updatedAt?: number | null
+}
+
+export interface UpdateUserSourceStatePayload {
+  cookies?: string | null
+  loginHeader?: string | null
+  variables?: Record<string, string> | null
+  clearCookies?: boolean
+  clearLoginHeader?: boolean
+}
+
+export interface SwitchCandidateDto {
+  sourceId: number
+  sourceName: string
+  sourceScope?: SourceScope
+  bookUrl: string
+  name: string
+  author?: string
+  latestChapter?: string | null
+  coverUrl?: string | null
+  healthScore?: number | null
+  latencyMs?: number | null
+  chapterCount?: number | null
+  matchScore?: number | null
+}
+
+export interface SwitchSourcePayload {
+  sourceId: number
+  bookUrl: string
+  sourceName?: string
+  latestChapter?: string | null
+  coverUrl?: string | null
+}
+
+export interface CheckUpdatesDetailDto {
+  bookId: number
+  name?: string
+  latestChapter?: string | null
+  hasUpdate?: boolean
+}
+
+export interface CheckUpdatesResult {
+  checked: number
+  updated: number
+  failed?: number
+  details?: CheckUpdatesDetailDto[]
+}
+
+export interface DiagnosticsCacheStats {
+  l1Hits?: number
+  l1Misses?: number
+  l1Entries?: number
+  l1HitRate?: number
+  l2Hits?: number
+  l2Misses?: number
+  l2Entries?: number
+  l2Bytes?: number
+  l2HitRate?: number
+}
+
+export interface DiagnosticsActiveEnv {
+  dbType?: string
+  webviewEnabled?: boolean
+  encryptedStateEnabled?: boolean
+  [key: string]: unknown
+}
+
+export interface AdminDiagnosticsResponse {
+  cache: DiagnosticsCacheStats
+  sources: BookSourceDto[]
+  activeEnv: DiagnosticsActiveEnv
 }
