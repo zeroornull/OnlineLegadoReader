@@ -6,21 +6,20 @@ services:
     image: online-reader:local
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8080}:8080"
+      # Bind to loopback only by default; place a TLS reverse proxy in front for production.
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    # Authoritative runtime config (AUTH_SECRET, DB_TYPE, REQUIRE_INVITE_CODE,
+    # MAX_UPLOAD_BYTES, JAVA_OPTS, PostgreSQL credentials, etc.) comes from ../.env.
     env_file:
       - path: ../.env
         required: false
+    # Only container-fixed bindings and volume paths live here so env_file values are never shadowed.
     environment:
       HOST: 0.0.0.0
       PORT: 8080
-      DB_TYPE: ${DB_TYPE:-sqlite}
       DATA_DIR: /data
       SQLITE_PATH: /data/online-reader.db
       STATIC_WEB_DIR: /app/web
-      REQUIRE_INVITE_CODE: ${REQUIRE_INVITE_CODE:-true}
-      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-52428800}
-      AUTH_SECRET: ${AUTH_SECRET:-change-me-to-a-long-random-secret-in-production}
-      JAVA_OPTS: ${JAVA_OPTS:--XX:+UseCompactObjectHeaders -XX:+UseG1GC --enable-native-access=ALL-UNNAMED -Xmx512m}
     volumes:
       - reader_data:/data
     networks:
@@ -30,6 +29,7 @@ services:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/health || exit 1"]
       interval: 30s
       timeout: 5s
+      start_period: 20s
       retries: 3
 
   # Optional headless Chromium CDP sidecar for Legado webView sources.

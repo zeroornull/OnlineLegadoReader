@@ -9,6 +9,7 @@ object UsersTable : Table("users") {
     val role = varchar("role", 16) // ADMIN | USER
     val quotaBytes = long("quota_bytes").default(200L * 1024 * 1024)
     val disabled = bool("disabled").default(false)
+    val tokenVersion = integer("token_version").default(0)
     val createdAt = long("created_at")
 
     override val primaryKey = PrimaryKey(id)
@@ -123,6 +124,13 @@ object UserBookmarksTable : Table("user_bookmarks") {
     }
 }
 
+object BootstrapLockTable : Table("bootstrap_lock") {
+    val id = integer("id")
+    val updatedAt = long("updated_at")
+
+    override val primaryKey = PrimaryKey(id)
+}
+
 val ALL_TABLES = arrayOf(
     UsersTable,
     InviteCodesTable,
@@ -132,4 +140,5 @@ val ALL_TABLES = arrayOf(
     BookshelfItemsTable,
     ChapterCacheTable,
     UserBookmarksTable,
+    BootstrapLockTable,
 )

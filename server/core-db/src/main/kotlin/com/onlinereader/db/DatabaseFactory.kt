@@ -2,12 +2,25 @@ package com.onlinereader.db
 
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
+import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.SchemaUtils
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import java.io.Closeable
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.Connection
+
+const val BOOTSTRAP_LOCK_ROW_ID: Int = 1
+const val POSTGRES_BOOTSTRAP_ADVISORY_LOCK_KEY: Long = 0x4F52_424F_4F54_0001L
+
+internal const val POSTGRES_BOOTSTRAP_ADVISORY_LOCK_SQL: String =
+    "SELECT pg_advisory_xact_lock($POSTGRES_BOOTSTRAP_ADVISORY_LOCK_KEY)"
+internal const val POSTGRES_ADD_TOKEN_VERSION_SQL: String =
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0"
+internal const val SQLITE_ADD_TOKEN_VERSION_SQL: String =
+    "ALTER TABLE \"users\" ADD COLUMN \"token_version\" INTEGER NOT NULL DEFAULT 0"
 
 class DatabaseHandle(
     val database: Database,
@@ -30,8 +43,107 @@ object DatabaseFactory {
         transaction(db) {
             SchemaUtils.create(*ALL_TABLES)
         }
+        ensureMigrations(db, config.type)
+        seedBootstrapLockRow(db)
 
         return DatabaseHandle(db, hikari, config.type)
+    }
+
+    /**
+     * Runs idempotent additive migrations for existing databases created before newer
+     * columns (such as `users.token_version`) were introduced.
+     */
+    fun ensureMigrations(database: Database, dbType: DbType) {
+        transaction(database) {
+            val conn = connection.connection as Connection
+            when (dbType) {
+                DbType.SQLITE -> {
+                    if (sqliteTableExists(conn, "users") && !sqliteHasColumn(conn, "users", "token_version")) {
+                        conn.createStatement().use { stmt ->
+                            stmt.execute(SQLITE_ADD_TOKEN_VERSION_SQL)
+                        }
+                    }
+                }
+                DbType.POSTGRES -> {
+                    if (postgresTableExists(conn, "users") && !postgresHasColumn(conn, "users", "token_version")) {
+                        conn.createStatement().use { stmt ->
+                            stmt.execute(POSTGRES_ADD_TOKEN_VERSION_SQL)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun seedBootstrapLockRow(database: Database) {
+        transaction(database) {
+            val conn = connection.connection as Connection
+            conn.prepareStatement(
+                "INSERT INTO bootstrap_lock (id, updated_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING",
+            ).use { ps ->
+                ps.setInt(1, BOOTSTRAP_LOCK_ROW_ID)
+                ps.setLong(2, 0L)
+                ps.executeUpdate()
+            }
+        }
+    }
+
+    private fun sqliteTableExists(conn: Connection, tableName: String): Boolean {
+        conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?)",
+        ).use { ps ->
+            ps.setString(1, tableName)
+            ps.executeQuery().use { rs ->
+                return rs.next()
+            }
+        }
+    }
+
+    private fun sqliteHasColumn(conn: Connection, tableName: String, columnName: String): Boolean {
+        conn.createStatement().use { stmt ->
+            stmt.executeQuery("PRAGMA table_info(\"$tableName\")").use { rs ->
+                while (rs.next()) {
+                    if (rs.getString("name").equals(columnName, ignoreCase = true)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun postgresTableExists(conn: Connection, tableName: String): Boolean {
+        conn.prepareStatement(
+            """
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = current_schema()
+              AND table_name = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, tableName)
+            ps.executeQuery().use { rs ->
+                return rs.next()
+            }
+        }
+    }
+
+    private fun postgresHasColumn(conn: Connection, tableName: String, columnName: String): Boolean {
+        conn.prepareStatement(
+            """
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = ?
+              AND column_name = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, tableName)
+            ps.setString(2, columnName)
+            ps.executeQuery().use { rs ->
+                return rs.next()
+            }
+        }
     }
 
     private fun buildSqlitePool(config: DatabaseConfig): HikariDataSource {
@@ -61,5 +173,58 @@ object DatabaseFactory {
             transactionIsolation = "TRANSACTION_REPEATABLE_READ"
         }
         return HikariDataSource(hc)
+    }
+}
+
+internal fun isPostgresDatabase(db: Database): Boolean =
+    db.vendor.equals("postgresql", ignoreCase = true) ||
+        db.dialect.name.contains("postgres", ignoreCase = true)
+
+/**
+ * Executes [block] inside a top-level serialized transaction suitable for race-free
+ * first-user-admin bootstrap and single-use invite consumption.
+ *
+ * - On PostgreSQL: opens a `TRANSACTION_READ_COMMITTED` transaction and acquires
+ *   `pg_advisory_xact_lock(POSTGRES_BOOTSTRAP_ADVISORY_LOCK_KEY)` as the very first
+ *   statement so subsequent queries inside [block] see commits made by the prior lock holder.
+ * - On SQLite: upserts the single row in [BootstrapLockTable] as the very first statement
+ *   to upgrade the connection immediately to a RESERVED write lock, serializing callers both
+ *   in-process (via the single-writer Hikari pool) and across processes (via `busy_timeout`).
+ *
+ * Do not call inside an existing PostgreSQL transaction with isolation stricter than
+ * `TRANSACTION_READ_COMMITTED`.
+ */
+fun <T> withBootstrapLock(db: Database, block: Transaction.() -> T): T {
+    if (isPostgresDatabase(db)) {
+        val currentTx = TransactionManager.currentOrNull()
+        if (currentTx != null &&
+            currentTx.db === db &&
+            currentTx.transactionIsolation > Connection.TRANSACTION_READ_COMMITTED
+        ) {
+            throw IllegalStateException(
+                "withBootstrapLock must be called outside a REPEATABLE_READ/SERIALIZABLE " +
+                    "PostgreSQL transaction so post-lock reads observe committed rows.",
+            )
+        }
+        return transaction(
+            db = db,
+            transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
+        ) {
+            exec(POSTGRES_BOOTSTRAP_ADVISORY_LOCK_SQL)
+            block()
+        }
+    }
+
+    return transaction(db = db) {
+        val conn = connection.connection as Connection
+        conn.prepareStatement(
+            "INSERT INTO bootstrap_lock (id, updated_at) VALUES (?, ?) " +
+                "ON CONFLICT (id) DO UPDATE SET updated_at = excluded.updated_at",
+        ).use { ps ->
+            ps.setInt(1, BOOTSTRAP_LOCK_ROW_ID)
+            ps.setLong(2, System.currentTimeMillis())
+            ps.executeUpdate()
+        }
+        block()
     }
 }
