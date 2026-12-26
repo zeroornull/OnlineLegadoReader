@@ -60,6 +60,77 @@ internal const val CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL: Strin
     "CREATE UNIQUE INDEX IF NOT EXISTS $BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME " +
         "ON book_sources (owner_id, source_url) WHERE scope = 'PRIVATE'"
 
+internal const val USER_HIGHLIGHTS_USER_BOOK_INDEX_NAME: String =
+    "idx_user_highlights_user_book"
+internal const val USER_HIGHLIGHTS_BOOK_INDEX_NAME: String =
+    "idx_user_highlights_book_id"
+internal const val READING_DAILY_STATS_USER_DATE_INDEX_NAME: String =
+    "idx_reading_daily_stats_user_date"
+internal const val READING_DAILY_STATS_BOOK_INDEX_NAME: String =
+    "idx_reading_daily_stats_book_id"
+
+internal val SQLITE_CREATE_USER_HIGHLIGHTS_TABLE_SQL: String =
+    """
+    CREATE TABLE IF NOT EXISTS user_highlights (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id BIGINT NOT NULL REFERENCES users(id),
+        book_id BIGINT NOT NULL REFERENCES books(id),
+        chapter_idx INTEGER NOT NULL,
+        start_locator TEXT NOT NULL,
+        end_locator TEXT,
+        excerpt TEXT NOT NULL,
+        note TEXT,
+        color VARCHAR(24) NOT NULL DEFAULT 'amber',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """.trimIndent()
+
+internal val POSTGRES_CREATE_USER_HIGHLIGHTS_TABLE_SQL: String =
+    """
+    CREATE TABLE IF NOT EXISTS user_highlights (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id),
+        book_id BIGINT NOT NULL REFERENCES books(id),
+        chapter_idx INTEGER NOT NULL,
+        start_locator TEXT NOT NULL,
+        end_locator TEXT,
+        excerpt TEXT NOT NULL,
+        note TEXT,
+        color VARCHAR(24) NOT NULL DEFAULT 'amber',
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )
+    """.trimIndent()
+
+internal const val CREATE_USER_HIGHLIGHTS_USER_BOOK_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $USER_HIGHLIGHTS_USER_BOOK_INDEX_NAME " +
+        "ON user_highlights (user_id, book_id)"
+internal const val CREATE_USER_HIGHLIGHTS_BOOK_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $USER_HIGHLIGHTS_BOOK_INDEX_NAME " +
+        "ON user_highlights (book_id)"
+
+internal val CREATE_READING_DAILY_STATS_TABLE_SQL: String =
+    """
+    CREATE TABLE IF NOT EXISTS reading_daily_stats (
+        user_id BIGINT NOT NULL REFERENCES users(id),
+        stat_date VARCHAR(10) NOT NULL,
+        book_id BIGINT NOT NULL REFERENCES books(id),
+        duration_seconds INTEGER NOT NULL DEFAULT 0,
+        chapters_read INTEGER NOT NULL DEFAULT 0,
+        chars_read BIGINT NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (user_id, stat_date, book_id)
+    )
+    """.trimIndent()
+
+internal const val CREATE_READING_DAILY_STATS_USER_DATE_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $READING_DAILY_STATS_USER_DATE_INDEX_NAME " +
+        "ON reading_daily_stats (user_id, stat_date)"
+internal const val CREATE_READING_DAILY_STATS_BOOK_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $READING_DAILY_STATS_BOOK_INDEX_NAME " +
+        "ON reading_daily_stats (book_id)"
+
 private const val COUNT_DUPLICATE_PUBLIC_BOOK_SOURCES_SQL: String =
     "SELECT COUNT(*) FROM (" +
         "SELECT source_url FROM book_sources " +
@@ -108,8 +179,8 @@ object DatabaseFactory {
      * Runs idempotent additive migrations for existing databases created before newer
      * tables, columns, or indexes (such as `users.token_version`, `user_source_state.variables_enc`,
      * `books` update-check columns, `bookshelf_items.last_seen_chapter_count`,
-     * `book_sources` partial unique indexes, `source_subscriptions`, and `api_keys`)
-     * were introduced.
+     * `book_sources` partial unique indexes, `source_subscriptions`, `api_keys`,
+     * `user_highlights`, and `reading_daily_stats`) were introduced.
      */
     fun ensureMigrations(database: Database, dbType: DbType) {
         transaction(database) {
@@ -139,6 +210,7 @@ object DatabaseFactory {
                         SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
+                    ensurePhase3Tables(conn, dbType)
                 }
                 DbType.POSTGRES -> {
                     addColumnIfMissingPostgres(conn, "users", "token_version", POSTGRES_ADD_TOKEN_VERSION_SQL)
@@ -173,8 +245,24 @@ object DatabaseFactory {
                         POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
+                    ensurePhase3Tables(conn, dbType)
                 }
             }
+        }
+    }
+
+    private fun ensurePhase3Tables(conn: Connection, dbType: DbType) {
+        val createHighlightsSql = when (dbType) {
+            DbType.SQLITE -> SQLITE_CREATE_USER_HIGHLIGHTS_TABLE_SQL
+            DbType.POSTGRES -> POSTGRES_CREATE_USER_HIGHLIGHTS_TABLE_SQL
+        }
+        conn.createStatement().use { stmt ->
+            stmt.execute(createHighlightsSql)
+            stmt.execute(CREATE_USER_HIGHLIGHTS_USER_BOOK_INDEX_SQL)
+            stmt.execute(CREATE_USER_HIGHLIGHTS_BOOK_INDEX_SQL)
+            stmt.execute(CREATE_READING_DAILY_STATS_TABLE_SQL)
+            stmt.execute(CREATE_READING_DAILY_STATS_USER_DATE_INDEX_SQL)
+            stmt.execute(CREATE_READING_DAILY_STATS_BOOK_INDEX_SQL)
         }
     }
 
