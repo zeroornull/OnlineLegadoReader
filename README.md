@@ -67,6 +67,14 @@ cd server
 .\gradlew.bat :app-api:run
 ```
 
+Running the packaged fat JAR directly on JDK 25 (with `--enable-native-access=ALL-UNNAMED` to suppress the SQLite JDBC native-access warning):
+
+```bash
+cd server
+./gradlew :app-api:shadowJar
+java --enable-native-access=ALL-UNNAMED -jar app-api/build/libs/online-reader-server-all.jar
+```
+
 **Frontend (Node 20+):**
 
 ```bash

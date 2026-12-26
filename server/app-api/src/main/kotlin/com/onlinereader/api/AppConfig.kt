@@ -2,6 +2,8 @@ package com.onlinereader.api
 
 import com.onlinereader.db.DatabaseConfig
 import com.onlinereader.db.DbType
+import com.onlinereader.db.SecretCipher
+import java.net.URI
 import java.nio.file.Path
 import java.security.SecureRandom
 import java.util.Base64
@@ -33,6 +35,9 @@ data class AppConfig(
     val prefetchAhead: Int = 2,
     val prefetchMaxConcurrency: Int = 2,
     val maxImportPayloadBytes: Int = 5 * 1024 * 1024,
+    val sourceStateEncKey: String? = null,
+    val webviewCdpUrl: String? = null,
+    val sourceHealthEvictMaxIdleMinutes: Long = 24L * 60L,
     /**
      * MUST remain false in production. Only tests constructing AppConfig directly may opt into
      * loopback fixtures via an injected SafeHttpClient/HttpFetcher.
@@ -42,6 +47,19 @@ data class AppConfig(
     init {
         require(!isWeakOrPlaceholderSecret(authSecret)) {
             "AUTH_SECRET must be at least $MIN_AUTH_SECRET_LENGTH characters and must not be a placeholder value."
+        }
+        val encKey = sourceStateEncKey?.trim().orEmpty()
+        if (encKey.isNotEmpty()) {
+            SecretCipher.fromEncodedKey(encKey, authSecret = authSecret)
+        }
+        val cdp = webviewCdpUrl?.trim().orEmpty()
+        if (cdp.isNotEmpty()) {
+            val uri = runCatching { URI(cdp) }.getOrNull()
+                ?: throw IllegalArgumentException("Invalid WEBVIEW_CDP_URL: $cdp")
+            val scheme = uri.scheme?.lowercase()
+            require((scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()) {
+                "WEBVIEW_CDP_URL must be an http/https URL with a host."
+            }
         }
     }
 
@@ -185,6 +203,12 @@ data class AppConfig(
                     ?: 15,
                 prefetchAhead = env["PREFETCH_AHEAD"]?.toIntOrNull()?.coerceIn(0, 10) ?: 2,
                 prefetchMaxConcurrency = env["PREFETCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 8) ?: 2,
+                sourceStateEncKey = env[SecretCipher.ENV_VAR_NAME]?.trim()?.takeIf { it.isNotEmpty() },
+                webviewCdpUrl = env["WEBVIEW_CDP_URL"]?.trim()?.takeIf { it.isNotEmpty() },
+                sourceHealthEvictMaxIdleMinutes = env["SOURCE_HEALTH_EVICT_MAX_IDLE_MINUTES"]
+                    ?.toLongOrNull()
+                    ?.coerceAtLeast(1L)
+                    ?: (24L * 60L),
                 // Always enforce SSRF protection in production configuration.
                 allowPrivateHosts = false,
             )

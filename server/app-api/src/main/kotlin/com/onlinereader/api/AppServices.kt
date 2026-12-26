@@ -7,21 +7,36 @@ import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.ChapterPrefetcher
 import com.onlinereader.cache.FileL2ChapterStore
 import com.onlinereader.cache.TwoTierChapterCache
+import com.onlinereader.crawler.BookUpdateScheduler
 import com.onlinereader.crawler.HostRateLimiter
 import com.onlinereader.crawler.SafeHttpClient
 import com.onlinereader.crawler.SearchFanoutScheduler
 import com.onlinereader.crawler.SingleFlight
 import com.onlinereader.crawler.SourceCircuitBreaker
+import com.onlinereader.crawler.SourceFallbackSelector
 import com.onlinereader.crawler.SourceHealthTracker
+import com.onlinereader.crawler.SsrfGuard
+import com.onlinereader.db.ApiKeyRepository
 import com.onlinereader.db.DatabaseFactory
 import com.onlinereader.db.DatabaseHandle
+import com.onlinereader.db.SecretCipher
+import com.onlinereader.db.UserSourceStateRepository
 import com.onlinereader.localbook.EpubMetadataExtractor
 import com.onlinereader.localbook.EpubValidator
 import com.onlinereader.localbook.LocalBookStorage
 import com.onlinereader.localbook.TxtBookIndexService
+import com.onlinereader.source.debug.BookSourceDebugger
+import com.onlinereader.source.http.CdpWebViewFetcher
 import com.onlinereader.source.http.HttpFetcher
+import com.onlinereader.source.http.InMemoryUserCookieStore
+import com.onlinereader.source.http.InMemoryUserVariableStore
 import com.onlinereader.source.http.UserSourceContext
+import com.onlinereader.source.http.WebViewFetcher
 import com.onlinereader.source.runner.BookSourceRunner
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,9 +100,24 @@ class AppServices(
     rateLimiterOverride: HostRateLimiter? = null,
     sourceHealthTrackerOverride: SourceHealthTracker? = null,
     bookSourceRunnerOverride: BookSourceRunner? = null,
+    webViewFetcherOverride: WebViewFetcher? = null,
 ) : Closeable {
 
     val dbHandle: DatabaseHandle = DatabaseFactory.init(config.database)
+
+    val secretCipher: SecretCipher? = config.sourceStateEncKey
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { SecretCipher.fromEncodedKey(it, authSecret = config.authSecret) }
+
+    val userSourceStateRepo: UserSourceStateRepository = UserSourceStateRepository(
+        database = dbHandle.database,
+        cipher = secretCipher,
+    )
+
+    val apiKeyRepo: ApiKeyRepository = ApiKeyRepository(
+        database = dbHandle.database,
+    )
 
     val authService: AuthService = AuthService(
         db = dbHandle.database,
@@ -95,6 +125,7 @@ class AppServices(
         tokenTtlSeconds = config.tokenTtlSeconds,
         requireInviteCode = config.requireInviteCode,
         defaultQuotaBytes = config.defaultUserQuotaBytes,
+        apiKeyRepo = apiKeyRepo,
     )
 
     val registerRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
@@ -183,6 +214,30 @@ class AppServices(
         perSourceTimeoutMs = config.searchPerSourceTimeoutMs,
     )
 
+    val bookUpdateScheduler: BookUpdateScheduler = BookUpdateScheduler(
+        healthTracker = sourceHealthTracker,
+        rateLimiter = null,
+        maxConcurrency = config.searchMaxConcurrency.coerceAtMost(4),
+        perBookTimeoutMs = config.searchPerSourceTimeoutMs,
+    )
+
+    val sourceFallbackSelector: SourceFallbackSelector = SourceFallbackSelector(
+        healthTracker = sourceHealthTracker,
+    )
+
+    val webViewFetcher: WebViewFetcher? = webViewFetcherOverride
+        ?: config.webviewCdpUrl
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { endpoint ->
+                CdpWebViewFetcher(
+                    cdpEndpoint = endpoint,
+                    urlValidator = { url -> SsrfGuard.validateUrl(url, allowPrivateHosts = false) },
+                )
+            }
+
+    val bookSourceDebugger: BookSourceDebugger = BookSourceDebugger()
+
     val chapterSingleFlight: SingleFlight<String, CachedChapter> = SingleFlight()
     val tocSingleFlight: SingleFlight<String, CachedToc> = SingleFlight()
 
@@ -224,6 +279,8 @@ class AppServices(
         val maxAge = Duration.ofHours(config.l2CacheTtlHours.coerceAtLeast(1L))
         chapterCache.evictExpired(maxAge, nowMs)
         chapterCache.trimL2ToMaxBytes(config.l2CacheMaxTotalBytes)
+        val healthIdleMs = Duration.ofMinutes(config.sourceHealthEvictMaxIdleMinutes.coerceAtLeast(1L)).toMillis()
+        sourceHealthTracker.evictStale(healthIdleMs, nowMs)
     }
 
     private val ownsBookSourceRunner: Boolean = bookSourceRunnerOverride == null
@@ -233,11 +290,65 @@ class AppServices(
      * Constructs a fresh isolated execution context scoped strictly to one `(userId, sourceId)` call.
      * Cookies, login headers, source variables, and Rhino cache bridges are never shared across users.
      */
-    fun newUserSourceContext(userId: Long): UserSourceContext = UserSourceContext(userId = userId)
+    fun newUserSourceContext(
+        userId: Long,
+        sourceId: Long? = null,
+        sourceUrl: String? = null,
+    ): UserSourceContext {
+        val cookieStore = InMemoryUserCookieStore()
+        var variableStore = InMemoryUserVariableStore()
+        var loginHeader: String? = null
+
+        if (sourceId != null && userSourceStateRepo.isEncryptionConfigured) {
+            val saved = userSourceStateRepo.get(userId, sourceId)
+            if (saved != null) {
+                loginHeader = saved.loginHeader?.takeIf { it.isNotBlank() }
+                val rawCookies = saved.cookies?.trim().orEmpty()
+                if (rawCookies.isNotEmpty()) {
+                    if (rawCookies.startsWith("{")) {
+                        val parsedObj = runCatching { stateJson.parseToJsonElement(rawCookies) as? JsonObject }.getOrNull()
+                        if (parsedObj != null) {
+                            parsedObj.forEach { (hostKey, elem) ->
+                                val value = (elem as? JsonPrimitive)?.contentOrNull
+                                if (!value.isNullOrBlank()) {
+                                    cookieStore.setCookie(hostKey, value)
+                                }
+                            }
+                        } else if (!sourceUrl.isNullOrBlank()) {
+                            cookieStore.setCookie(sourceUrl, rawCookies)
+                        }
+                    } else if (!sourceUrl.isNullOrBlank()) {
+                        cookieStore.setCookie(sourceUrl, rawCookies)
+                    }
+                }
+                val rawVars = saved.variablesJson?.trim().orEmpty()
+                if (rawVars.isNotEmpty()) {
+                    val parsedVars = runCatching { stateJson.parseToJsonElement(rawVars) as? JsonObject }.getOrNull()
+                    if (parsedVars != null) {
+                        val map = LinkedHashMap<String, String>()
+                        parsedVars.forEach { (k, v) ->
+                            val str = (v as? JsonPrimitive)?.contentOrNull
+                            if (str != null) map[k] = str
+                        }
+                        variableStore = InMemoryUserVariableStore(map)
+                    }
+                }
+            }
+        }
+
+        return UserSourceContext(
+            userId = userId,
+            cookieStore = cookieStore,
+            variableStore = variableStore,
+            loginHeader = loginHeader,
+            webViewFetcher = webViewFetcher,
+        )
+    }
 
     override fun close() {
         closeQuietly { cacheEvictionJob.cancel() }
         closeQuietly { maintenanceScope.cancel() }
+        closeQuietly { bookUpdateScheduler.close() }
         closeQuietly { chapterPrefetcher.close() }
         if (ownsBookSourceRunner) {
             closeQuietly { bookSourceRunner.close() }
@@ -258,5 +369,6 @@ class AppServices(
 
     private companion object {
         const val HEALTH_PERSIST_DEBOUNCE_MS: Long = 5_000L
+        val stateJson: Json = Json { ignoreUnknownKeys = true }
     }
 }

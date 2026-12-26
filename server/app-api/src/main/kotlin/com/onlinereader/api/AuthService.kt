@@ -3,6 +3,7 @@ package com.onlinereader.api
 import at.favre.lib.crypto.bcrypt.BCrypt
 import com.github.benmanes.caffeine.cache.Cache
 import com.github.benmanes.caffeine.cache.Caffeine
+import com.onlinereader.db.ApiKeyRepository
 import com.onlinereader.db.InviteCodesTable
 import com.onlinereader.db.UsersTable
 import com.onlinereader.db.withBootstrapLock
@@ -32,8 +33,14 @@ data class AuthPrincipal(
     val username: String,
     val role: String,
     val tokenVersion: Int = 0,
+    val isApiKey: Boolean = false,
+    val apiKeyScopes: Set<String> = emptySet(),
 ) {
-    val isAdmin: Boolean get() = role == "ADMIN"
+    val isAdmin: Boolean get() = role == "ADMIN" && !isApiKey
+    fun hasAnyScope(vararg scopes: String): Boolean {
+        if (!isApiKey) return true
+        return scopes.any { it in apiKeyScopes }
+    }
 }
 
 private data class CachedUserAuthState(
@@ -52,6 +59,7 @@ class AuthService(
     private val requireInviteCode: Boolean,
     private val defaultQuotaBytes: Long = 200L * 1024 * 1024,
     userStateCacheTtlSeconds: Long = 20L,
+    private val apiKeyRepo: ApiKeyRepository? = null,
 ) {
     private val rng = SecureRandom()
 
@@ -278,6 +286,25 @@ class AuthService(
     }
 
     suspend fun authenticateToken(bearerToken: String): AuthPrincipal {
+        if (bearerToken.startsWith(ApiKeyRepository.API_KEY_PREFIX)) {
+            val repo = apiKeyRepo ?: throw AuthException(401, "API key authentication is not enabled")
+            val keyRecord = withContext(Dispatchers.IO) {
+                repo.verifyKey(bearerToken, touchLastUsed = true)
+            } ?: throw AuthException(401, "Invalid, revoked, or expired API key")
+            val state = loadUserAuthState(keyRecord.userId) ?: throw AuthException(401, "User not found")
+            if (state.disabled) {
+                throw AuthException(403, "Account is disabled")
+            }
+            // API keys never inherit ADMIN privileges, even when owned by an ADMIN account.
+            return AuthPrincipal(
+                userId = state.userId,
+                username = state.username,
+                role = "USER",
+                tokenVersion = state.tokenVersion,
+                isApiKey = true,
+                apiKeyScopes = keyRecord.scopes.map { it.lowercase() }.toSet(),
+            )
+        }
         val parsed = verifyToken(bearerToken) ?: throw AuthException(401, "Invalid or expired token")
         val state = loadUserAuthState(parsed.userId) ?: throw AuthException(401, "User not found")
         if (state.disabled) {

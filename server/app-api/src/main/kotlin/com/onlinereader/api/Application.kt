@@ -2,6 +2,8 @@ package com.onlinereader.api
 
 import com.onlinereader.crawler.ResponseBodyTooLargeException
 import com.onlinereader.crawler.SsrfBlockedException
+import com.onlinereader.db.SecretDecryptionException
+import com.onlinereader.db.SecretKeyConfigurationException
 import com.onlinereader.localbook.BookValidationException
 import com.onlinereader.localbook.QuotaExceededException
 import io.ktor.http.HttpHeaders
@@ -116,6 +118,16 @@ fun Application.onlineReaderModule(
         }
         exception<SsrfBlockedException> { call, _ ->
             call.respond(HttpStatusCode.Forbidden, ErrorResponse("Target URL blocked by SSRF guard"))
+        }
+        exception<SecretKeyConfigurationException> { call, _ ->
+            call.respond(
+                HttpStatusCode.ServiceUnavailable,
+                ErrorResponse("SOURCE_STATE_ENC_KEY is not configured"),
+            )
+        }
+        exception<SecretDecryptionException> { call, cause ->
+            call.application.environment.log.error("Failed to decrypt encrypted source state", cause.javaClass.simpleName)
+            call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Failed to decrypt source state"))
         }
         exception<ResponseBodyTooLargeException> { call, _ ->
             call.respond(HttpStatusCode.BadGateway, ErrorResponse("Upstream response exceeded size limit"))

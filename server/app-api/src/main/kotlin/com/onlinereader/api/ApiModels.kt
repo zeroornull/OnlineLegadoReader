@@ -278,3 +278,230 @@ data class SearchDoneEventDto(
     val failedSources: Int = 0,
     val skippedSources: Int = 0,
 )
+
+@Serializable
+data class DebugSourceRequest(
+    val stage: String = "FULL", // FULL | SEARCH | EXPLORE | BOOK_INFO | TOC | CONTENT
+    val keyword: String? = null,
+    val url: String? = null,
+    val page: Int = 1,
+)
+
+@Serializable
+data class DebugStepDto(
+    val stage: String,
+    val stepName: String,
+    val ok: Boolean,
+    val elapsedMs: Long,
+    val requestMethod: String,
+    val requestUrl: String,
+    val statusCode: Int? = null,
+    val detectedCharset: String? = null,
+    val rawPreview: String = "",
+    val matchedCount: Int? = null,
+    val sampleItems: List<String> = emptyList(),
+    val jsLogs: List<String> = emptyList(),
+    val errorMessage: String? = null,
+)
+
+@Serializable
+data class DebugSourceResponse(
+    val sourceId: Long,
+    val sourceName: String,
+    val ok: Boolean,
+    val steps: List<DebugStepDto>,
+)
+
+@Serializable
+data class ExploreCategoryDto(
+    val title: String,
+    val url: String,
+    val isHeader: Boolean,
+)
+
+@Serializable
+data class ExploreCategoriesResponse(
+    val sourceId: Long,
+    val categories: List<ExploreCategoryDto>,
+)
+
+@Serializable
+data class ExploreBookResultDto(
+    val sourceId: Long,
+    val sourceName: String,
+    val bookUrl: String,
+    val name: String,
+    val author: String = "",
+    val coverUrl: String? = null,
+    val intro: String? = null,
+    val latestChapter: String? = null,
+)
+
+@Serializable
+data class SubscriptionDto(
+    val id: Long,
+    val scope: String,
+    val ownerId: Long? = null,
+    val name: String,
+    val subscriptionUrl: String,
+    val enabled: Boolean,
+    val syncIntervalMinutes: Int,
+    val lastSyncedAt: Long? = null,
+    val lastStatus: String? = null,
+    val lastError: String? = null,
+    val lastAddedCount: Int = 0,
+    val lastUpdatedCount: Int = 0,
+)
+
+@Serializable
+data class CreateSubscriptionRequest(
+    val scope: String = "PRIVATE",
+    val name: String,
+    val subscriptionUrl: String,
+    val enabled: Boolean = true,
+    val syncIntervalMinutes: Int = 360,
+)
+
+@Serializable
+data class SyncSubscriptionResponse(
+    val subscription: SubscriptionDto,
+    val added: Int,
+    val updated: Int,
+    val unchanged: Int,
+    val removedCandidates: Int,
+    val invalidCount: Int,
+)
+
+@Serializable
+data class ApiKeyDto(
+    val id: Long,
+    val name: String,
+    val keyPrefix: String,
+    val scopes: List<String>,
+    val lastUsedAt: Long? = null,
+    val expiresAt: Long? = null,
+    val revoked: Boolean,
+    val createdAt: Long,
+)
+
+@Serializable
+data class CreateApiKeyRequest(
+    val name: String,
+    val scopes: List<String>? = null,
+    val ttlDays: Int? = null,
+)
+
+@Serializable
+data class CreateApiKeyResponse(
+    val apiKey: ApiKeyDto,
+    val plaintextKey: String,
+)
+
+@Serializable
+data class SourceStateSummaryDto(
+    val sourceId: Long,
+    val configured: Boolean,
+    val hasCookies: Boolean,
+    val hasLoginHeader: Boolean,
+    val cookieKeys: List<String> = emptyList(),
+    val variableKeys: List<String> = emptyList(),
+    val updatedAt: Long? = null,
+)
+
+@Serializable
+data class UpdateSourceStateRequest(
+    val cookies: String? = null,
+    val loginHeader: String? = null,
+    val variables: Map<String, String>? = null,
+)
+
+@Serializable
+data class SwitchCandidatesRequest(
+    val keyword: String? = null,
+)
+
+@Serializable
+data class SwitchCandidateDto(
+    val sourceId: Long,
+    val sourceName: String,
+    val bookUrl: String,
+    val name: String,
+    val author: String = "",
+    val coverUrl: String? = null,
+    val latestChapter: String? = null,
+    val healthScore: Double,
+    val avgLatencyMs: Double,
+    val matchRank: Int,
+)
+
+@Serializable
+data class SwitchCandidatesResponse(
+    val candidates: List<SwitchCandidateDto>,
+)
+
+@Serializable
+data class SwitchSourceRequest(
+    val sourceId: Long,
+    val bookUrl: String,
+    val latestChapter: String? = null,
+)
+
+@Serializable
+data class CheckUpdateItemDto(
+    val bookId: Long,
+    val status: String,
+    val latestChapter: String? = null,
+    val chapterCount: Int? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class CheckUpdatesResponse(
+    val checked: Int,
+    val updated: Int,
+    val skipped: Int,
+    val failed: Int,
+    val items: List<CheckUpdateItemDto>,
+)
+
+@Serializable
+data class CacheStatsDto(
+    val l1HitCount: Long,
+    val l1MissCount: Long,
+    val l1EvictionCount: Long,
+    val l2HitCount: Long,
+    val l2MissCount: Long,
+    val l2EntryCount: Int,
+    val l2TotalBytes: Long,
+    val tocL1HitCount: Long,
+    val tocL1MissCount: Long,
+)
+
+@Serializable
+data class SourceHealthDto(
+    val sourceId: String,
+    val successCount: Long,
+    val failureCount: Long,
+    val failStreak: Int,
+    val timeoutCount: Long,
+    val avgLatencyMs: Double,
+    val p50LatencyMs: Long,
+    val p95LatencyMs: Long,
+    val healthScore: Double,
+    val circuitState: String,
+    val circuitOpenUntilMs: Long,
+)
+
+@Serializable
+data class ActiveEnvDiagnosticsDto(
+    val dbType: String,
+    val webviewEnabled: Boolean,
+    val encryptedStateEnabled: Boolean,
+)
+
+@Serializable
+data class AdminDiagnosticsResponse(
+    val cache: CacheStatsDto,
+    val sources: List<SourceHealthDto>,
+    val activeEnv: ActiveEnvDiagnosticsDto,
+)
