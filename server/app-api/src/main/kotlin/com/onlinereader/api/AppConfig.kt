@@ -16,7 +16,22 @@ data class AppConfig(
     val tokenTtlSeconds: Long = 7L * 24 * 3600,
     val requireInviteCode: Boolean = true,
     val maxUploadBytes: Long = 50L * 1024 * 1024,
+    val maxCoverBytes: Long = 5L * 1024 * 1024,
+    val defaultUserQuotaBytes: Long = 200L * 1024 * 1024,
     val corsAllowedOrigins: List<String> = listOf("http://localhost:5173", "http://127.0.0.1:5173"),
+    val l1CacheMaxEntries: Long = 2_000L,
+    val l2CacheTtlHours: Long = 24L * 7,
+    val l2CacheMaxEntryBytes: Int = 2 * 1024 * 1024,
+    val searchMaxConcurrency: Int = 8,
+    val searchPerSourceTimeoutMs: Long = 6_000L,
+    val prefetchAhead: Int = 2,
+    val prefetchMaxConcurrency: Int = 2,
+    val maxImportPayloadBytes: Int = 5 * 1024 * 1024,
+    /**
+     * MUST remain false in production. Only tests constructing AppConfig directly may opt into
+     * loopback fixtures via an injected SafeHttpClient/HttpFetcher.
+     */
+    val allowPrivateHosts: Boolean = false,
 ) {
     companion object {
         fun fromEnv(env: Map<String, String> = System.getenv()): AppConfig {
@@ -59,8 +74,19 @@ data class AppConfig(
                 authSecret = secret,
                 tokenTtlSeconds = env["TOKEN_TTL_SECONDS"]?.toLongOrNull() ?: (7L * 24 * 3600),
                 requireInviteCode = env["REQUIRE_INVITE_CODE"]?.lowercase() != "false",
-                maxUploadBytes = env["MAX_UPLOAD_BYTES"]?.toLongOrNull() ?: (50L * 1024 * 1024),
+                maxUploadBytes = env["MAX_UPLOAD_BYTES"]?.toLongOrNull()?.coerceAtLeast(1L) ?: (50L * 1024 * 1024),
+                defaultUserQuotaBytes = env["DEFAULT_USER_QUOTA_BYTES"]?.toLongOrNull()?.coerceAtLeast(1L)
+                    ?: (200L * 1024 * 1024),
                 corsAllowedOrigins = origins,
+                l1CacheMaxEntries = env["L1_CACHE_MAX_ENTRIES"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 2_000L,
+                l2CacheTtlHours = env["L2_CACHE_TTL_HOURS"]?.toLongOrNull()?.coerceAtLeast(1L) ?: (24L * 7),
+                searchMaxConcurrency = env["SEARCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 32) ?: 8,
+                searchPerSourceTimeoutMs = env["SEARCH_SOURCE_TIMEOUT_MS"]?.toLongOrNull()?.coerceIn(500L, 30_000L)
+                    ?: 6_000L,
+                prefetchAhead = env["PREFETCH_AHEAD"]?.toIntOrNull()?.coerceIn(0, 10) ?: 2,
+                prefetchMaxConcurrency = env["PREFETCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 8) ?: 2,
+                // Always enforce SSRF protection in production configuration.
+                allowPrivateHosts = false,
             )
         }
     }

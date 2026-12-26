@@ -1,9 +1,9 @@
 package com.onlinereader.api
 
-import com.onlinereader.db.DatabaseFactory
+import com.onlinereader.crawler.ResponseBodyTooLargeException
+import com.onlinereader.crawler.SsrfBlockedException
 import com.onlinereader.localbook.BookValidationException
-import com.onlinereader.localbook.EpubValidator
-import com.onlinereader.localbook.LocalBookStorage
+import com.onlinereader.localbook.QuotaExceededException
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -22,6 +22,7 @@ import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.response.respond
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.net.URI
 
@@ -32,20 +33,14 @@ fun main() {
     }.start(wait = true)
 }
 
-fun Application.onlineReaderModule(config: AppConfig) {
-    val dbHandle = DatabaseFactory.init(config.database)
+fun Application.onlineReaderModule(
+    config: AppConfig,
+    servicesOverride: AppServices? = null,
+) {
+    val services = servicesOverride ?: AppServices(config)
     monitor.subscribe(ApplicationStopped) {
-        dbHandle.close()
+        services.close()
     }
-
-    val authService = AuthService(
-        db = dbHandle.database,
-        secret = config.authSecret,
-        tokenTtlSeconds = config.tokenTtlSeconds,
-        requireInviteCode = config.requireInviteCode,
-    )
-    val bookStorage = LocalBookStorage(config.dataDir.resolve("uploads"))
-    val epubValidator = EpubValidator(maxFileBytes = config.maxUploadBytes)
 
     install(CallLogging)
     install(AutoHeadResponse)
@@ -64,6 +59,7 @@ fun Application.onlineReaderModule(config: AppConfig) {
         allowMethod(HttpMethod.Get)
         allowMethod(HttpMethod.Post)
         allowMethod(HttpMethod.Put)
+        allowMethod(HttpMethod.Patch)
         allowMethod(HttpMethod.Delete)
         allowHeader(HttpHeaders.Authorization)
         allowHeader(HttpHeaders.ContentType)
@@ -84,8 +80,20 @@ fun Application.onlineReaderModule(config: AppConfig) {
         exception<AuthException> { call, cause ->
             call.respond(HttpStatusCode.fromValue(cause.statusCode), ErrorResponse(cause.message ?: "Auth error"))
         }
+        exception<QuotaExceededException> { call, cause ->
+            call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponse(cause.message ?: "Storage quota exceeded"))
+        }
         exception<BookValidationException> { call, cause ->
             call.respond(HttpStatusCode.BadRequest, ErrorResponse(cause.message ?: "Invalid book upload"))
+        }
+        exception<SsrfBlockedException> { call, _ ->
+            call.respond(HttpStatusCode.Forbidden, ErrorResponse("Target URL blocked by SSRF guard"))
+        }
+        exception<ResponseBodyTooLargeException> { call, _ ->
+            call.respond(HttpStatusCode.BadGateway, ErrorResponse("Upstream response exceeded size limit"))
+        }
+        exception<SerializationException> { call, _ ->
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("Invalid JSON request payload"))
         }
         exception<Throwable> { call, cause ->
             call.application.environment.log.error("Unhandled exception", cause)
@@ -94,12 +102,6 @@ fun Application.onlineReaderModule(config: AppConfig) {
     }
 
     routing {
-        registerApiRoutes(
-            config = config,
-            dbHandle = dbHandle,
-            authService = authService,
-            bookStorage = bookStorage,
-            epubValidator = epubValidator,
-        )
+        registerApiRoutes(services = services)
     }
 }

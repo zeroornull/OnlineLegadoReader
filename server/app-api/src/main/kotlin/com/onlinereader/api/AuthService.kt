@@ -5,6 +5,7 @@ import com.onlinereader.db.InviteCodesTable
 import com.onlinereader.db.UsersTable
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
@@ -30,6 +31,7 @@ class AuthService(
     private val secret: String,
     private val tokenTtlSeconds: Long,
     private val requireInviteCode: Boolean,
+    private val defaultQuotaBytes: Long = 200L * 1024 * 1024,
 ) {
     private val rng = SecureRandom()
 
@@ -85,10 +87,11 @@ class AuthService(
                 it[UsersTable.username] = username
                 it[UsersTable.passwordHash] = hash
                 it[UsersTable.role] = assignedRole
+                it[UsersTable.quotaBytes] = defaultQuotaBytes
                 it[UsersTable.createdAt] = now
             }[UsersTable.id]
 
-            UserProfile(id = id, username = username, role = assignedRole, quotaBytes = 200L * 1024 * 1024)
+            UserProfile(id = id, username = username, role = assignedRole, quotaBytes = defaultQuotaBytes)
         }
 
         return AuthResponse(token = signToken(profile), user = profile)
@@ -153,6 +156,15 @@ class AuthService(
                     expiresAt = it[InviteCodesTable.expiresAt],
                 )
             }
+        }
+    }
+
+    fun deleteInviteCode(admin: AuthPrincipal, code: String): Boolean {
+        if (!admin.isAdmin) throw AuthException(403, "Admin role required")
+        val trimmed = code.trim()
+        if (trimmed.isEmpty()) throw AuthException(400, "Invalid invite code")
+        return transaction(db) {
+            InviteCodesTable.deleteWhere { InviteCodesTable.code eq trimmed } > 0
         }
     }
 
