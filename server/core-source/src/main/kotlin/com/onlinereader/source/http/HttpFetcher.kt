@@ -85,12 +85,28 @@ object CharsetDecoderUtil {
 
     fun decode(bytes: ByteArray, preferredCharset: String? = null, contentType: String? = null): String {
         if (bytes.isEmpty()) return ""
-        val charset = resolveCharset(preferredCharset)
-            ?: extractCharsetFromHeader(contentType)?.let(::resolveCharset)
-            ?: extractCharsetFromHead(bytes)?.let(::resolveCharset)
-            ?: detectCharset(bytes)
-            ?: StandardCharsets.UTF_8
+        val charset = resolveEffectiveCharset(bytes, preferredCharset, contentType)
         return String(bytes, charset).removePrefix("\uFEFF")
+    }
+
+    fun resolveEffectiveCharset(
+        bytes: ByteArray,
+        preferredCharset: String? = null,
+        contentType: String? = null,
+    ): Charset = resolveCharset(preferredCharset)
+        ?: extractCharsetFromHeader(contentType)?.let(::resolveCharset)
+        ?: extractCharsetFromHead(bytes)?.let(::resolveCharset)
+        ?: detectCharset(bytes)
+        ?: StandardCharsets.UTF_8
+
+    fun detectCharsetName(
+        bytes: ByteArray,
+        preferredCharset: String? = null,
+        contentType: String? = null,
+    ): String = if (bytes.isEmpty()) {
+        (resolveCharset(preferredCharset) ?: extractCharsetFromHeader(contentType)?.let(::resolveCharset) ?: StandardCharsets.UTF_8).name()
+    } else {
+        resolveEffectiveCharset(bytes, preferredCharset, contentType).name()
     }
 
     fun resolveCharset(name: String?): Charset? {
