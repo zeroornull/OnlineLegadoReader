@@ -150,14 +150,20 @@ enum class ChapterContentMode {
 
     /**
      * Opt-in mode for technical/programming books that discuss literal inline tags such as
-     * `<html>` or `<script>`. Still rejects full HTML document envelopes, leading structural
-     * tags, document tags with attributes, closing document tags, and paired `<script>...</script>`.
+     * `<html>` or `<script>`. Uses an O(N) non-backtracking scanner across the full text to reject
+     * `<!doctype html`, leading structural/embedded tags, opening tags with attributes, and
+     * closing structural/embedded tags (`html`, `head`, `body`, `script`, `style`, `iframe`,
+     * `object`, `embed`, `svg`).
      */
     TECHNICAL_TEXT,
 }
 
 /**
- * Guard preventing raw HTML documents from being persisted into plain-text chapter cache.
+ * Cache sanity guard preventing raw HTML documents from being persisted into plain-text chapter
+ * cache.
+ *
+ * **Note:** This is NOT an HTML sanitizer; XSS protection on the frontend is enforced via Vue text
+ * interpolation.
  */
 object PlainTextGuard {
     private val rawHtmlDocPattern = Regex(
@@ -165,22 +171,16 @@ object PlainTextGuard {
         RegexOption.IGNORE_CASE,
     )
 
-    private val doctypePattern = Regex("""<!doctype\s+html\b""", RegexOption.IGNORE_CASE)
-    private val leadingHtmlRootPattern = Regex(
-        """^\s*<(?:html|head|body|script)(?:\s|>)""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val closingHtmlDocTagPattern = Regex(
-        """</\s*(?:html|head|body)\s*>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val pairedScriptTagPattern = Regex(
-        """<\s*script\b[^>]*>[\s\S]*?</\s*script\s*>""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val structuralTagWithAttrsPattern = Regex(
-        """<\s*(?:html|head|body|script)\s+[a-z][a-z0-9-]*\s*=""",
-        RegexOption.IGNORE_CASE,
+    private val technicalWatchTags = arrayOf(
+        "html",
+        "head",
+        "body",
+        "script",
+        "style",
+        "iframe",
+        "object",
+        "embed",
+        "svg",
     )
 
     fun looksLikeRawHtml(
@@ -188,15 +188,12 @@ object PlainTextGuard {
         mode: ChapterContentMode = ChapterContentMode.PLAIN_TEXT,
     ): Boolean {
         if (text.isEmpty()) return false
-        val sample = if (text.length > 8192) text.substring(0, 8192) else text
         return when (mode) {
-            ChapterContentMode.PLAIN_TEXT -> rawHtmlDocPattern.containsMatchIn(sample)
-            ChapterContentMode.TECHNICAL_TEXT ->
-                doctypePattern.containsMatchIn(sample) ||
-                    leadingHtmlRootPattern.containsMatchIn(sample) ||
-                    closingHtmlDocTagPattern.containsMatchIn(sample) ||
-                    pairedScriptTagPattern.containsMatchIn(sample) ||
-                    structuralTagWithAttrsPattern.containsMatchIn(sample)
+            ChapterContentMode.PLAIN_TEXT -> {
+                val sample = if (text.length > 8192) text.substring(0, 8192) else text
+                rawHtmlDocPattern.containsMatchIn(sample)
+            }
+            ChapterContentMode.TECHNICAL_TEXT -> looksLikeRawHtmlTechnical(text)
         }
     }
 
@@ -208,6 +205,192 @@ object PlainTextGuard {
         require(!looksLikeRawHtml(text, mode)) {
             "Refusing to cache raw HTML document in $label; extract plain text first"
         }
+    }
+
+    /**
+     * Single-pass O(N) ASCII case-insensitive scanner with zero backtracking regexes.
+     * Scans the entire [text] so HTML payloads or attributed/closing tags past 8 KiB are still
+     * rejected while bare inline prose mentions (e.g. `` `<html>` `` or `与 <script> 概念`) pass.
+     */
+    private fun looksLikeRawHtmlTechnical(text: String): Boolean {
+        val len = text.length
+        var i = 0
+        var sawNonWhitespace = false
+        while (i < len) {
+            val ch = text[i]
+            if (ch != '<') {
+                if (!ch.isWhitespace()) {
+                    sawNonWhitespace = true
+                }
+                i++
+                continue
+            }
+
+            val isLeading = !sawNonWhitespace
+            sawNonWhitespace = true
+
+            var p = i + 1
+            while (p < len && isAsciiWhitespace(text[p])) {
+                p++
+            }
+            if (p >= len) return false
+            if (text[p] == '<') {
+                i = p
+                continue
+            }
+
+            if (text[p] == '!') {
+                if (matchesAsciiIgnoreCase(text, p + 1, "doctype")) {
+                    var q = p + 1 + "doctype".length
+                    val wsStart = q
+                    while (q < len && isAsciiWhitespace(text[q])) {
+                        q++
+                    }
+                    if (q > wsStart && matchesAsciiIgnoreCase(text, q, "html")) {
+                        val afterHtml = q + "html".length
+                        if (afterHtml >= len || !isWordChar(text[afterHtml])) {
+                            return true
+                        }
+                    }
+                }
+                i = p + 1
+                continue
+            }
+
+            val isClosing = text[p] == '/'
+            if (isClosing) {
+                p++
+                while (p < len && isAsciiWhitespace(text[p])) {
+                    p++
+                }
+                if (p >= len) return false
+                if (text[p] == '<') {
+                    i = p
+                    continue
+                }
+            }
+
+            val tagLen = matchWatchTag(text, p)
+            if (tagLen <= 0) {
+                i = p
+                continue
+            }
+
+            val afterTag = p + tagLen
+            if (afterTag >= len) {
+                return isClosing || isLeading
+            }
+
+            val boundary = text[afterTag]
+            if (boundary != '>' && boundary != '/' && !isAsciiWhitespace(boundary)) {
+                i = afterTag
+                continue
+            }
+
+            if (isClosing) {
+                if (boundary == '>') return true
+                if (isAsciiWhitespace(boundary)) {
+                    var q = afterTag
+                    while (q < len && isAsciiWhitespace(text[q])) {
+                        q++
+                    }
+                    if (q < len && text[q] == '>') return true
+                    i = q
+                    continue
+                }
+                i = afterTag
+                continue
+            }
+
+            if (isLeading) return true
+
+            if (boundary == '>') {
+                i = afterTag + 1
+                continue
+            }
+
+            val nextIndex = scanTagForAttribute(text, afterTag)
+            if (nextIndex < 0) return true
+            i = nextIndex
+        }
+        return false
+    }
+
+    /**
+     * Scans past whitespace/slashes following an opening watched tag name looking for an HTML
+     * attribute assignment (`attr=...`). Returns `-1` if an attribute assignment is found;
+     * otherwise returns the next monotonic index (`>= start`) for the outer loop.
+     */
+    private fun scanTagForAttribute(text: String, start: Int): Int {
+        val len = text.length
+        var q = start
+        while (q < len) {
+            while (q < len && (isAsciiWhitespace(text[q]) || text[q] == '/')) {
+                q++
+            }
+            if (q >= len) return len
+            val c = text[q]
+            if (c == '>') return q + 1
+            if (c == '<') return q
+            if (!isAsciiLetter(c) && c != '_') return q
+
+            val nameEnd = readAttributeNameEnd(text, q)
+            q = nameEnd
+            while (q < len && isAsciiWhitespace(text[q])) {
+                q++
+            }
+            if (q >= len) return len
+            val next = text[q]
+            if (next == '=') return -1
+            if (next == '>') return q + 1
+            if (next == '<') return q
+            if (next == '/') continue
+            if (q > nameEnd && (isAsciiLetter(next) || next == '_')) continue
+            return q
+        }
+        return len
+    }
+
+    private fun matchWatchTag(text: String, start: Int): Int {
+        for (tag in technicalWatchTags) {
+            if (matchesAsciiIgnoreCase(text, start, tag)) {
+                return tag.length
+            }
+        }
+        return 0
+    }
+
+    private fun matchesAsciiIgnoreCase(text: String, start: Int, lowerAsciiTarget: String): Boolean {
+        val targetLen = lowerAsciiTarget.length
+        if (start + targetLen > text.length) return false
+        for (offset in 0 until targetLen) {
+            val raw = text[start + offset]
+            val lower = if (raw in 'A'..'Z') raw + 32 else raw
+            if (lower != lowerAsciiTarget[offset]) return false
+        }
+        return true
+    }
+
+    private fun isAsciiWhitespace(ch: Char): Boolean =
+        ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\u000C'
+
+    private fun isAsciiLetter(ch: Char): Boolean =
+        ch in 'a'..'z' || ch in 'A'..'Z'
+
+    private fun isWordChar(ch: Char): Boolean =
+        isAsciiLetter(ch) || ch in '0'..'9' || ch == '_'
+
+    private fun readAttributeNameEnd(text: String, start: Int): Int {
+        var idx = start + 1
+        while (idx < text.length) {
+            val ch = text[idx]
+            if (isWordChar(ch) || ch == '-' || ch == ':') {
+                idx++
+            } else {
+                break
+            }
+        }
+        return idx
     }
 }
 
