@@ -18,9 +18,16 @@ class SandboxedRhinoEngineTest {
         assertFalse(SandboxClassShutter.visibleToScripts("java.lang.reflect.Method"))
         assertFalse(SandboxClassShutter.visibleToScripts("javax.script.ScriptEngineManager"))
         assertFalse(SandboxClassShutter.visibleToScripts("java.net.Socket"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.net.URL"))
+        assertFalse(SandboxClassShutter.visibleToScripts("java.lang.ClassLoader"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.RuleCompilerCache"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.DefaultJavaBridge"))
 
         assertTrue(SandboxClassShutter.visibleToScripts("java.lang.String"))
         assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.JavaBridge"))
+        assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeHttpResponse"))
+        assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeUrl"))
+        assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeElement"))
     }
 
     @Test
@@ -58,6 +65,8 @@ class SandboxedRhinoEngineTest {
             "Packages.java.lang.Class.forName('java.lang.Runtime')",
             "new javax.script.ScriptEngineManager()",
             "''.getClass().forName('java.lang.Runtime')",
+            "new java.net.URL('http://127.0.0.1:8080').openStream()",
+            "new Packages.com.onlinereader.source.bridge.RuleCompilerCache()",
         )
 
         SandboxedRhinoEngine().use { engine ->
@@ -66,6 +75,33 @@ class SandboxedRhinoEngineTest {
                     engine.evaluate(script)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `caches compiled scripts keyed by sourceHash and script hash and normalizes return types`() {
+        SandboxedRhinoEngine().use { engine ->
+            val r1 = engine.evaluate(
+                script = "helper('a' + 'b')",
+                sourceHash = "src-1",
+                jsLib = "function helper(s) { return s + '-ok'; }",
+            )
+            val r2 = engine.evaluate(
+                script = "helper('a' + 'b')",
+                sourceHash = "src-1",
+                jsLib = "function helper(s) { return s + '-ok'; }",
+            )
+            assertEquals("ab-ok", r1)
+            assertEquals("ab-ok", r2)
+            assertEquals(2L, engine.compileCount, "Expected jsLib + script compiled only once")
+            assertEquals(2L, engine.executionCount)
+            assertEquals(2L, engine.compiledScriptCacheSize)
+
+            val arr = engine.evaluate("[1, 'two', {k: 'v'}]")
+            assertTrue(arr is List<*>)
+            assertEquals(1.0, (arr[0] as Number).toDouble())
+            assertEquals("two", arr[1])
+            assertEquals("v", (arr[2] as Map<*, *>)["k"])
         }
     }
 
