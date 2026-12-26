@@ -230,13 +230,6 @@ export const api = {
   },
 
   // ---------- SSE Streaming Search ----------
-  /** Legacy EventSource helper kept for compatibility. Prefer streamSearch() (uses Bearer header). */
-  openSearchStream: (query: string): EventSource => {
-    const token = getStoredToken() ?? ''
-    const params = new URLSearchParams({ q: query, token })
-    return new EventSource(`${API_BASE}/search/stream?${params.toString()}`)
-  },
-
   /** Preferred SSE search client using fetch ReadableStream + Authorization header + AbortSignal. */
   streamSearch: async (
     query: string,

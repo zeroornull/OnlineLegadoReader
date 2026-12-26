@@ -12,7 +12,7 @@ import StatusBanner from '../components/StatusBanner.vue'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { formatRelativeTime, formatSize } from '../utils/format'
 
-const MAX_CLIENT_BYTES = 100 * 1024 * 1024 // 100 MB client-side guard
+const MAX_CLIENT_BYTES = 50 * 1024 * 1024 // 50 MB client-side guard (matches server MAX_UPLOAD_BYTES)
 
 const bookshelf = useBookshelfStore()
 const books = ref<LocalBookDto[]>([])
@@ -170,7 +170,7 @@ onBeforeUnmount(() => {
         <div class="dropzone-icon" aria-hidden="true">TXT / EPUB</div>
         <div v-if="!selectedFile" class="stack" style="align-items: center; gap: 6px">
           <strong>拖拽文件到这里，或点击选择电子书</strong>
-          <span class="muted" style="font-size: 0.84rem">支持 .txt 与 .epub · 单文件上限 100 MB</span>
+          <span class="muted" style="font-size: 0.84rem">支持 .txt 与 .epub · 单文件上限 50 MB</span>
           <label class="btn-ghost file-btn" style="margin-top: 6px">
             选择文件
             <input type="file" accept=".txt,.epub" hidden @change="onFileChange" />

@@ -18,11 +18,20 @@ export interface CacheStats {
 
 export const DEFAULT_MAX_CACHE_ENTRIES = 180
 const DB_NAME = 'online_reader_chapter_cache'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const STORE_NAME = 'chapters'
 
-export function buildChapterCacheKey(bookKey: string, chapterIdx: number): string {
-  return `${bookKey}::${chapterIdx}`
+export function buildScopedBookKey(userId: number | string, bookKey: string): string {
+  const normalizedUserId = String(userId).trim() || 'anonymous'
+  return `u:${normalizedUserId}::${bookKey}`
+}
+
+export function buildChapterCacheKey(
+  userId: number | string,
+  bookKey: string,
+  chapterIdx: number,
+): string {
+  return `${buildScopedBookKey(userId, bookKey)}::${chapterIdx}`
 }
 
 export function estimateChapterBytes(title: string, paragraphs: string[]): number {
@@ -72,6 +81,7 @@ class ChapterCacheService {
   private useMemoryFallback = !hasIndexedDb()
   private readonly memoryStore = new Map<string, CachedChapterEntry>()
   private readonly inFlightPrefetch = new Set<string>()
+  private generation = 0
 
   constructor(maxEntries = DEFAULT_MAX_CACHE_ENTRIES) {
     this.maxEntries = maxEntries
@@ -84,12 +94,15 @@ class ChapterCacheService {
     if (!this.dbPromise) {
       this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
         const req = indexedDB.open(DB_NAME, DB_VERSION)
-        req.onupgradeneeded = () => {
+        req.onupgradeneeded = (ev) => {
           const db = req.result
           if (!db.objectStoreNames.contains(STORE_NAME)) {
             const store = db.createObjectStore(STORE_NAME, { keyPath: 'cacheKey' })
             store.createIndex('bookKey', 'bookKey', { unique: false })
             store.createIndex('updatedAt', 'updatedAt', { unique: false })
+          } else if (ev.oldVersion < 2) {
+            // Clear legacy un-namespaced entries created prior to userId key isolation
+            req.transaction?.objectStore(STORE_NAME).clear()
           }
         }
         req.onsuccess = () => resolve(req.result)
@@ -103,8 +116,12 @@ class ChapterCacheService {
     return this.dbPromise
   }
 
-  async get(bookKey: string, chapterIdx: number): Promise<CachedChapterEntry | null> {
-    const cacheKey = buildChapterCacheKey(bookKey, chapterIdx)
+  async get(
+    userId: number | string,
+    bookKey: string,
+    chapterIdx: number,
+  ): Promise<CachedChapterEntry | null> {
+    const cacheKey = buildChapterCacheKey(userId, bookKey, chapterIdx)
     if (this.useMemoryFallback) {
       const hit = this.memoryStore.get(cacheKey)
       if (!hit) return null
@@ -135,17 +152,19 @@ class ChapterCacheService {
   }
 
   async put(
+    userId: number | string,
     bookKey: string,
     chapterIdx: number,
     title: string,
     contentOrParagraphs: string | string[],
   ): Promise<CachedChapterEntry> {
+    const scopedBookKey = buildScopedBookKey(userId, bookKey)
     const paragraphs = Array.isArray(contentOrParagraphs)
       ? contentOrParagraphs
       : splitParagraphs(contentOrParagraphs)
     const entry: CachedChapterEntry = {
-      cacheKey: buildChapterCacheKey(bookKey, chapterIdx),
-      bookKey,
+      cacheKey: buildChapterCacheKey(userId, bookKey, chapterIdx),
+      bookKey: scopedBookKey,
       chapterIdx,
       title,
       paragraphs,
@@ -175,8 +194,8 @@ class ChapterCacheService {
     }
   }
 
-  async has(bookKey: string, chapterIdx: number): Promise<boolean> {
-    const cacheKey = buildChapterCacheKey(bookKey, chapterIdx)
+  async has(userId: number | string, bookKey: string, chapterIdx: number): Promise<boolean> {
+    const cacheKey = buildChapterCacheKey(userId, bookKey, chapterIdx)
     if (this.useMemoryFallback) return this.memoryStore.has(cacheKey)
     try {
       const db = await this.openDb()
@@ -189,16 +208,17 @@ class ChapterCacheService {
     }
   }
 
-  async deleteBook(bookKey: string): Promise<void> {
+  async deleteBook(userId: number | string, bookKey: string): Promise<void> {
+    const scopedBookKey = buildScopedBookKey(userId, bookKey)
     for (const [k, v] of this.memoryStore) {
-      if (v.bookKey === bookKey) this.memoryStore.delete(k)
+      if (v.bookKey === scopedBookKey) this.memoryStore.delete(k)
     }
     if (this.useMemoryFallback) return
     try {
       const db = await this.openDb()
       const tx = db.transaction(STORE_NAME, 'readwrite')
       const index = tx.objectStore(STORE_NAME).index('bookKey')
-      const keys = await idbRequest(index.getAllKeys(IDBKeyRange.only(bookKey)))
+      const keys = await idbRequest(index.getAllKeys(IDBKeyRange.only(scopedBookKey)))
       for (const k of keys) {
         tx.objectStore(STORE_NAME).delete(k)
       }
@@ -209,6 +229,7 @@ class ChapterCacheService {
   }
 
   async clear(): Promise<void> {
+    this.generation += 1
     this.memoryStore.clear()
     this.inFlightPrefetch.clear()
     if (this.useMemoryFallback) return
@@ -261,32 +282,37 @@ class ChapterCacheService {
    * Deduplicates in-flight fetches and silently ignores network errors.
    */
   schedulePrefetch(
+    userId: number | string,
     bookKey: string,
     currentIdx: number,
     totalChapters: number,
     fetcher: (idx: number) => Promise<{ title: string; content: string; paragraphs?: string[] } | null>,
     offsets: readonly number[] = [1, 2],
   ): void {
+    const gen = this.generation
     for (const offset of offsets) {
       const targetIdx = currentIdx + offset
       if (targetIdx < 0 || (totalChapters > 0 && targetIdx >= totalChapters)) continue
-      const key = buildChapterCacheKey(bookKey, targetIdx)
+      const key = buildChapterCacheKey(userId, bookKey, targetIdx)
       if (this.inFlightPrefetch.has(key)) continue
       this.inFlightPrefetch.add(key)
 
       void (async () => {
         try {
-          if (await this.has(bookKey, targetIdx)) return
+          if (await this.has(userId, bookKey, targetIdx)) return
+          if (gen !== this.generation) return
           const fetched = await fetcher(targetIdx)
-          if (!fetched) return
+          if (!fetched || gen !== this.generation) return
           const body = fetched.paragraphs && fetched.paragraphs.length > 0
             ? fetched.paragraphs
             : fetched.content
-          await this.put(bookKey, targetIdx, fetched.title, body)
+          await this.put(userId, bookKey, targetIdx, fetched.title, body)
         } catch {
           // Prefetch is best-effort for weak networks
         } finally {
-          this.inFlightPrefetch.delete(key)
+          if (gen === this.generation) {
+            this.inFlightPrefetch.delete(key)
+          }
         }
       })()
     }

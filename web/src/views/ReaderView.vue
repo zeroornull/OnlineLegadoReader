@@ -14,12 +14,14 @@ import StatusBanner from '../components/StatusBanner.vue'
 import VirtualTocDrawer, { type TocDrawerItem } from '../components/VirtualTocDrawer.vue'
 import type { FlattenedTocEntry, FoliateRelocateDetail } from '../reader/foliateAdapter'
 import { chapterCache } from '../services/chapterCache'
+import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderPrefsStore } from '../stores/readerPrefs'
 import { formatDateTime, splitParagraphs } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const prefs = useReaderPrefsStore()
 const bookshelf = useBookshelfStore()
 
@@ -215,7 +217,9 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
 
   error.value = ''
   servedFromCache.value = false
-  const cached = await chapterCache.get(bookKey.value, idx)
+  const userId = auth.user?.id
+  const activeBookKey = bookKey.value
+  const cached = userId !== undefined ? await chapterCache.get(userId, activeBookKey, idx) : null
 
   if (cached) {
     currentChapterIdx.value = idx
@@ -235,7 +239,9 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
       chapterTitle.value = fetched.title
       paragraphs.value = paras
       servedFromCache.value = false
-      await chapterCache.put(bookKey.value, idx, fetched.title, paras)
+      if (userId !== undefined && auth.user?.id === userId) {
+        await chapterCache.put(userId, activeBookKey, idx, fetched.title, paras)
+      }
     } catch (e) {
       if (isOptionalEndpointError(e) && resolvedType.value === 'ONLINE') {
         optionalNotice.value =
@@ -267,13 +273,16 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
   recordProgress({ chapterIdx: idx, cfi: null, pct, textPos: 0 }, false)
 
   // Low-priority background prefetch for N+1 and N+2
-  chapterCache.schedulePrefetch(
-    bookKey.value,
-    idx,
-    chapters.value.length,
-    fetchChapterFromNetwork,
-    [1, 2],
-  )
+  if (userId !== undefined && auth.user?.id === userId) {
+    chapterCache.schedulePrefetch(
+      userId,
+      activeBookKey,
+      idx,
+      chapters.value.length,
+      fetchChapterFromNetwork,
+      [1, 2],
+    )
+  }
 }
 
 // ---------- Pagination Math ----------

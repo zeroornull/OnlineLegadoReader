@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SseParser } from '../src/api/sse.ts'
-import { buildChapterCacheKey, selectEvictionKeys } from '../src/services/chapterCache.ts'
+import {
+  buildChapterCacheKey,
+  chapterCache,
+  selectEvictionKeys,
+} from '../src/services/chapterCache.ts'
 import {
   formatPct,
   formatSize,
@@ -50,14 +54,46 @@ test('computeVirtualWindow bounds DOM slice for 10,000 chapters', () => {
 
 test('selectEvictionKeys evicts oldest entries by updatedAt', () => {
   const entries = [
-    { cacheKey: buildChapterCacheKey('LOCAL_TXT:1', 0), updatedAt: 100 },
-    { cacheKey: buildChapterCacheKey('LOCAL_TXT:1', 1), updatedAt: 50 },
-    { cacheKey: buildChapterCacheKey('LOCAL_TXT:1', 2), updatedAt: 300 },
-    { cacheKey: buildChapterCacheKey('LOCAL_TXT:1', 3), updatedAt: 200 },
+    { cacheKey: buildChapterCacheKey(1, 'LOCAL_TXT:1', 0), updatedAt: 100 },
+    { cacheKey: buildChapterCacheKey(1, 'LOCAL_TXT:1', 1), updatedAt: 50 },
+    { cacheKey: buildChapterCacheKey(1, 'LOCAL_TXT:1', 2), updatedAt: 300 },
+    { cacheKey: buildChapterCacheKey(1, 'LOCAL_TXT:1', 3), updatedAt: 200 },
   ]
   const evict = selectEvictionKeys(entries, 2)
-  assert.deepEqual(evict, ['LOCAL_TXT:1::1', 'LOCAL_TXT:1::0'])
+  assert.deepEqual(evict, ['u:1::LOCAL_TXT:1::1', 'u:1::LOCAL_TXT:1::0'])
   assert.deepEqual(selectEvictionKeys(entries, 10), [])
+})
+
+test('chapterCache namespaces keys and isolates entries per userId', async () => {
+  await chapterCache.clear()
+  assert.equal(buildChapterCacheKey(1, 'ONLINE:42', 3), 'u:1::ONLINE:42::3')
+  assert.equal(buildChapterCacheKey(2, 'ONLINE:42', 3), 'u:2::ONLINE:42::3')
+  assert.notEqual(
+    buildChapterCacheKey(1, 'ONLINE:42', 3),
+    buildChapterCacheKey(2, 'ONLINE:42', 3),
+  )
+
+  await chapterCache.put(1, 'LOCAL_TXT:7', 0, 'User 1 Ch 1', 'Alpha')
+  await chapterCache.put(2, 'LOCAL_TXT:7', 0, 'User 2 Ch 1', 'Beta')
+
+  const u1 = await chapterCache.get(1, 'LOCAL_TXT:7', 0)
+  const u2 = await chapterCache.get(2, 'LOCAL_TXT:7', 0)
+  const u3 = await chapterCache.get(3, 'LOCAL_TXT:7', 0)
+  assert.equal(u1?.title, 'User 1 Ch 1')
+  assert.deepEqual(u1?.paragraphs, ['Alpha'])
+  assert.equal(u2?.title, 'User 2 Ch 1')
+  assert.deepEqual(u2?.paragraphs, ['Beta'])
+  assert.equal(u3, null)
+  assert.equal(await chapterCache.has(1, 'LOCAL_TXT:7', 0), true)
+  assert.equal(await chapterCache.has(3, 'LOCAL_TXT:7', 0), false)
+
+  // Deleting a book for user 1 must not delete user 2's entry with the same bookKey
+  await chapterCache.deleteBook(1, 'LOCAL_TXT:7')
+  assert.equal(await chapterCache.get(1, 'LOCAL_TXT:7', 0), null)
+  assert.equal((await chapterCache.get(2, 'LOCAL_TXT:7', 0))?.title, 'User 2 Ch 1')
+
+  await chapterCache.clear()
+  assert.equal(await chapterCache.get(2, 'LOCAL_TXT:7', 0), null)
 })
 
 test('splitParagraphs outputs plain text lines without HTML execution', () => {

@@ -1,6 +1,9 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { ApiError, api, type UserProfile } from '../api/client'
+import { chapterCache } from '../services/chapterCache'
+import { useBookshelfStore } from './bookshelf'
+import { useSourcesStore } from './sources'
 
 const TOKEN_KEY = 'or_token'
 const USER_KEY = 'or_user'
@@ -22,7 +25,17 @@ export const useAuthStore = defineStore('auth', () => {
   const isAuthenticated = computed(() => Boolean(token.value && user.value))
   const isAdmin = computed(() => user.value?.role === 'ADMIN')
 
+  function clearUserScopedState() {
+    void chapterCache.clear()
+    useBookshelfStore().reset()
+    useSourcesStore().reset()
+  }
+
   function setSession(newToken: string, profile: UserProfile) {
+    const previousUserId = user.value?.id ?? null
+    if (previousUserId !== null && previousUserId !== profile.id) {
+      clearUserScopedState()
+    }
     token.value = newToken
     user.value = profile
     localStorage.setItem(TOKEN_KEY, newToken)
@@ -34,6 +47,7 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
     localStorage.removeItem(TOKEN_KEY)
     localStorage.removeItem(USER_KEY)
+    clearUserScopedState()
   }
 
   async function login(username: string, password: string) {
@@ -51,6 +65,9 @@ export const useAuthStore = defineStore('auth', () => {
     checking.value = true
     try {
       const profile = await api.me()
+      if (user.value !== null && user.value.id !== profile.id) {
+        clearUserScopedState()
+      }
       user.value = profile
       localStorage.setItem(USER_KEY, JSON.stringify(profile))
     } catch (err) {

@@ -16,6 +16,16 @@ export const useSourcesStore = defineStore('sources', () => {
   const loaded = ref(false)
   const error = ref('')
   const notice = ref('')
+  let requestGen = 0
+
+  function reset() {
+    requestGen += 1
+    items.value = []
+    loading.value = false
+    loaded.value = false
+    error.value = ''
+    notice.value = ''
+  }
 
   const publicSources = computed(() =>
     items.value.filter((s) => s.scope === 'PUBLIC').sort((a, b) => b.healthScore - a.healthScore || a.name.localeCompare(b.name, 'zh-CN')),
@@ -30,15 +40,19 @@ export const useSourcesStore = defineStore('sources', () => {
   async function load(force = false) {
     if (loading.value) return
     if (loaded.value && !force) return
+    const gen = requestGen
     loading.value = true
     error.value = ''
     try {
-      items.value = await api.listSources()
+      const nextItems = await api.listSources()
+      if (gen !== requestGen) return
+      items.value = nextItems
       loaded.value = true
     } catch (e) {
+      if (gen !== requestGen) return
       error.value = e instanceof Error ? e.message : '加载书源失败'
     } finally {
-      loading.value = false
+      if (gen === requestGen) loading.value = false
     }
   }
 
@@ -131,5 +145,6 @@ export const useSourcesStore = defineStore('sources', () => {
     toggleEnabled,
     removeSource,
     exportSourceJson,
+    reset,
   }
 })

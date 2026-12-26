@@ -9,6 +9,7 @@ import {
   type UpdateProgressPayload,
 } from '../api/client'
 import { chapterCache } from '../services/chapterCache'
+import { useAuthStore } from './auth'
 
 export type BookshelfSort = 'lastRead' | 'name' | 'progress'
 export type BookshelfFilter = 'ALL' | BookType
@@ -41,6 +42,18 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   const sortBy = ref<BookshelfSort>(initialUi.sortBy)
   const filterType = ref<BookshelfFilter>('ALL')
   const searchQuery = ref('')
+  let requestGen = 0
+
+  function reset() {
+    requestGen += 1
+    items.value = []
+    loading.value = false
+    loaded.value = false
+    error.value = ''
+    notice.value = ''
+    filterType.value = 'ALL'
+    searchQuery.value = ''
+  }
 
   function persistUi() {
     try {
@@ -84,15 +97,19 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   async function load(force = false) {
     if (loading.value) return
     if (loaded.value && !force) return
+    const gen = requestGen
     loading.value = true
     error.value = ''
     try {
-      items.value = await api.listBookshelf()
+      const nextItems = await api.listBookshelf()
+      if (gen !== requestGen) return
+      items.value = nextItems
       loaded.value = true
     } catch (e) {
+      if (gen !== requestGen) return
       error.value = e instanceof Error ? e.message : '加载书架失败'
     } finally {
-      loading.value = false
+      if (gen === requestGen) loading.value = false
     }
   }
 
@@ -119,10 +136,14 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
   async function removeBook(book: BookshelfItemDto): Promise<boolean> {
     error.value = ''
     notice.value = ''
+    const auth = useAuthStore()
+    const userId = auth.user?.id
     try {
       await api.removeFromBookshelf(book.bookId)
       items.value = items.value.filter((i) => i.bookId !== book.bookId)
-      await chapterCache.deleteBook(`${book.type}:${book.bookId}`)
+      if (userId !== undefined) {
+        await chapterCache.deleteBook(userId, `${book.type}:${book.bookId}`)
+      }
       return true
     } catch (e) {
       if (isOptionalEndpointError(e)) {
@@ -131,7 +152,9 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
           try {
             await api.deleteLocalBook(book.bookId)
             items.value = items.value.filter((i) => i.bookId !== book.bookId)
-            await chapterCache.deleteBook(`${book.type}:${book.bookId}`)
+            if (userId !== undefined) {
+              await chapterCache.deleteBook(userId, `${book.type}:${book.bookId}`)
+            }
             return true
           } catch (inner) {
             if (!isOptionalEndpointError(inner)) {
@@ -182,5 +205,6 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     removeBook,
     patchLocalProgress,
     syncProgress,
+    reset,
   }
 })
