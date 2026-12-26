@@ -1,0 +1,150 @@
+export function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+export function formatRelativeTime(timestampMs: number, nowMs = Date.now()): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '未知'
+  const diffSec = Math.floor((nowMs - timestampMs) / 1000)
+  if (diffSec < 0) return '刚刚'
+  if (diffSec < 60) return '刚刚'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`
+  return new Date(timestampMs).toLocaleDateString('zh-CN')
+}
+
+export function formatDateTime(timestampMs: number | null): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return '永不过期'
+  return new Date(timestampMs).toLocaleString('zh-CN', { hour12: false })
+}
+
+export function formatPct(pct: number): string {
+  if (!Number.isFinite(pct)) return '0.0%'
+  const clamped = Math.max(0, Math.min(100, pct))
+  return `${clamped.toFixed(1)}%`
+}
+
+/**
+ * Splits chapter text strictly into trimmed plain-text paragraphs for XSS-safe Vue interpolation.
+ * Strips null bytes and collapses blank lines without interpreting any HTML markup.
+ */
+export function splitParagraphs(content: string): string[] {
+  if (!content) return []
+  return content
+    .replace(/\u0000/g, '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[\t \u3000]+|[\t \u3000]+$/g, ''))
+    .filter((line) => line.length > 0)
+}
+
+/**
+ * Allows only safe http/https or same-origin relative URLs for book cover images.
+ */
+export function sanitizeImageUrl(url: string | null | undefined): string | null {
+  if (!url) return null
+  const trimmed = url.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed
+  }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export interface ParsedSourceEntry {
+  name: string
+  sourceUrl: string
+  groupName?: string
+  enabled: boolean
+  rawJson: string
+}
+
+/**
+ * Parses a single Legado 3.0 book source JSON object or an array of book source objects.
+ * Returns normalized entries ready for single or batch import.
+ */
+export function parseSourceImportJson(input: string): ParsedSourceEntry[] {
+  const trimmed = input.trim()
+  if (!trimmed) {
+    throw new Error('JSON 内容不能为空')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : '语法错误'
+    throw new Error(`JSON 解析失败：${detail}`)
+  }
+
+  const list = Array.isArray(parsed) ? parsed : [parsed]
+  if (list.length === 0) {
+    throw new Error('JSON 数组中没有书源条目')
+  }
+
+  const entries: ParsedSourceEntry[] = []
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`第 ${i + 1} 条书源不是有效的 JSON 对象`)
+    }
+    const obj = item as Record<string, unknown>
+    const rawName = obj.bookSourceName ?? obj.name
+    const rawUrl = obj.bookSourceUrl ?? obj.sourceUrl
+    const rawGroup = obj.bookSourceGroup ?? obj.groupName
+    const rawEnabled = obj.enabled
+
+    const name = typeof rawName === 'string' ? rawName.trim() : ''
+    const sourceUrl = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+    if (!name || !sourceUrl) {
+      throw new Error(`第 ${i + 1} 条书源缺少 bookSourceName/name 或 bookSourceUrl/sourceUrl`)
+    }
+    if (!/^https?:\/\//i.test(sourceUrl)) {
+      throw new Error(`第 ${i + 1} 条书源 URL 必须以 http:// 或 https:// 开头`)
+    }
+
+    const groupName = typeof rawGroup === 'string' && rawGroup.trim() ? rawGroup.trim() : undefined
+    const enabled = typeof rawEnabled === 'boolean' ? rawEnabled : true
+
+    entries.push({
+      name,
+      sourceUrl,
+      groupName,
+      enabled,
+      rawJson: JSON.stringify(obj, null, 2),
+    })
+  }
+
+  return entries
+}
+
+/** Deterministic pastel gradient palette for generated typographic covers. */
+const COVER_PALETTES: ReadonlyArray<readonly [string, string]> = [
+  ['#1e3a5f', '#3b82f6'],
+  ['#14532d', '#16a34a'],
+  ['#581c87', '#9333ea'],
+  ['#7c2d12', '#ea580c'],
+  ['#134e4a', '#0d9488'],
+  ['#4c1d95', '#6366f1'],
+  ['#7f1d1d', '#dc2626'],
+  ['#334155', '#64748b'],
+]
+
+export function getBookCoverGradient(seed: string): string {
+  let hash = 0
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0
+  }
+  const palette = COVER_PALETTES[Math.abs(hash) % COVER_PALETTES.length] ?? COVER_PALETTES[0]
+  return `linear-gradient(145deg, ${palette[0]} 0%, ${palette[1]} 100%)`
+}

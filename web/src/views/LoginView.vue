@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import StatusBanner from '../components/StatusBanner.vue'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -11,11 +12,25 @@ const mode = ref<'login' | 'register'>('login')
 const username = ref('')
 const password = ref('')
 const inviteCode = ref('')
+const showPassword = ref(false)
 const error = ref('')
 const loading = ref(false)
 
+function switchMode(next: 'login' | 'register') {
+  mode.value = next
+  error.value = ''
+}
+
 async function submit() {
   error.value = ''
+  if (username.value.trim().length < 3) {
+    error.value = '用户名长度至少为 3 个字符'
+    return
+  }
+  if (password.value.length < 8) {
+    error.value = '密码长度至少为 8 位'
+    return
+  }
   loading.value = true
   try {
     if (mode.value === 'login') {
@@ -23,8 +38,9 @@ async function submit() {
     } else {
       await auth.register(username.value, password.value, inviteCode.value || undefined)
     }
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/bookshelf'
-    await router.push(redirect)
+    const rawRedirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/bookshelf'
+    const safeRedirect = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/bookshelf'
+    await router.push(safeRedirect)
   } catch (e) {
     error.value = e instanceof Error ? e.message : '操作失败'
   } finally {
@@ -34,43 +50,92 @@ async function submit() {
 </script>
 
 <template>
-  <div class="card" style="max-width: 420px; margin: 48px auto">
-    <h2>{{ mode === 'login' ? '登录 online-reader' : '注册账号' }}</h2>
-    <p class="muted">
-      首个注册用户将自动成为管理员（ADMIN）；后续注册需填写管理员签发的邀请码。
-    </p>
+  <section class="auth-page">
+    <div class="card auth-card">
+      <div class="auth-header">
+        <div class="brand-mark brand-mark-lg" aria-hidden="true">读</div>
+        <h1 class="auth-title">online-reader</h1>
+        <p class="muted" style="margin: 0; font-size: 0.9rem">
+          自托管多用户书源与本地 TXT / EPUB 阅读器
+        </p>
+      </div>
 
-    <form class="stack" @submit.prevent="submit">
-      <label class="stack">
-        <span>用户名</span>
-        <input v-model="username" required minlength="3" maxlength="32" autocomplete="username" />
-      </label>
+      <div class="segmented" role="tablist" aria-label="账号操作">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="mode === 'login'"
+          :class="{ active: mode === 'login' }"
+          @click="switchMode('login')"
+        >
+          登录
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="mode === 'register'"
+          :class="{ active: mode === 'register' }"
+          @click="switchMode('register')"
+        >
+          注册新账号
+        </button>
+      </div>
 
-      <label class="stack">
-        <span>密码</span>
-        <input v-model="password" type="password" required minlength="8" autocomplete="current-password" />
-      </label>
+      <StatusBanner
+        v-if="mode === 'register'"
+        kind="info"
+        message="首个注册用户将自动成为管理员（ADMIN）；后续注册需填写管理员签发的邀请码。"
+      />
 
-      <label v-if="mode === 'register'" class="stack">
-        <span>邀请码（首个管理员可留空）</span>
-        <input v-model="inviteCode" placeholder="可选 / 管理员签发" />
-      </label>
+      <form class="stack" @submit.prevent="submit">
+        <label class="field">
+          <span class="field-label">用户名</span>
+          <input
+            v-model="username"
+            required
+            minlength="3"
+            maxlength="32"
+            autocomplete="username"
+            placeholder="3–32 位字符"
+          />
+        </label>
 
-      <p v-if="error" class="error">{{ error }}</p>
+        <label class="field">
+          <span class="field-label">密码</span>
+          <div class="input-with-action">
+            <input
+              v-model="password"
+              :type="showPassword ? 'text' : 'password'"
+              required
+              minlength="8"
+              :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+              placeholder="至少 8 位"
+            />
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="showPassword = !showPassword"
+            >
+              {{ showPassword ? '隐藏' : '显示' }}
+            </button>
+          </div>
+        </label>
 
-      <button type="submit" :disabled="loading">
-        {{ loading ? '处理中...' : mode === 'login' ? '登录' : '注册' }}
-      </button>
-    </form>
+        <label v-if="mode === 'register'" class="field">
+          <span class="field-label">邀请码（可选 / 首个管理员留空）</span>
+          <input
+            v-model="inviteCode"
+            placeholder="请输入管理员签发的邀请码"
+            autocomplete="off"
+          />
+        </label>
 
-    <div style="margin-top: 14px">
-      <button
-        type="button"
-        class="btn-ghost"
-        @click="mode = mode === 'login' ? 'register' : 'login'"
-      >
-        {{ mode === 'login' ? '还没有账号？去注册' : '已有账号？返回登录' }}
-      </button>
+        <StatusBanner v-if="error" kind="error" :message="error" />
+
+        <button type="submit" :disabled="loading" style="height: 42px; font-weight: 600">
+          {{ loading ? '提交中...' : mode === 'login' ? '登录进入书架' : '创建账号' }}
+        </button>
+      </form>
     </div>
-  </div>
+  </section>
 </template>

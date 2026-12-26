@@ -1,92 +1,67 @@
-export interface UserProfile {
-  id: number
-  username: string
-  role: 'ADMIN' | 'USER'
-  quotaBytes: number
-}
+import { consumeSseStream } from './sse'
+import {
+  ApiError,
+  type AddBookshelfPayload,
+  type AuthResponse,
+  type BookDetailDto,
+  type BookmarkDto,
+  type BookshelfItemDto,
+  type BookSourceDetailDto,
+  type BookSourceDto,
+  type ChapterContentDto,
+  type ChapterMetaDto,
+  type CreateBookmarkPayload,
+  type CreateSourcePayload,
+  type HealthResponse,
+  type ImportSourcesResult,
+  type InviteCodeDto,
+  type LocalBookDto,
+  type SearchDoneEvent,
+  type SearchResultItem,
+  type SearchStatusEvent,
+  type SourceScope,
+  type TxtChapterContent,
+  type TxtChapterMeta,
+  type UpdateProgressPayload,
+  type UpdateSourcePayload,
+  type UserProfile,
+} from './types'
+import { parseSourceImportJson } from '../utils/format'
 
-export interface AuthResponse {
-  token: string
-  user: UserProfile
-}
-
-export interface BookSourceDto {
-  id: number
-  scope: 'PUBLIC' | 'PRIVATE'
-  ownerId: number | null
-  sourceUrl: string
-  name: string
-  groupName: string | null
-  enabled: boolean
-  healthScore: number
-  avgLatencyMs: number
-  failStreak: number
-  updatedAt: number
-}
-
-export interface CreateSourcePayload {
-  scope: 'PUBLIC' | 'PRIVATE'
-  sourceUrl: string
-  name: string
-  groupName?: string
-  rawJson: string
-  enabled?: boolean
-}
-
-export interface BookshelfItemDto {
-  bookId: number
-  name: string
-  author: string
-  type: 'ONLINE' | 'LOCAL_TXT' | 'LOCAL_EPUB'
-  groupName: string
-  progressChapterIdx: number
-  progressCfi: string | null
-  progressPct: number
-  progressTextPos: number
-  lastReadAt: number
-  hasUpdate: boolean
-}
-
-export interface LocalBookDto {
-  id: number
-  type: 'LOCAL_TXT' | 'LOCAL_EPUB'
-  name: string
-  author: string
-  fileSize: number
-  updatedAt: number
-}
-
-export interface TxtChapterMeta {
-  index: number
-  title: string
-  startLine: number
-  endLine: number
-}
-
-export interface TxtChapterContent {
-  index: number
-  title: string
-  content: string
-}
-
-export interface InviteCodeDto {
-  code: string
-  maxUses: number
-  usedCount: number
-  expiresAt: number | null
-}
-
-export interface HealthResponse {
-  status: string
-  version: string
-  dbType: string
-  timestamp: number
-}
+export * from './types'
 
 const API_BASE = '/api'
+const TOKEN_STORAGE_KEY = 'or_token'
 
-function getStoredToken(): string | null {
-  return localStorage.getItem('or_token')
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) }
+  const token = getStoredToken()
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  let message = `HTTP ${res.status}`
+  let detail: string | undefined
+  try {
+    const data = (await res.json()) as { error?: string; detail?: string; message?: string }
+    if (data.error) message = data.error
+    else if (data.message) message = data.message
+    if (data.detail) detail = data.detail
+  } catch {
+    // non-json response body
+  }
+  return new ApiError({ status: res.status, message, detail })
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -101,28 +76,69 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(`${API_BASE}${path}`, { ...init, headers })
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`
-    try {
-      const data = (await res.json()) as { error?: string }
-      if (data.error) msg = data.error
-    } catch {
-      // ignore non-json error body
-    }
-    throw new Error(msg)
+    throw await parseErrorResponse(res)
   }
   if (res.status === 204) {
     return undefined as T
   }
-  return (await res.json()) as T
+  const text = await res.text()
+  if (!text) return undefined as T
+  return JSON.parse(text) as T
+}
+
+export interface UploadHandle {
+  promise: Promise<LocalBookDto>
+  abort: () => void
+}
+
+function normalizeSearchResult(raw: unknown, fallbackIndex: number): SearchResultItem | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  const name = String(obj.name ?? obj.bookName ?? '').trim()
+  if (!name) return null
+  const author = String(obj.author ?? '').trim()
+  const sourceName = String(obj.sourceName ?? obj.originName ?? '未知书源').trim()
+  const sourceId = typeof obj.sourceId === 'number' ? obj.sourceId : null
+  const bookUrl = typeof obj.bookUrl === 'string' ? obj.bookUrl : null
+  const bookId = typeof obj.bookId === 'number' ? obj.bookId : undefined
+  const sourceScope =
+    obj.sourceScope === 'PUBLIC' || obj.sourceScope === 'PRIVATE' ? obj.sourceScope : undefined
+
+  return {
+    key: `${bookId ?? ''}:${sourceId ?? sourceName}:${bookUrl ?? `${name}-${author}-${fallbackIndex}`}`,
+    bookId,
+    sourceId,
+    sourceName,
+    sourceScope,
+    bookUrl,
+    name,
+    author,
+    coverUrl: typeof obj.coverUrl === 'string' ? obj.coverUrl : null,
+    intro: typeof obj.intro === 'string' ? obj.intro : null,
+    latestChapter: typeof obj.latestChapter === 'string' ? obj.latestChapter : null,
+    kind: typeof obj.kind === 'string' ? obj.kind : null,
+    latencyMs: typeof obj.latencyMs === 'number' ? obj.latencyMs : null,
+    healthScore: typeof obj.healthScore === 'number' ? obj.healthScore : null,
+  }
+}
+
+export interface StreamSearchHandlers {
+  onStatus?: (status: SearchStatusEvent) => void
+  onResult?: (item: SearchResultItem) => void
+  onDone?: (summary: SearchDoneEvent) => void
+  onError?: (message: string) => void
+  onRawEvent?: (eventName: string, data: string) => void
 }
 
 export const api = {
+  // ---------- System ----------
   health: () => request<HealthResponse>('/health'),
 
+  // ---------- Auth ----------
   register: (username: string, password: string, inviteCode?: string) =>
     request<AuthResponse>('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, password, inviteCode: inviteCode || null }),
+      body: JSON.stringify({ username, password, inviteCode: inviteCode?.trim() || null }),
     }),
 
   login: (username: string, password: string) =>
@@ -133,7 +149,24 @@ export const api = {
 
   me: () => request<UserProfile>('/auth/me'),
 
+  // ---------- Admin Invites ----------
+  listInvites: () => request<InviteCodeDto[]>('/admin/invites'),
+
+  createInvite: (maxUses = 1, ttlHours = 72) =>
+    request<InviteCodeDto>('/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify({ maxUses, ttlHours }),
+    }),
+
+  /** Optional contract: DELETE /api/admin/invites/{code} */
+  deleteInvite: (code: string) =>
+    request<void>(`/admin/invites/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+
+  // ---------- Book Sources ----------
   listSources: () => request<BookSourceDto[]>('/sources'),
+
+  /** Optional contract: GET /api/sources/{id} (returns rawJson for editing/export). */
+  getSource: (id: number) => request<BookSourceDetailDto>(`/sources/${id}`),
 
   createSource: (payload: CreateSourcePayload) =>
     request<BookSourceDto>('/sources', {
@@ -141,30 +174,197 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /** Optional contract: PATCH /api/sources/{id} (enable/disable or edit fields). */
+  updateSource: (id: number, payload: UpdateSourcePayload) =>
+    request<BookSourceDto>(`/sources/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   deleteSource: (id: number) =>
     request<void>(`/sources/${id}`, { method: 'DELETE' }),
 
+  /**
+   * Batch imports Legado 3.0 JSON (single object or array).
+   * Uses optional POST /api/sources/import when available and falls back to per-item POST /api/sources.
+   */
+  importSourcesJson: async (scope: SourceScope, rawJson: string): Promise<ImportSourcesResult> => {
+    const entries = parseSourceImportJson(rawJson)
+    try {
+      return await request<ImportSourcesResult>('/sources/import', {
+        method: 'POST',
+        body: JSON.stringify({ scope, rawJson }),
+      })
+    } catch (err) {
+      if (!(err instanceof ApiError && err.isOptionalUnavailable)) {
+        throw err
+      }
+    }
+
+    const created: BookSourceDto[] = []
+    let failed = 0
+    for (const entry of entries) {
+      try {
+        const dto = await request<BookSourceDto>('/sources', {
+          method: 'POST',
+          body: JSON.stringify({
+            scope,
+            name: entry.name,
+            sourceUrl: entry.sourceUrl,
+            groupName: entry.groupName,
+            rawJson: entry.rawJson,
+            enabled: entry.enabled,
+          } satisfies CreateSourcePayload),
+        })
+        created.push(dto)
+      } catch {
+        failed += 1
+      }
+    }
+    return {
+      imported: created.length,
+      skipped: 0,
+      failed,
+      sources: created,
+    }
+  },
+
+  // ---------- SSE Streaming Search ----------
+  /** Legacy EventSource helper kept for compatibility. Prefer streamSearch() (uses Bearer header). */
   openSearchStream: (query: string): EventSource => {
     const token = getStoredToken() ?? ''
     const params = new URLSearchParams({ q: query, token })
     return new EventSource(`${API_BASE}/search/stream?${params.toString()}`)
   },
 
+  /** Preferred SSE search client using fetch ReadableStream + Authorization header + AbortSignal. */
+  streamSearch: async (
+    query: string,
+    handlers: StreamSearchHandlers,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const params = new URLSearchParams({ q: query })
+    let seenIdx = 0
+    const res = await consumeSseStream(`${API_BASE}/search/stream?${params.toString()}`, {
+      headers: buildAuthHeaders(),
+      signal,
+      onEvent: (evt) => {
+        handlers.onRawEvent?.(evt.event, evt.data)
+        if (evt.event === 'status') {
+          try {
+            handlers.onStatus?.(JSON.parse(evt.data) as SearchStatusEvent)
+          } catch {
+            handlers.onStatus?.({ message: evt.data })
+          }
+          return
+        }
+        if (evt.event === 'result') {
+          try {
+            const payload = JSON.parse(evt.data) as unknown
+            const items = Array.isArray(payload)
+              ? payload
+              : payload && typeof payload === 'object' && Array.isArray((payload as { books?: unknown[] }).books)
+                ? (payload as { books: unknown[] }).books
+                : [payload]
+            for (const raw of items) {
+              const normalized = normalizeSearchResult(raw, seenIdx++)
+              if (normalized) handlers.onResult?.(normalized)
+            }
+          } catch {
+            handlers.onError?.('搜索结果 JSON 解析失败')
+          }
+          return
+        }
+        if (evt.event === 'done') {
+          try {
+            handlers.onDone?.(JSON.parse(evt.data) as SearchDoneEvent)
+          } catch {
+            handlers.onDone?.({})
+          }
+          return
+        }
+        if (evt.event === 'error') {
+          try {
+            const errObj = JSON.parse(evt.data) as { error?: string; message?: string }
+            handlers.onError?.(errObj.error ?? errObj.message ?? evt.data)
+          } catch {
+            handlers.onError?.(evt.data || '搜索流异常')
+          }
+        }
+      },
+    })
+
+    if (!res.ok) {
+      throw await parseErrorResponse(res)
+    }
+  },
+
+  // ---------- Unified Online Book Contracts (optional until app-api wiring) ----------
+  /** Optional contract: GET /api/books/{id} */
+  getBookDetail: (bookId: number) => request<BookDetailDto>(`/books/${bookId}`),
+
+  /** Optional contract: GET /api/books/{id}/chapters */
+  listBookChapters: (bookId: number) => request<ChapterMetaDto[]>(`/books/${bookId}/chapters`),
+
+  /** Optional contract: GET /api/books/{id}/chapters/{idx} */
+  getBookChapter: (bookId: number, idx: number) =>
+    request<ChapterContentDto>(`/books/${bookId}/chapters/${idx}`),
+
+  // ---------- Bookshelf ----------
   listBookshelf: () => request<BookshelfItemDto[]>('/bookshelf'),
 
-  updateProgress: (payload: {
-    bookId: number
-    chapterIdx?: number
-    cfi?: string | null
-    pct?: number
-    textPos?: number
-  }) =>
-    request<void>('/bookshelf/progress', {
+  /** Optional contract: POST /api/bookshelf */
+  addToBookshelf: (payload: AddBookshelfPayload) =>
+    request<BookshelfItemDto>('/bookshelf', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
+  /** Optional contract: DELETE /api/bookshelf/{bookId} */
+  removeFromBookshelf: (bookId: number) =>
+    request<void>(`/bookshelf/${bookId}`, { method: 'DELETE' }),
+
+  updateProgress: (payload: UpdateProgressPayload) =>
+    request<void>('/bookshelf/progress', {
+      method: 'POST',
+      body: JSON.stringify({
+        bookId: payload.bookId,
+        chapterIdx: payload.chapterIdx ?? 0,
+        cfi: payload.cfi ?? null,
+        pct: payload.pct ?? 0,
+        textPos: payload.textPos ?? 0,
+      }),
+    }),
+
+  /** Flushes progress with keepalive during pagehide/beforeunload when possible. */
+  updateProgressKeepalive: (payload: UpdateProgressPayload): void => {
+    const token = getStoredToken()
+    if (!token) return
+    void fetch(`${API_BASE}/bookshelf/progress`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        bookId: payload.bookId,
+        chapterIdx: payload.chapterIdx ?? 0,
+        cfi: payload.cfi ?? null,
+        pct: payload.pct ?? 0,
+        textPos: payload.textPos ?? 0,
+      }),
+    }).catch(() => {
+      // best effort on unload
+    })
+  },
+
+  // ---------- Local Books ----------
   listLocalBooks: () => request<LocalBookDto[]>('/local-books'),
+
+  /** Optional contract: DELETE /api/local-books/{id} */
+  deleteLocalBook: (bookId: number) =>
+    request<void>(`/local-books/${bookId}`, { method: 'DELETE' }),
 
   uploadLocalBook: (file: File, title?: string) => {
     const form = new FormData()
@@ -176,13 +376,81 @@ export const api = {
     })
   },
 
-  fetchLocalBookBlob: async (bookId: number): Promise<Blob> => {
-    const token = getStoredToken()
-    const res = await fetch(`${API_BASE}/local-books/${bookId}/file`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+  /** Upload with live percentage progress via XMLHttpRequest. */
+  uploadLocalBookWithProgress: (
+    file: File,
+    title?: string,
+    onProgress?: (percent: number, loaded: number, total: number) => void,
+  ): UploadHandle => {
+    const xhr = new XMLHttpRequest()
+    const promise = new Promise<LocalBookDto>((resolve, reject) => {
+      xhr.open('POST', `${API_BASE}/local-books/upload`, true)
+      const token = getStoredToken()
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress?.(Math.min(100, (ev.loaded / ev.total) * 100), ev.loaded, ev.total)
+        }
+      }
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText) as LocalBookDto)
+          } catch {
+            reject(new ApiError({ status: xhr.status, message: '上传响应解析失败' }))
+          }
+          return
+        }
+        let msg = `HTTP ${xhr.status}`
+        try {
+          const parsed = JSON.parse(xhr.responseText) as { error?: string; message?: string }
+          if (parsed.error) msg = parsed.error
+          else if (parsed.message) msg = parsed.message
+        } catch {
+          // ignore
+        }
+        reject(new ApiError({ status: xhr.status, message: msg }))
+      }
+
+      xhr.onerror = () => reject(new ApiError({ status: 0, message: '网络异常，上传中断' }))
+      xhr.onabort = () => reject(new ApiError({ status: 0, message: '已取消上传' }))
+
+      const form = new FormData()
+      form.append('file', file)
+      if (title?.trim()) form.append('title', title.trim())
+      xhr.send(form)
     })
-    if (!res.ok) throw new Error(`Failed to fetch book file (HTTP ${res.status})`)
+
+    return {
+      promise,
+      abort: () => xhr.abort(),
+    }
+  },
+
+  localBookFileUrl: (bookId: number): string => `${API_BASE}/local-books/${bookId}/file`,
+
+  localBookCoverUrl: (bookId: number): string => `${API_BASE}/local-books/${bookId}/cover`,
+
+  fetchLocalBookBlob: async (bookId: number, signal?: AbortSignal): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}/local-books/${bookId}/file`, {
+      headers: buildAuthHeaders(),
+      signal,
+    })
+    if (!res.ok) throw await parseErrorResponse(res)
     return await res.blob()
+  },
+
+  /** Optional contract: GET /api/local-books/{id}/cover */
+  fetchLocalBookCoverBlob: async (bookId: number): Promise<Blob | null> => {
+    const res = await fetch(`${API_BASE}/local-books/${bookId}/cover`, {
+      headers: buildAuthHeaders(),
+    })
+    if (res.status === 404 || res.status === 405 || res.status === 501) return null
+    if (!res.ok) return null
+    const blob = await res.blob()
+    return blob.size > 0 ? blob : null
   },
 
   listTxtChapters: (bookId: number) =>
@@ -191,11 +459,18 @@ export const api = {
   getTxtChapter: (bookId: number, idx: number) =>
     request<TxtChapterContent>(`/local-books/${bookId}/chapters/${idx}`),
 
-  listInvites: () => request<InviteCodeDto[]>('/admin/invites'),
+  // ---------- Bookmarks (optional until app-api wiring) ----------
+  /** Optional contract: GET /api/books/{id}/bookmarks */
+  listBookmarks: (bookId: number) => request<BookmarkDto[]>(`/books/${bookId}/bookmarks`),
 
-  createInvite: (maxUses = 1, ttlHours = 72) =>
-    request<InviteCodeDto>('/admin/invites', {
+  /** Optional contract: POST /api/books/{id}/bookmarks */
+  createBookmark: (bookId: number, payload: CreateBookmarkPayload) =>
+    request<BookmarkDto>(`/books/${bookId}/bookmarks`, {
       method: 'POST',
-      body: JSON.stringify({ maxUses, ttlHours }),
+      body: JSON.stringify(payload),
     }),
+
+  /** Optional contract: DELETE /api/bookmarks/{id} */
+  deleteBookmark: (bookmarkId: number) =>
+    request<void>(`/bookmarks/${bookmarkId}`, { method: 'DELETE' }),
 }

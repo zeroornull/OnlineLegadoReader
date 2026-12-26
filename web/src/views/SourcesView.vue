@@ -1,95 +1,303 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { api, type BookSourceDto } from '../api/client'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import {
+  api,
+  type BookSourceDto,
+  type SearchDoneEvent,
+  type SearchResultItem,
+  type SearchStatusEvent,
+  type SourceScope,
+} from '../api/client'
+import BookCoverCard from '../components/BookCoverCard.vue'
+import StatusBanner from '../components/StatusBanner.vue'
 import { useAuthStore } from '../stores/auth'
+import { useBookshelfStore } from '../stores/bookshelf'
+import { useSourcesStore } from '../stores/sources'
+import { parseSourceImportJson } from '../utils/format'
 
 const auth = useAuthStore()
-const sources = ref<BookSourceDto[]>([])
-const loading = ref(true)
-const error = ref('')
+const sourcesStore = useSourcesStore()
+const bookshelf = useBookshelfStore()
+const route = useRoute()
+const router = useRouter()
 
-// SSE Search
+const activeTab = ref<'search' | 'manage'>(route.query.tab === 'manage' ? 'manage' : 'search')
+const manageScope = ref<SourceScope>(
+  route.query.scope === 'PUBLIC' ? 'PUBLIC' : 'PRIVATE',
+)
+
+// ---------- SSE Streaming Search ----------
 const query = ref('')
+const searching = ref(false)
+const searchError = ref('')
+const searchStatus = ref<SearchStatusEvent | null>(null)
+const searchDone = ref<SearchDoneEvent | null>(null)
+const searchResults = ref<SearchResultItem[]>([])
 const searchLogs = ref<string[]>([])
-let activeStream: EventSource | null = null
+const showRawLogs = ref(false)
+const addingKey = ref<string | null>(null)
+const addedKeys = ref<Set<string>>(new Set())
+const searchFeedback = ref('')
+let searchAbort: AbortController | null = null
 
-// Add source form
-const newScope = ref<'PUBLIC' | 'PRIVATE'>('PRIVATE')
-const newName = ref('')
-const newUrl = ref('')
-const newGroup = ref('')
-const newRawJson = ref('{\n  "bookSourceName": "",\n  "bookSourceUrl": ""\n}')
-
-async function loadSources() {
-  loading.value = true
-  error.value = ''
-  try {
-    sources.value = await api.listSources()
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : '加载书源失败'
-  } finally {
-    loading.value = false
-  }
-}
-
-function startSearch() {
-  if (!query.value.trim()) return
+async function startSearch() {
+  const q = query.value.trim()
+  if (!q) return
   stopSearch()
-  searchLogs.value = [`开始流式搜索：${query.value.trim()}`]
-  activeStream = api.openSearchStream(query.value.trim())
-  activeStream.addEventListener('status', (ev) => {
-    searchLogs.value.push(`[status] ${(ev as MessageEvent).data}`)
-  })
-  activeStream.addEventListener('result', (ev) => {
-    searchLogs.value.push(`[result] ${(ev as MessageEvent).data}`)
-  })
-  activeStream.addEventListener('done', (ev) => {
-    searchLogs.value.push(`[done] ${(ev as MessageEvent).data}`)
-    stopSearch()
-  })
-  activeStream.addEventListener('error', () => {
-    searchLogs.value.push('[stream closed]')
-    stopSearch()
-  })
+  searchResults.value = []
+  searchLogs.value = []
+  searchStatus.value = null
+  searchDone.value = null
+  searchError.value = ''
+  searchFeedback.value = ''
+  searching.value = true
+
+  const controller = new AbortController()
+  searchAbort = controller
+  const seen = new Set<string>()
+
+  try {
+    await api.streamSearch(
+      q,
+      {
+        onRawEvent: (evName, data) => {
+          searchLogs.value.push(`[${evName}] ${data}`)
+        },
+        onStatus: (status) => {
+          searchStatus.value = status
+        },
+        onResult: (item) => {
+          if (seen.has(item.key)) return
+          seen.add(item.key)
+          searchResults.value.push(item)
+        },
+        onDone: (summary) => {
+          searchDone.value = summary
+        },
+        onError: (msg) => {
+          searchError.value = msg
+        },
+      },
+      controller.signal,
+    )
+  } catch (e) {
+    if (!(e instanceof DOMException && e.name === 'AbortError')) {
+      searchError.value = e instanceof Error ? e.message : '搜索流连接失败'
+    }
+  } finally {
+    if (searchAbort === controller) {
+      searchAbort = null
+    }
+    searching.value = false
+  }
 }
 
 function stopSearch() {
-  activeStream?.close()
-  activeStream = null
+  searchAbort?.abort()
+  searchAbort = null
+  searching.value = false
 }
 
-async function addSource() {
-  error.value = ''
+async function addResultToBookshelf(item: SearchResultItem) {
+  addingKey.value = item.key
+  searchFeedback.value = ''
   try {
-    await api.createSource({
-      scope: newScope.value,
-      name: newName.value,
-      sourceUrl: newUrl.value,
-      groupName: newGroup.value || undefined,
-      rawJson: newRawJson.value,
-      enabled: true,
+    const added = await bookshelf.addBook({
+      bookId: item.bookId,
+      sourceId: item.sourceId,
+      bookUrl: item.bookUrl,
+      name: item.name,
+      author: item.author,
+      coverUrl: item.coverUrl,
+      intro: item.intro,
+      latestChapter: item.latestChapter,
     })
-    newName.value = ''
-    newUrl.value = ''
-    newGroup.value = ''
-    await loadSources()
+    if (added) {
+      addedKeys.value.add(item.key)
+      searchFeedback.value = `已将《${item.name}》加入书架`
+    } else if (bookshelf.notice) {
+      searchFeedback.value = bookshelf.notice
+    }
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '添加书源失败'
+    searchError.value = e instanceof Error ? e.message : '加入书架失败'
+  } finally {
+    addingKey.value = null
   }
 }
 
-async function removeSource(id: number) {
-  error.value = ''
+// ---------- Source Management ----------
+const canEditCurrentScope = computed(
+  () => manageScope.value === 'PRIVATE' || auth.isAdmin,
+)
+
+const displayedSources = computed(() =>
+  manageScope.value === 'PUBLIC' ? sourcesStore.publicSources : sourcesStore.privateSources,
+)
+
+const sourceFilter = ref('')
+const filteredSources = computed(() => {
+  const q = sourceFilter.value.trim().toLowerCase()
+  if (!q) return displayedSources.value
+  return displayedSources.value.filter(
+    (s) =>
+      s.name.toLowerCase().includes(q) ||
+      s.sourceUrl.toLowerCase().includes(q) ||
+      (s.groupName ?? '').toLowerCase().includes(q),
+  )
+})
+
+// Import modal state
+const importModalOpen = ref(false)
+const importScope = ref<SourceScope>('PRIVATE')
+const importJson = ref('')
+const importError = ref('')
+const importing = ref(false)
+
+// Single-edit modal state
+const editingSource = ref<BookSourceDto | null>(null)
+const editName = ref('')
+const editUrl = ref('')
+const editGroup = ref('')
+const editRawJson = ref('')
+const editError = ref('')
+const savingEdit = ref(false)
+
+// Export feedback
+const actionNotice = ref('')
+const confirmDeleteSource = ref<BookSourceDto | null>(null)
+
+function openImportModal(scope: SourceScope) {
+  importScope.value = scope === 'PUBLIC' && !auth.isAdmin ? 'PRIVATE' : scope
+  importJson.value = ''
+  importError.value = ''
+  importModalOpen.value = true
+}
+
+function handleImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  void file.text().then((txt) => {
+    importJson.value = txt
+  })
+  input.value = ''
+}
+
+async function submitImport() {
+  importError.value = ''
   try {
-    await api.deleteSource(id)
-    await loadSources()
+    parseSourceImportJson(importJson.value)
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '删除书源失败'
+    importError.value = e instanceof Error ? e.message : 'JSON 校验失败'
+    return
+  }
+
+  importing.value = true
+  try {
+    await sourcesStore.importBatch(importScope.value, importJson.value)
+    importModalOpen.value = false
+    manageScope.value = importScope.value
+  } catch (e) {
+    importError.value = e instanceof Error ? e.message : '导入书源失败'
+  } finally {
+    importing.value = false
   }
 }
+
+async function openEditModal(source: BookSourceDto) {
+  editingSource.value = source
+  editName.value = source.name
+  editUrl.value = source.sourceUrl
+  editGroup.value = source.groupName ?? ''
+  editError.value = ''
+  editRawJson.value = await sourcesStore.exportSourceJson(source)
+}
+
+async function saveEdit() {
+  if (!editingSource.value) return
+  editError.value = ''
+  savingEdit.value = true
+  try {
+    const ok = await sourcesStore.updateSource(editingSource.value.id, {
+      name: editName.value.trim(),
+      sourceUrl: editUrl.value.trim(),
+      groupName: editGroup.value.trim() || null,
+      rawJson: editRawJson.value,
+    })
+    if (ok) editingSource.value = null
+  } catch (e) {
+    editError.value = e instanceof Error ? e.message : '保存失败'
+  } finally {
+    savingEdit.value = false
+  }
+}
+
+async function exportSingle(source: BookSourceDto) {
+  try {
+    const json = await sourcesStore.exportSourceJson(source)
+    downloadJsonFile(`${source.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.json`, json)
+    actionNotice.value = `已导出书源「${source.name}」`
+  } catch (e) {
+    sourcesStore.error = e instanceof Error ? e.message : '导出失败'
+  }
+}
+
+async function exportScopeBatch() {
+  const list = displayedSources.value
+  if (list.length === 0) return
+  const payload = await Promise.all(
+    list.map(async (src) => {
+      try {
+        return JSON.parse(await sourcesStore.exportSourceJson(src)) as unknown
+      } catch {
+        return {
+          bookSourceName: src.name,
+          bookSourceUrl: src.sourceUrl,
+          bookSourceGroup: src.groupName ?? '',
+          enabled: src.enabled,
+        }
+      }
+    }),
+  )
+  downloadJsonFile(
+    `online-reader-${manageScope.value.toLowerCase()}-sources.json`,
+    JSON.stringify(payload, null, 2),
+  )
+  actionNotice.value = `已导出 ${list.length} 条 ${manageScope.value} 书源`
+}
+
+function downloadJsonFile(filename: string, content: string) {
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function confirmRemoveSource() {
+  if (!confirmDeleteSource.value) return
+  await sourcesStore.removeSource(confirmDeleteSource.value.id)
+  confirmDeleteSource.value = null
+}
+
+function healthColor(score: number): string {
+  if (score >= 80) return '#16a34a'
+  if (score >= 50) return '#d97706'
+  return '#dc2626'
+}
+
+watch(
+  () => [activeTab.value, manageScope.value],
+  ([tab, scope]) => {
+    void router.replace({ query: { tab, scope } })
+  },
+)
 
 onMounted(() => {
-  void loadSources()
+  void sourcesStore.load(true)
 })
 
 onBeforeUnmount(() => {
@@ -99,68 +307,371 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="stack">
-    <div class="card stack">
-      <h2 style="margin: 0">SSE 流式搜索</h2>
-      <form class="row" @submit.prevent="startSearch">
-        <input v-model="query" placeholder="输入书名或作者..." style="flex: 1; min-width: 220px" />
-        <button type="submit">流式搜索</button>
-      </form>
-      <div v-if="searchLogs.length > 0" class="stack">
-        <code v-for="(line, idx) in searchLogs" :key="idx" class="muted">{{ line }}</code>
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">搜索与书源</h1>
+        <p class="muted" style="margin: 2px 0 0; font-size: 0.88rem">
+          已启用 {{ sourcesStore.enabledCount }} / {{ sourcesStore.items.length }} 条书源（公共源池 {{ sourcesStore.publicSources.length }} · 我的私有源 {{ sourcesStore.privateSources.length }}）
+        </p>
+      </div>
+      <div class="segmented">
+        <button
+          type="button"
+          :class="{ active: activeTab === 'search' }"
+          @click="activeTab = 'search'"
+        >
+          SSE 聚合搜索
+        </button>
+        <button
+          type="button"
+          :class="{ active: activeTab === 'manage' }"
+          @click="activeTab = 'manage'"
+        >
+          书源管理
+        </button>
       </div>
     </div>
 
-    <div class="card stack">
-      <h3 style="margin: 0">导入 Legado 3.0 书源</h3>
-      <form class="stack" @submit.prevent="addSource">
-        <div class="row">
-          <select v-model="newScope">
-            <option value="PRIVATE">PRIVATE（仅自己可见）</option>
-            <option v-if="auth.isAdmin" value="PUBLIC">PUBLIC（全站公共源池）</option>
-          </select>
-          <input v-model="newName" placeholder="书源名称" required />
-          <input v-model="newUrl" placeholder="书源 URL (https://...)" required style="flex: 1" />
-          <input v-model="newGroup" placeholder="分组（可选）" />
-        </div>
-        <textarea v-model="newRawJson" rows="4" placeholder="粘贴 Legado 书源 JSON" required />
-        <div>
-          <button type="submit">保存书源</button>
-        </div>
-      </form>
-      <p v-if="error" class="error">{{ error }}</p>
-    </div>
+    <!-- Search Tab -->
+    <template v-if="activeTab === 'search'">
+      <div class="card stack">
+        <form class="row" @submit.prevent="startSearch">
+          <input
+            v-model="query"
+            type="search"
+            placeholder="输入书名或作者关键词，各书源结果实时流式返回..."
+            style="flex: 1; min-width: 220px"
+          />
+          <button v-if="!searching" type="submit" :disabled="!query.trim()">流式搜索</button>
+          <button v-else type="button" class="btn-danger" @click="stopSearch">取消搜索</button>
+        </form>
 
-    <div class="card stack">
-      <h3 style="margin: 0">书源列表（公共源池 + 我的私有源）</h3>
-      <p v-if="loading" class="muted">加载中...</p>
-      <p v-else-if="sources.length === 0" class="muted">暂无书源。仓库不预置任何书源，请按需导入。</p>
-      <div v-else class="stack">
-        <div
-          v-for="src in sources"
-          :key="src.id"
-          class="row"
-          style="justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 8px"
-        >
-          <div>
-            <strong>{{ src.name }}</strong>
-            <span
-              class="badge"
-              :class="src.scope === 'PUBLIC' ? 'badge-public' : 'badge-private'"
-              style="margin-left: 8px"
-            >
-              {{ src.scope }}
-            </span>
-            <div class="muted">{{ src.sourceUrl }} · 健康度 {{ src.healthScore.toFixed(0) }}</div>
-          </div>
+        <div class="row" style="justify-content: space-between; font-size: 0.84rem">
+          <span class="muted">
+            <template v-if="searching">
+              <span class="pulse-dot" /> 正在并发查询书源...
+              <template v-if="searchStatus?.activeSources !== undefined">
+                （可用源 {{ searchStatus.activeSources }}）
+              </template>
+            </template>
+            <template v-else-if="searchDone">
+              搜索完成：共 {{ searchDone.resultCount ?? searchResults.length }} 条结果
+              <template v-if="searchDone.elapsedMs !== undefined"> · {{ searchDone.elapsedMs }} ms</template>
+            </template>
+            <template v-else-if="searchStatus?.message">
+              {{ searchStatus.message }}
+            </template>
+            <template v-else>
+              使用 Authorization Bearer 请求头连接 /api/search/stream，令牌不会暴露在 URL 中。
+            </template>
+          </span>
           <button
-            v-if="src.scope === 'PRIVATE' || auth.isAdmin"
-            class="btn-danger"
-            @click="removeSource(src.id)"
+            v-if="searchLogs.length > 0"
+            type="button"
+            class="btn-ghost btn-xs"
+            @click="showRawLogs = !showRawLogs"
           >
-            删除
+            {{ showRawLogs ? '隐藏事件日志' : `事件日志 (${searchLogs.length})` }}
+          </button>
+        </div>
+
+        <StatusBanner v-if="searchError" kind="error" :message="searchError" dismissible @dismiss="searchError = ''" />
+        <StatusBanner v-if="searchFeedback" kind="info" :message="searchFeedback" dismissible @dismiss="searchFeedback = ''" />
+
+        <div v-if="showRawLogs && searchLogs.length > 0" class="log-box">
+          <code v-for="(line, idx) in searchLogs" :key="idx">{{ line }}</code>
+        </div>
+      </div>
+
+      <div v-if="searchResults.length > 0" class="stack">
+        <article v-for="item in searchResults" :key="item.key" class="card search-result-card">
+          <div class="search-result-cover">
+            <BookCoverCard
+              :name="item.name"
+              :author="item.author"
+              type="ONLINE"
+              :cover-url="item.coverUrl"
+              compact
+            />
+          </div>
+          <div class="search-result-body">
+            <div class="row" style="gap: 8px">
+              <strong style="font-size: 1rem">{{ item.name }}</strong>
+              <span v-if="item.sourceScope" class="badge" :class="item.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
+                {{ item.sourceScope }}
+              </span>
+              <span class="badge">{{ item.sourceName }}</span>
+              <span v-if="item.latencyMs !== null && item.latencyMs !== undefined" class="muted" style="font-size: 0.78rem">
+                {{ item.latencyMs }} ms
+              </span>
+              <span
+                v-if="item.healthScore !== null && item.healthScore !== undefined"
+                class="muted"
+                style="font-size: 0.78rem"
+                :style="{ color: healthColor(item.healthScore) }"
+              >
+                健康 {{ item.healthScore.toFixed(0) }}
+              </span>
+            </div>
+            <div class="muted" style="font-size: 0.85rem">
+              作者：{{ item.author || '未知' }}
+              <template v-if="item.latestChapter"> · 最新：{{ item.latestChapter }}</template>
+            </div>
+            <p v-if="item.intro" class="search-intro">{{ item.intro }}</p>
+          </div>
+          <div class="search-result-actions">
+            <button
+              type="button"
+              class="btn-sm"
+              :disabled="addingKey === item.key || addedKeys.has(item.key)"
+              @click="addResultToBookshelf(item)"
+            >
+              {{ addedKeys.has(item.key) ? '已在书架' : addingKey === item.key ? '添加中...' : '加入书架' }}
+            </button>
+          </div>
+        </article>
+      </div>
+
+      <div v-else-if="!searching && searchDone" class="card empty-state">
+        <p class="muted" style="margin: 0">
+          本次搜索未返回结果。请确认已在「书源管理」中导入并启用 Legado 3.0 书源，或等待后端 core-source 搜索执行器联调。
+        </p>
+      </div>
+    </template>
+
+    <!-- Manage Tab -->
+    <template v-else>
+      <div class="card toolbar-card">
+        <div class="pill-group" role="tablist" aria-label="书源范围">
+          <button
+            type="button"
+            class="pill"
+            :class="{ active: manageScope === 'PRIVATE' }"
+            @click="manageScope = 'PRIVATE'"
+          >
+            我的私有源 (PRIVATE · {{ sourcesStore.privateSources.length }})
+          </button>
+          <button
+            type="button"
+            class="pill"
+            :class="{ active: manageScope === 'PUBLIC' }"
+            @click="manageScope = 'PUBLIC'"
+          >
+            公共书源池 (PUBLIC · {{ sourcesStore.publicSources.length }})
+          </button>
+        </div>
+
+        <div class="row" style="gap: 8px">
+          <input v-model="sourceFilter" type="search" placeholder="筛选名称/域名/分组..." style="min-width: 170px" />
+          <button
+            v-if="displayedSources.length > 0"
+            type="button"
+            class="btn-ghost btn-sm"
+            @click="exportScopeBatch"
+          >
+            导出 JSON
+          </button>
+          <button
+            v-if="canEditCurrentScope"
+            type="button"
+            class="btn-sm"
+            @click="openImportModal(manageScope)"
+          >
+            导入 JSON
           </button>
         </div>
       </div>
-    </div>
+
+      <StatusBanner
+        v-if="manageScope === 'PUBLIC' && !auth.isAdmin"
+        kind="info"
+        message="公共书源池由管理员统一维护，普通用户为只读使用。如需添加个人书源，请切换到「我的私有源」。"
+      />
+      <StatusBanner
+        v-if="sourcesStore.error"
+        kind="error"
+        :message="sourcesStore.error"
+        dismissible
+        @dismiss="sourcesStore.error = ''"
+      />
+      <StatusBanner
+        v-if="sourcesStore.notice"
+        kind="info"
+        :message="sourcesStore.notice"
+        dismissible
+        @dismiss="sourcesStore.notice = ''"
+      />
+      <StatusBanner
+        v-if="actionNotice"
+        kind="success"
+        :message="actionNotice"
+        dismissible
+        @dismiss="actionNotice = ''"
+      />
+
+      <div v-if="sourcesStore.loading" class="card stack">
+        <div class="skeleton-line" />
+        <div class="skeleton-line" />
+        <div class="skeleton-line" style="width: 75%" />
+      </div>
+
+      <div v-else-if="filteredSources.length === 0" class="card empty-state">
+        <h3 style="margin: 0 0 6px">
+          {{ manageScope === 'PUBLIC' ? '公共书源池为空' : '尚未添加私有书源' }}
+        </h3>
+        <p class="muted" style="margin: 0 0 14px">
+          项目仓库不预置任何书源，请自行导入合法合规的 Legado 3.0 JSON 书源配置。
+        </p>
+        <button v-if="canEditCurrentScope" type="button" @click="openImportModal(manageScope)">
+          导入 Legado JSON
+        </button>
+      </div>
+
+      <div v-else class="stack">
+        <article v-for="src in filteredSources" :key="src.id" class="card source-card">
+          <div class="source-main">
+            <div class="row" style="gap: 8px">
+              <strong>{{ src.name }}</strong>
+              <span class="badge" :class="src.scope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
+                {{ src.scope }}
+              </span>
+              <span v-if="src.groupName" class="badge">{{ src.groupName }}</span>
+              <span v-if="!src.enabled" class="badge badge-warn">已停用</span>
+              <span v-if="src.failStreak > 0" class="badge badge-danger">连续失败 {{ src.failStreak }}</span>
+            </div>
+            <div class="muted ellipsis" style="font-size: 0.84rem">{{ src.sourceUrl }}</div>
+            <div class="source-metrics">
+              <div class="health-bar-wrap">
+                <span class="muted" style="font-size: 0.78rem">健康度</span>
+                <div class="health-bar">
+                  <div
+                    class="health-fill"
+                    :style="{
+                      width: `${Math.max(0, Math.min(100, src.healthScore))}%`,
+                      background: healthColor(src.healthScore),
+                    }"
+                  />
+                </div>
+                <span style="font-size: 0.78rem; font-weight: 600" :style="{ color: healthColor(src.healthScore) }">
+                  {{ src.healthScore.toFixed(0) }}
+                </span>
+              </div>
+              <span class="muted" style="font-size: 0.78rem">平均延迟 {{ src.avgLatencyMs }} ms</span>
+            </div>
+          </div>
+
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="sourcesStore.toggleEnabled(src)"
+            >
+              {{ src.enabled ? '停用' : '启用' }}
+            </button>
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="openEditModal(src)"
+            >
+              编辑
+            </button>
+            <button type="button" class="btn-ghost btn-xs" @click="exportSingle(src)">导出</button>
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-danger btn-xs"
+              @click="confirmDeleteSource = src"
+            >
+              删除
+            </button>
+          </div>
+        </article>
+      </div>
+    </template>
+
+    <!-- Import JSON Modal -->
+    <Teleport to="body">
+      <div v-if="importModalOpen" class="modal-backdrop" @click.self="importModalOpen = false">
+        <div class="card modal-card modal-wide stack" role="dialog" aria-modal="true" aria-label="导入书源 JSON">
+          <div class="row" style="justify-content: space-between">
+            <h3 style="margin: 0">导入 Legado 3.0 书源 JSON</h3>
+            <button type="button" class="btn-icon" aria-label="关闭" @click="importModalOpen = false">×</button>
+          </div>
+          <p class="muted" style="margin: 0; font-size: 0.85rem">
+            支持单个书源 JSON 对象或书源数组；可粘贴文本或选择本地 `.json` 文件。
+          </p>
+          <div class="row">
+            <select v-model="importScope">
+              <option value="PRIVATE">PRIVATE（我的私有源）</option>
+              <option v-if="auth.isAdmin" value="PUBLIC">PUBLIC（全站公共源池）</option>
+            </select>
+            <label class="btn-ghost btn-sm file-btn">
+              选择 JSON 文件
+              <input type="file" accept=".json,application/json" hidden @change="handleImportFile" />
+            </label>
+          </div>
+          <textarea
+            v-model="importJson"
+            rows="10"
+            placeholder='[{"bookSourceName":"示例源","bookSourceUrl":"https://example.com"}]'
+            style="font-family: ui-monospace, monospace; font-size: 0.82rem"
+          />
+          <StatusBanner v-if="importError" kind="error" :message="importError" />
+          <div class="row" style="justify-content: flex-end">
+            <button type="button" class="btn-ghost" :disabled="importing" @click="importModalOpen = false">取消</button>
+            <button type="button" :disabled="importing || !importJson.trim()" @click="submitImport">
+              {{ importing ? '导入中...' : '校验并导入' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Edit Source Modal -->
+    <Teleport to="body">
+      <div v-if="editingSource" class="modal-backdrop" @click.self="editingSource = null">
+        <div class="card modal-card modal-wide stack" role="dialog" aria-modal="true" aria-label="编辑书源">
+          <div class="row" style="justify-content: space-between">
+            <h3 style="margin: 0">编辑书源：{{ editingSource.name }}</h3>
+            <button type="button" class="btn-icon" aria-label="关闭" @click="editingSource = null">×</button>
+          </div>
+          <div class="row">
+            <input v-model="editName" placeholder="书源名称" style="flex: 1" />
+            <input v-model="editGroup" placeholder="分组（可选）" />
+          </div>
+          <input v-model="editUrl" placeholder="书源 URL" />
+          <textarea
+            v-model="editRawJson"
+            rows="10"
+            style="font-family: ui-monospace, monospace; font-size: 0.82rem"
+          />
+          <StatusBanner v-if="editError" kind="error" :message="editError" />
+          <div class="row" style="justify-content: flex-end">
+            <button type="button" class="btn-ghost" :disabled="savingEdit" @click="editingSource = null">取消</button>
+            <button type="button" :disabled="savingEdit" @click="saveEdit">
+              {{ savingEdit ? '保存中...' : '保存变更' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Delete source confirm -->
+    <Teleport to="body">
+      <div v-if="confirmDeleteSource" class="modal-backdrop" @click.self="confirmDeleteSource = null">
+        <div class="card modal-card" role="dialog" aria-modal="true" aria-label="确认删除书源">
+          <h3 style="margin: 0 0 8px">删除书源</h3>
+          <p class="muted" style="margin: 0 0 16px">
+            确定删除书源「{{ confirmDeleteSource.name }}」（{{ confirmDeleteSource.scope }}）吗？
+          </p>
+          <div class="row" style="justify-content: flex-end">
+            <button type="button" class="btn-ghost" @click="confirmDeleteSource = null">取消</button>
+            <button type="button" class="btn-danger" @click="confirmRemoveSource">确认删除</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
