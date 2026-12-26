@@ -133,6 +133,12 @@ class UserSourceStateRepository(
             UserSourceStateTable.deleteWhere { UserSourceStateTable.sourceId eq sourceId }
         }
 
+    internal fun encryptVariables(userId: Long, sourceId: Long, variablesJson: String): String =
+        requireCipher().encrypt(
+            variablesJson,
+            SecretCipher.buildStateAad(userId, sourceId, FIELD_VARIABLES),
+        )
+
     private fun requireCipher(): SecretCipher =
         cipher ?: throw SecretKeyConfigurationException(
             "${SecretCipher.ENV_VAR_NAME} is not configured; cannot access encrypted user source state.",

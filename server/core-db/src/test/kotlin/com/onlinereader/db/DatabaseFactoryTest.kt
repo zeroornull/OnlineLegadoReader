@@ -58,6 +58,8 @@ class DatabaseFactoryTest {
                         "bootstrap_lock",
                         "source_subscriptions",
                         "api_keys",
+                        "user_highlights",
+                        "reading_daily_stats",
                     )
                     assertTrue(
                         tableNames.containsAll(expectedTables),
@@ -648,6 +650,127 @@ class DatabaseFactoryTest {
     }
 
     @Test
+    fun `migrates legacy Phase 2 SQLite schema to include Phase 3 tables and indexes idempotently`() {
+        val tempDir = Files.createTempDirectory("online-reader-db-phase3-migrate-test")
+        val dbFile = tempDir.resolve("legacy-phase2.db")
+        val normalizedPath = dbFile.toAbsolutePath().toString().replace('\\', '/')
+
+        DriverManager.getConnection("jdbc:sqlite:$normalizedPath").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role VARCHAR(16) NOT NULL,
+                        quota_bytes BIGINT NOT NULL DEFAULT 209715200,
+                        disabled BOOLEAN NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 0,
+                        created_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE books (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        type VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_id BIGINT,
+                        book_url VARCHAR(1024),
+                        name VARCHAR(255) NOT NULL,
+                        author VARCHAR(255) NOT NULL DEFAULT '',
+                        cover_url VARCHAR(1024),
+                        intro TEXT,
+                        file_path VARCHAR(512),
+                        file_hash VARCHAR(64),
+                        file_size BIGINT NOT NULL DEFAULT 0,
+                        latest_chapter VARCHAR(255),
+                        last_checked_at BIGINT,
+                        last_check_error TEXT,
+                        latest_chapter_count INTEGER,
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    "INSERT INTO users (username, password_hash, role, created_at) " +
+                        "VALUES ('phase2_user', 'hash', 'USER', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO books (type, name, author, updated_at) " +
+                        "VALUES ('ONLINE', 'Existing Book', 'Author', 1000)",
+                )
+            }
+        }
+
+        val firstHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            firstHandle.dataSource.connection.use { conn ->
+                val tableNames = mutableSetOf<String>()
+                val indexNames = mutableSetOf<String>()
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'table'").use { rs ->
+                        while (rs.next()) tableNames.add(rs.getString(1))
+                    }
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                        while (rs.next()) indexNames.add(rs.getString(1))
+                    }
+                }
+                assertTrue(tableNames.contains("user_highlights"))
+                assertTrue(tableNames.contains("reading_daily_stats"))
+                assertTrue(indexNames.contains(USER_HIGHLIGHTS_USER_BOOK_INDEX_NAME))
+                assertTrue(indexNames.contains(USER_HIGHLIGHTS_BOOK_INDEX_NAME))
+                assertTrue(indexNames.contains(READING_DAILY_STATS_USER_DATE_INDEX_NAME))
+                assertTrue(indexNames.contains(READING_DAILY_STATS_BOOK_INDEX_NAME))
+
+                // Verify defaults on raw SQL inserts too.
+                conn.createStatement().use { stmt ->
+                    stmt.execute(
+                        "INSERT INTO user_highlights (user_id, book_id, chapter_idx, start_locator, excerpt, created_at, updated_at) " +
+                            "VALUES (1, 1, 0, 'p:1', 'Quoted passage', 2000, 2000)",
+                    )
+                    stmt.execute(
+                        "INSERT INTO reading_daily_stats (user_id, stat_date, book_id, updated_at) " +
+                            "VALUES (1, '2026-12-26', 1, 2000)",
+                    )
+                }
+                conn.commit()
+            }
+
+            // Verify calling ensureMigrations directly again is a safe no-op.
+            DatabaseFactory.ensureMigrations(firstHandle.database, DbType.SQLITE)
+        } finally {
+            firstHandle.close()
+        }
+
+        val secondHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            transaction(secondHandle.database) {
+                assertEquals("phase2_user", UsersTable.selectAll().single()[UsersTable.username])
+                assertEquals("Existing Book", BooksTable.selectAll().single()[BooksTable.name])
+
+                val highlight = UserHighlightsTable.selectAll().single()
+                assertEquals("amber", highlight[UserHighlightsTable.color])
+                assertEquals("Quoted passage", highlight[UserHighlightsTable.excerpt])
+
+                val stat = ReadingDailyStatsTable.selectAll().single()
+                assertEquals(0, stat[ReadingDailyStatsTable.durationSeconds])
+                assertEquals(0, stat[ReadingDailyStatsTable.chaptersRead])
+                assertEquals(0L, stat[ReadingDailyStatsTable.charsRead])
+            }
+        } finally {
+            secondHandle.close()
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `defines expected PostgreSQL advisory lock and migration statements`() {
         assertEquals(
             "SELECT pg_advisory_xact_lock($POSTGRES_BOOTSTRAP_ADVISORY_LOCK_KEY)",
@@ -678,6 +801,28 @@ class DatabaseFactoryTest {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_book_sources_private_owner_url " +
                 "ON book_sources (owner_id, source_url) WHERE scope = 'PRIVATE'",
             CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL,
+        )
+        assertTrue(SQLITE_CREATE_USER_HIGHLIGHTS_TABLE_SQL.contains("CREATE TABLE IF NOT EXISTS user_highlights"))
+        assertTrue(SQLITE_CREATE_USER_HIGHLIGHTS_TABLE_SQL.contains("INTEGER PRIMARY KEY AUTOINCREMENT"))
+        assertTrue(POSTGRES_CREATE_USER_HIGHLIGHTS_TABLE_SQL.contains("CREATE TABLE IF NOT EXISTS user_highlights"))
+        assertTrue(POSTGRES_CREATE_USER_HIGHLIGHTS_TABLE_SQL.contains("BIGSERIAL PRIMARY KEY"))
+        assertTrue(CREATE_READING_DAILY_STATS_TABLE_SQL.contains("CREATE TABLE IF NOT EXISTS reading_daily_stats"))
+        assertTrue(CREATE_READING_DAILY_STATS_TABLE_SQL.contains("PRIMARY KEY (user_id, stat_date, book_id)"))
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_user_highlights_user_book ON user_highlights (user_id, book_id)",
+            CREATE_USER_HIGHLIGHTS_USER_BOOK_INDEX_SQL,
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_user_highlights_book_id ON user_highlights (book_id)",
+            CREATE_USER_HIGHLIGHTS_BOOK_INDEX_SQL,
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_reading_daily_stats_user_date ON reading_daily_stats (user_id, stat_date)",
+            CREATE_READING_DAILY_STATS_USER_DATE_INDEX_SQL,
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_reading_daily_stats_book_id ON reading_daily_stats (book_id)",
+            CREATE_READING_DAILY_STATS_BOOK_INDEX_SQL,
         )
     }
 }

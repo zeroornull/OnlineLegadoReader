@@ -184,6 +184,44 @@ object ApiKeysTable : Table("api_keys") {
     }
 }
 
+object UserHighlightsTable : Table("user_highlights") {
+    val id = long("id").autoIncrement()
+    val userId = long("user_id").references(UsersTable.id)
+    val bookId = long("book_id").references(BooksTable.id)
+    val chapterIdx = integer("chapter_idx")
+    val startLocator = text("start_locator")
+    val endLocator = text("end_locator").nullable()
+    val excerpt = text("excerpt")
+    val note = text("note").nullable()
+    val color = varchar("color", 24).default("amber")
+    val createdAt = long("created_at")
+    val updatedAt = long("updated_at")
+
+    override val primaryKey = PrimaryKey(id)
+
+    init {
+        index(customIndexName = "idx_user_highlights_user_book", isUnique = false, userId, bookId)
+        index(customIndexName = "idx_user_highlights_book_id", isUnique = false, bookId)
+    }
+}
+
+object ReadingDailyStatsTable : Table("reading_daily_stats") {
+    val userId = long("user_id").references(UsersTable.id)
+    val statDate = varchar("stat_date", 10) // YYYY-MM-DD
+    val bookId = long("book_id").references(BooksTable.id)
+    val durationSeconds = integer("duration_seconds").default(0)
+    val chaptersRead = integer("chapters_read").default(0)
+    val charsRead = long("chars_read").default(0L)
+    val updatedAt = long("updated_at")
+
+    override val primaryKey = PrimaryKey(userId, statDate, bookId)
+
+    init {
+        index(customIndexName = "idx_reading_daily_stats_user_date", isUnique = false, userId, statDate)
+        index(customIndexName = "idx_reading_daily_stats_book_id", isUnique = false, bookId)
+    }
+}
+
 val ALL_TABLES = arrayOf(
     UsersTable,
     InviteCodesTable,
@@ -196,4 +234,6 @@ val ALL_TABLES = arrayOf(
     BootstrapLockTable,
     SourceSubscriptionsTable,
     ApiKeysTable,
+    UserHighlightsTable,
+    ReadingDailyStatsTable,
 )
