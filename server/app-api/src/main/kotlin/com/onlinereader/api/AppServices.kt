@@ -46,8 +46,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.Closeable
 import java.time.Duration
+import java.util.Objects
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -137,10 +140,46 @@ class AppServices(
     val loginUserRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
         maxRequests = config.authLoginUserRateLimitPerMin,
     )
+    val apiKeyCreateRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = 30,
+    )
+    val subscriptionCreateRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = 30,
+    )
+    val subscriptionSyncRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = 10,
+    )
 
     private val activeSearchesByUser = ConcurrentHashMap<Long, AtomicInteger>()
     private val lastHealthPersistBySource = ConcurrentHashMap<Long, Long>()
     private val lastHealthStreakBySource = ConcurrentHashMap<Long, Int>()
+    private val inFlightSubscriptionSyncs = ConcurrentHashMap.newKeySet<Long>()
+    private val sourceStateMutexes = Array(SOURCE_STATE_LOCK_STRIPES) { Mutex() }
+    private val lastUserBookCheckMs: Cache<String, Long> = Caffeine.newBuilder()
+        .maximumSize(20_000L)
+        .expireAfterWrite(Duration.ofMillis(BOOK_UPDATE_COOLDOWN_MS))
+        .build()
+
+    fun tryAcquireSubscriptionSync(subscriptionId: Long): Boolean =
+        inFlightSubscriptionSyncs.add(subscriptionId)
+
+    fun releaseSubscriptionSync(subscriptionId: Long) {
+        inFlightSubscriptionSyncs.remove(subscriptionId)
+    }
+
+    suspend fun <T> withSourceStateLock(userId: Long, sourceId: Long, block: suspend () -> T): T {
+        val stripe = Math.floorMod(Objects.hash(userId, sourceId), sourceStateMutexes.size)
+        return sourceStateMutexes[stripe].withLock { block() }
+    }
+
+    fun isBookCheckOnCooldown(userId: Long, bookId: Long, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = lastUserBookCheckMs.getIfPresent("$userId:$bookId") ?: return false
+        return nowMs - last < BOOK_UPDATE_COOLDOWN_MS
+    }
+
+    fun recordBookCheck(userId: Long, bookId: Long, nowMs: Long = System.currentTimeMillis()) {
+        lastUserBookCheckMs.put("$userId:$bookId", nowMs)
+    }
 
     fun tryAcquireSearchSlot(userId: Long): Boolean {
         val counter = activeSearchesByUser.computeIfAbsent(userId) { AtomicInteger(0) }
@@ -233,6 +272,8 @@ class AppServices(
                 CdpWebViewFetcher(
                     cdpEndpoint = endpoint,
                     urlValidator = { url -> SsrfGuard.validateUrl(url, allowPrivateHosts = false) },
+                    addressValidator = { host, addrs -> SsrfGuard.validateAddresses(host, addrs) },
+                    maxConcurrentTabs = config.webviewMaxConcurrentTabs,
                 )
             }
 
@@ -369,6 +410,8 @@ class AppServices(
 
     private companion object {
         const val HEALTH_PERSIST_DEBOUNCE_MS: Long = 5_000L
+        const val SOURCE_STATE_LOCK_STRIPES: Int = 256
+        const val BOOK_UPDATE_COOLDOWN_MS: Long = 60_000L
         val stateJson: Json = Json { ignoreUnknownKeys = true }
     }
 }

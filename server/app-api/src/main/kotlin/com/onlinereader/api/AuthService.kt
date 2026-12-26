@@ -185,6 +185,11 @@ class AuthService(
         return AuthResponse(token = signToken(profile, tokenVersion), user = profile)
     }
 
+    /**
+     * Revokes all active session JWTs for [userId] by incrementing `token_version`.
+     * Personal API keys are intentionally independent of `token_version`; use
+     * [revokeAllKeysForUser] (or [setUserDisabled] to block both) on account compromise.
+     */
     suspend fun revokeUserTokens(userId: Long) {
         withContext(Dispatchers.IO) {
             transaction(db) {
@@ -200,6 +205,21 @@ class AuthService(
         invalidateUserAuthCache(userId)
     }
 
+    /**
+     * Revokes all active personal API keys belonging to [userId] in a single DB transaction.
+     * Returns the number of keys revoked.
+     */
+    suspend fun revokeAllKeysForUser(userId: Long): Int {
+        val repo = apiKeyRepo ?: return 0
+        return withContext(Dispatchers.IO) {
+            repo.revokeAllKeysForUser(userId)
+        }
+    }
+
+    /**
+     * Updates the disabled flag for [userId] and immediately invalidates the auth state cache
+     * so both session JWTs and personal API keys are blocked without waiting for cache expiry.
+     */
     suspend fun setUserDisabled(userId: Long, disabled: Boolean) {
         withContext(Dispatchers.IO) {
             transaction(db) {

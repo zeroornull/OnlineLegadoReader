@@ -219,7 +219,7 @@ class SafeHttpClient(
     callTimeoutSeconds: Long = connectTimeoutSeconds + readTimeoutSeconds,
     maxIdleConnections: Int = 32,
     keepAliveDurationSeconds: Long = 300,
-    private val defaultMaxBodyBytes: Int = 4 * 1024 * 1024,
+    val defaultMaxBodyBytes: Int = 4 * 1024 * 1024,
     dns: Dns = Dns.SYSTEM,
     val allowPrivateHosts: Boolean = false,
     interceptors: List<Interceptor> = emptyList(),

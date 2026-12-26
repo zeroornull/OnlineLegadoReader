@@ -126,7 +126,7 @@ fun Application.onlineReaderModule(
             )
         }
         exception<SecretDecryptionException> { call, cause ->
-            call.application.environment.log.error("Failed to decrypt encrypted source state", cause.javaClass.simpleName)
+            call.application.environment.log.error("Failed to decrypt encrypted source state: {}", cause.javaClass.simpleName)
             call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Failed to decrypt source state"))
         }
         exception<ResponseBodyTooLargeException> { call, _ ->

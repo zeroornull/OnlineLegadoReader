@@ -298,6 +298,7 @@ data class DebugStepDto(
     val statusCode: Int? = null,
     val detectedCharset: String? = null,
     val rawPreview: String = "",
+    val extractedSummary: String? = null,
     val matchedCount: Int? = null,
     val sampleItems: List<String> = emptyList(),
     val jsLogs: List<String> = emptyList(),
@@ -310,6 +311,9 @@ data class DebugSourceResponse(
     val sourceName: String,
     val ok: Boolean,
     val steps: List<DebugStepDto>,
+    val truncated: Boolean = false,
+    val totalBytes: Int = 0,
+    val extractedSummary: String? = null,
 )
 
 @Serializable
@@ -360,6 +364,14 @@ data class CreateSubscriptionRequest(
     val subscriptionUrl: String,
     val enabled: Boolean = true,
     val syncIntervalMinutes: Int = 360,
+)
+
+@Serializable
+data class UpdateSubscriptionRequest(
+    val name: String? = null,
+    val subscriptionUrl: String? = null,
+    val enabled: Boolean? = null,
+    val syncIntervalMinutes: Int? = null,
 )
 
 @Serializable

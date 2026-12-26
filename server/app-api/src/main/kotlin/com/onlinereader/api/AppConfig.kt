@@ -37,6 +37,7 @@ data class AppConfig(
     val maxImportPayloadBytes: Int = 5 * 1024 * 1024,
     val sourceStateEncKey: String? = null,
     val webviewCdpUrl: String? = null,
+    val webviewMaxConcurrentTabs: Int = 2,
     val sourceHealthEvictMaxIdleMinutes: Long = 24L * 60L,
     /**
      * MUST remain false in production. Only tests constructing AppConfig directly may opt into
@@ -205,6 +206,7 @@ data class AppConfig(
                 prefetchMaxConcurrency = env["PREFETCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 8) ?: 2,
                 sourceStateEncKey = env[SecretCipher.ENV_VAR_NAME]?.trim()?.takeIf { it.isNotEmpty() },
                 webviewCdpUrl = env["WEBVIEW_CDP_URL"]?.trim()?.takeIf { it.isNotEmpty() },
+                webviewMaxConcurrentTabs = env["WEBVIEW_MAX_CONCURRENT_TABS"]?.toIntOrNull()?.coerceIn(1, 16) ?: 2,
                 sourceHealthEvictMaxIdleMinutes = env["SOURCE_HEALTH_EVICT_MAX_IDLE_MINUTES"]
                     ?.toLongOrNull()
                     ?.coerceAtLeast(1L)

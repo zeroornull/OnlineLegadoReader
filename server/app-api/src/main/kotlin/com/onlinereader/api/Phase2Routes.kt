@@ -2,6 +2,7 @@ package com.onlinereader.api
 
 import com.onlinereader.crawler.FallbackCandidate
 import com.onlinereader.crawler.FallbackQuery
+import com.onlinereader.crawler.ResponseBodyTooLargeException
 import com.onlinereader.crawler.SearchSourceEvent
 import com.onlinereader.crawler.SearchSourceTarget
 import com.onlinereader.crawler.SsrfBlockedException
@@ -9,6 +10,7 @@ import com.onlinereader.crawler.SsrfGuard
 import com.onlinereader.crawler.UpdateCheckSnapshot
 import com.onlinereader.crawler.UpdateCheckStatus
 import com.onlinereader.crawler.UpdateCheckTarget
+import com.onlinereader.db.ApiKeysTable
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.BooksTable
 import com.onlinereader.db.BookshelfItemsTable
@@ -22,13 +24,16 @@ import com.onlinereader.source.subscription.SourceSubscriptionParser
 import com.onlinereader.source.subscription.SubscriptionDiffPolicy
 import com.onlinereader.source.subscription.SubscriptionParseConfig
 import com.onlinereader.source.subscription.SubscriptionPayloadTooLargeException
+import com.onlinereader.source.url.UrlTemplateBuilder
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
@@ -44,7 +49,11 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.greater
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -72,6 +81,13 @@ private const val MAX_SOURCE_STATE_COOKIES_BYTES = 32 * 1024
 private const val MAX_SOURCE_STATE_HEADER_BYTES = 16 * 1024
 private const val MAX_SOURCE_STATE_VARS_COUNT = 100
 private const val MAX_SOURCE_STATE_VARS_BYTES = 64 * 1024
+private const val MAX_CONTROL_JSON_BYTES = 16L * 1024L
+private const val MAX_STATE_JSON_BYTES = 160L * 1024L
+private const val MAX_API_KEYS_ACTIVE_PER_USER = 20L
+private const val MAX_PRIVATE_SUBSCRIPTIONS_PER_USER = 20L
+private const val MAX_CHECK_UPDATES_BATCH_SIZE = 50
+private const val SUBSCRIPTION_GENERIC_ERROR = "Sync failed"
+private val commaOptionRegex = Regex(""",\s*\{""")
 
 private val phase2Json = Json {
     ignoreUnknownKeys = true
@@ -142,7 +158,8 @@ internal fun Route.registerPhase2Routes(
         post("/debug") {
             val principal = requireSessionAuth(call)
             val sourceId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
-            val req = call.receive<DebugSourceRequest>()
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = phase2Json.decodeFromString<DebugSourceRequest>(bodyText)
             val stage = req.stage.trim().uppercase()
             val page = req.page.coerceIn(1, 100)
 
@@ -168,70 +185,106 @@ internal fun Route.registerPhase2Routes(
             }
 
             val baseUrl = sourceRow[BookSourcesTable.sourceUrl]
-            val trace = when (stage) {
-                "FULL" -> {
-                    val keyword = req.keyword?.trim().orEmpty()
-                    if (keyword.isEmpty() || keyword.length > 200) {
-                        throw AuthException(400, "Non-blank keyword (<= 200 chars) is required for FULL debug")
+            val allowPrivateHosts = services.httpClient.allowPrivateHosts
+            val trace = withSearchSlot(services, principal.userId, call) {
+                when (stage) {
+                    "FULL" -> {
+                        val keyword = req.keyword?.trim().orEmpty()
+                        if (keyword.isEmpty() || keyword.length > 200) {
+                            throw AuthException(400, "Non-blank keyword (<= 200 chars) is required for FULL debug")
+                        }
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugChain(parsedSource, keyword, userCtx, services.httpFetcher, page)
+                        }
                     }
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugChain(parsedSource, keyword, userCtx, services.httpFetcher, page)
-                    }
-                }
 
-                "SEARCH" -> {
-                    val keyword = req.keyword?.trim().orEmpty()
-                    if (keyword.isEmpty() || keyword.length > 200) {
-                        throw AuthException(400, "Non-blank keyword (<= 200 chars) is required for SEARCH debug")
+                    "SEARCH" -> {
+                        val keyword = req.keyword?.trim().orEmpty()
+                        if (keyword.isEmpty() || keyword.length > 200) {
+                            throw AuthException(400, "Non-blank keyword (<= 200 chars) is required for SEARCH debug")
+                        }
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugSearch(parsedSource, keyword, page, userCtx, services.httpFetcher)
+                        }
                     }
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugSearch(parsedSource, keyword, page, userCtx, services.httpFetcher)
-                    }
-                }
 
-                "EXPLORE" -> {
-                    val targetUrl = req.url?.trim().orEmpty()
-                    if (targetUrl.isEmpty()) throw AuthException(400, "url is required for EXPLORE debug")
-                    validateRelativeOrAbsoluteHttpSyntax(targetUrl, baseUrl, page)
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugExplore(parsedSource, targetUrl, page, userCtx, services.httpFetcher)
+                    "EXPLORE" -> {
+                        if (!parsedSource.enabledExplore) {
+                            throw AuthException(400, "Explore is disabled for this book source")
+                        }
+                        val targetUrl = req.url?.trim().orEmpty()
+                        if (targetUrl.isEmpty()) throw AuthException(400, "url is required for EXPLORE debug")
+                        val allowedExploreTemplates = services.bookSourceRunner.parseExploreCategories(parsedSource)
+                            .filter { !it.isHeader }
+                            .map { it.url.trim() }
+                            .filter { it.isNotEmpty() }
+                            .toSet()
+                        validateDebugUrlStrict(
+                            rawUrl = targetUrl,
+                            sourceBaseUrl = baseUrl,
+                            page = page,
+                            stage = stage,
+                            allowPrivateHosts = allowPrivateHosts,
+                            allowedExploreTemplates = allowedExploreTemplates,
+                        )
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugExplore(parsedSource, targetUrl, page, userCtx, services.httpFetcher)
+                        }
                     }
-                }
 
-                "BOOK_INFO" -> {
-                    val targetUrl = req.url?.trim().orEmpty()
-                    if (targetUrl.isEmpty()) throw AuthException(400, "url is required for BOOK_INFO debug")
-                    validateRelativeOrAbsoluteHttpSyntax(targetUrl, baseUrl, page)
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugBookInfo(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                    "BOOK_INFO" -> {
+                        val targetUrl = req.url?.trim().orEmpty()
+                        if (targetUrl.isEmpty()) throw AuthException(400, "url is required for BOOK_INFO debug")
+                        validateDebugUrlStrict(
+                            rawUrl = targetUrl,
+                            sourceBaseUrl = baseUrl,
+                            page = page,
+                            stage = stage,
+                            allowPrivateHosts = allowPrivateHosts,
+                        )
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugBookInfo(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                        }
                     }
-                }
 
-                "TOC" -> {
-                    val targetUrl = req.url?.trim().orEmpty()
-                    if (targetUrl.isEmpty()) throw AuthException(400, "url is required for TOC debug")
-                    validateRelativeOrAbsoluteHttpSyntax(targetUrl, baseUrl, page)
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugChapterList(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                    "TOC" -> {
+                        val targetUrl = req.url?.trim().orEmpty()
+                        if (targetUrl.isEmpty()) throw AuthException(400, "url is required for TOC debug")
+                        validateDebugUrlStrict(
+                            rawUrl = targetUrl,
+                            sourceBaseUrl = baseUrl,
+                            page = page,
+                            stage = stage,
+                            allowPrivateHosts = allowPrivateHosts,
+                        )
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugChapterList(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                        }
                     }
-                }
 
-                "CONTENT" -> {
-                    val targetUrl = req.url?.trim().orEmpty()
-                    if (targetUrl.isEmpty()) throw AuthException(400, "url is required for CONTENT debug")
-                    validateRelativeOrAbsoluteHttpSyntax(targetUrl, baseUrl, page)
-                    runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
-                        services.bookSourceDebugger.debugChapterContent(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                    "CONTENT" -> {
+                        val targetUrl = req.url?.trim().orEmpty()
+                        if (targetUrl.isEmpty()) throw AuthException(400, "url is required for CONTENT debug")
+                        validateDebugUrlStrict(
+                            rawUrl = targetUrl,
+                            sourceBaseUrl = baseUrl,
+                            page = page,
+                            stage = stage,
+                            allowPrivateHosts = allowPrivateHosts,
+                        )
+                        runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
+                            services.bookSourceDebugger.debugChapterContent(parsedSource, targetUrl, userCtx, services.httpFetcher)
+                        }
                     }
-                }
 
-                else -> throw AuthException(400, "Unsupported debug stage: $stage")
+                    else -> throw AuthException(400, "Unsupported debug stage: $stage")
+                }
             }
 
             call.respond(
@@ -250,12 +303,16 @@ internal fun Route.registerPhase2Routes(
                             statusCode = step.statusCode,
                             detectedCharset = step.detectedCharset,
                             rawPreview = step.rawPreview,
+                            extractedSummary = step.extractedSummary.takeIf { it.isNotBlank() },
                             matchedCount = step.matchedCount,
                             sampleItems = step.sampleItems,
                             jsLogs = step.jsLogs,
                             errorMessage = step.errorMessage,
                         )
                     },
+                    truncated = trace.truncated,
+                    totalBytes = trace.totalBytes,
+                    extractedSummary = trace.steps.lastOrNull { it.extractedSummary.isNotBlank() }?.extractedSummary,
                 ),
             )
         }
@@ -297,41 +354,56 @@ internal fun Route.registerPhase2Routes(
             if (!sourceRow[BookSourcesTable.enabled]) {
                 throw AuthException(400, "Book source is disabled")
             }
-            val sourceBaseUrl = sourceRow[BookSourcesTable.sourceUrl]
-            val candidateUrl = resolveTemplateUrlForValidation(rawUrl, sourceBaseUrl, page)
-            SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = services.httpClient.allowPrivateHosts)
-
             val parsedSource = try {
                 BookSourceParser.parseSingle(sourceRow[BookSourcesTable.rawJson])
             } catch (_: Exception) {
                 throw AuthException(400, "Book source definition is invalid")
             }
-
-            val started = System.currentTimeMillis()
-            val results = try {
-                runInterruptible(Dispatchers.IO) {
-                    val userCtx = services.newUserSourceContext(principal.userId, sourceId, sourceBaseUrl)
-                    services.bookSourceRunner.explore(
-                        source = parsedSource,
-                        exploreUrl = rawUrl,
-                        page = page,
-                        userCtx = userCtx,
-                        fetcher = services.httpFetcher,
-                    )
-                }
-            } catch (se: SsrfBlockedException) {
-                throw se
-            } catch (e: Exception) {
-                val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
-                services.sourceHealthTracker.recordFailure(sourceId.toString(), latency)
-                persistSourceHealth(sourceId)
-                val hideDetail = sourceRow[BookSourcesTable.scope] == "PUBLIC" && !principal.isAdmin
-                throw AuthException(502, sanitizeUpstreamError(e, hideDetail, "Failed to load explore category"))
+            if (!parsedSource.enabledExplore) {
+                throw AuthException(400, "Explore is disabled for this book source")
+            }
+            val allowedTemplates = services.bookSourceRunner.parseExploreCategories(parsedSource)
+                .filter { !it.isHeader }
+                .map { it.url.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            if (rawUrl !in allowedTemplates) {
+                throw AuthException(403, "Explore url must match a configured category for this source")
             }
 
-            val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
-            services.sourceHealthTracker.recordSuccess(sourceId.toString(), latency)
-            persistSourceHealth(sourceId)
+            val sourceBaseUrl = sourceRow[BookSourcesTable.sourceUrl]
+            val parsedTemplate = UrlTemplateBuilder.parse(rawUrl)
+            val candidateUrl = resolvePlainUrl(parsedTemplate.urlTemplate, sourceBaseUrl, page)
+            SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = services.httpClient.allowPrivateHosts)
+
+            val results = withSearchSlot(services, principal.userId, call) {
+                val started = System.currentTimeMillis()
+                val fetched = try {
+                    runInterruptible(Dispatchers.IO) {
+                        val userCtx = services.newUserSourceContext(principal.userId, sourceId, sourceBaseUrl)
+                        services.bookSourceRunner.explore(
+                            source = parsedSource,
+                            exploreUrl = rawUrl,
+                            page = page,
+                            userCtx = userCtx,
+                            fetcher = services.httpFetcher,
+                        )
+                    }
+                } catch (se: SsrfBlockedException) {
+                    throw se
+                } catch (e: Exception) {
+                    val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
+                    services.sourceHealthTracker.recordFailure(sourceId.toString(), latency)
+                    persistSourceHealth(sourceId)
+                    val hideDetail = sourceRow[BookSourcesTable.scope] == "PUBLIC" && !principal.isAdmin
+                    throw AuthException(502, sanitizeUpstreamError(e, hideDetail, "Failed to load explore category"))
+                }
+
+                val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
+                services.sourceHealthTracker.recordSuccess(sourceId.toString(), latency)
+                persistSourceHealth(sourceId)
+                fetched
+            }
 
             val sourceName = sourceRow[BookSourcesTable.name]
             call.respond(
@@ -378,7 +450,8 @@ internal fun Route.registerPhase2Routes(
                 return@put
             }
             loadAccessibleSourceOrThrow(db, sourceId, principal)
-            val req = call.receive<UpdateSourceStateRequest>()
+            val bodyText = call.receiveTextBounded(MAX_STATE_JSON_BYTES)
+            val req = phase2Json.decodeFromString<UpdateSourceStateRequest>(bodyText)
 
             req.cookies?.let {
                 if (it.toByteArray(StandardCharsets.UTF_8).size > MAX_SOURCE_STATE_COOKIES_BYTES) {
@@ -394,40 +467,58 @@ internal fun Route.registerPhase2Routes(
                 if (vars.size > MAX_SOURCE_STATE_VARS_COUNT) {
                     throw AuthException(400, "variables exceeds maximum count of $MAX_SOURCE_STATE_VARS_COUNT")
                 }
+                val normalized = LinkedHashMap<String, String>(vars.size)
+                for ((k, v) in vars) {
+                    val trimmedKey = k.trim()
+                    if (trimmedKey.isEmpty()) {
+                        throw AuthException(400, "Variable key must not be blank")
+                    }
+                    if (normalized.containsKey(trimmedKey)) {
+                        throw AuthException(400, "Duplicate variable key after trimming: $trimmedKey")
+                    }
+                    normalized[trimmedKey] = v
+                }
                 val encoded = buildJsonObject {
-                    vars.forEach { (k, v) -> put(k.trim(), v) }
+                    normalized.forEach { (k, v) -> put(k, v) }
                 }.toString()
                 if (encoded.toByteArray(StandardCharsets.UTF_8).size > MAX_SOURCE_STATE_VARS_BYTES) {
                     throw AuthException(400, "variables exceeds maximum size of $MAX_SOURCE_STATE_VARS_BYTES bytes")
                 }
-                if (vars.isEmpty()) null else encoded
+                if (normalized.isEmpty()) null else encoded
             }
 
-            val saved = withContext(Dispatchers.IO) {
-                val existing = services.userSourceStateRepo.get(principal.userId, sourceId)
-                val nextCookies = when {
-                    req.cookies == null -> existing?.cookies
-                    req.cookies.isBlank() -> null
-                    else -> req.cookies.trim()
+            val saved = services.withSourceStateLock(principal.userId, sourceId) {
+                withContext(Dispatchers.IO) {
+                    val existing = services.userSourceStateRepo.get(principal.userId, sourceId)
+                    val nextCookies = when {
+                        req.cookies == null -> existing?.cookies
+                        req.cookies.isBlank() -> null
+                        else -> req.cookies.trim()
+                    }
+                    val nextLoginHeader = when {
+                        req.loginHeader == null -> existing?.loginHeader
+                        req.loginHeader.isBlank() -> null
+                        else -> req.loginHeader.trim()
+                    }
+                    val nextVarsJson = when {
+                        req.variables == null -> existing?.variablesJson
+                        else -> encodedVars
+                    }
+                    if (nextCookies == null && nextLoginHeader == null && nextVarsJson == null) {
+                        services.userSourceStateRepo.delete(principal.userId, sourceId)
+                        null
+                    } else {
+                        services.userSourceStateRepo.upsert(
+                            userId = principal.userId,
+                            sourceId = sourceId,
+                            state = UserSourceStateInput(
+                                cookies = nextCookies,
+                                variablesJson = nextVarsJson,
+                                loginHeader = nextLoginHeader,
+                            ),
+                        )
+                    }
                 }
-                val nextLoginHeader = when {
-                    req.loginHeader == null -> existing?.loginHeader
-                    req.loginHeader.isBlank() -> null
-                    else -> req.loginHeader.trim()
-                }
-                val nextVarsJson = when {
-                    req.variables == null -> existing?.variablesJson
-                    else -> encodedVars
-                }
-                services.userSourceStateRepo.upsert(
-                    userId = principal.userId,
-                    sourceId = sourceId,
-                    state = UserSourceStateInput(
-                        cookies = nextCookies,
-                        variablesJson = nextVarsJson,
-                        loginHeader = nextLoginHeader,
-                    ),
-                )
             }
             call.respond(toSourceStateSummary(sourceId, saved))
         }
@@ -466,14 +557,19 @@ internal fun Route.registerPhase2Routes(
                                 )
                     }
                     .orderBy(SourceSubscriptionsTable.id to SortOrder.ASC)
-                    .map(::subscriptionRowToDto)
+                    .map { row -> subscriptionRowToDto(row, isAdmin = principal.isAdmin) }
             }
             call.respond(rows)
         }
 
         post {
             val principal = requireSessionAuth(call)
-            val req = call.receive<CreateSubscriptionRequest>()
+            if (!services.subscriptionCreateRateLimiter.tryAcquire(principal.userId.toString())) {
+                call.response.header(HttpHeaders.RetryAfter, "60")
+                throw AuthException(429, "Too many subscription creation requests; please retry later")
+            }
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = phase2Json.decodeFromString<CreateSubscriptionRequest>(bodyText)
             val scope = req.scope.trim().uppercase()
             if (scope !in setOf("PUBLIC", "PRIVATE")) {
                 throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
@@ -490,12 +586,24 @@ internal fun Route.registerPhase2Routes(
                 throw AuthException(400, "subscriptionUrl must be 1..1024 characters")
             }
             validateSourceUrlSyntax(cleanUrl)
+            SsrfGuard.validateUrl(cleanUrl, allowPrivateHosts = services.httpClient.allowPrivateHosts)
 
             val interval = req.syncIntervalMinutes.coerceIn(15, 10_080)
             val ownerId = if (scope == "PUBLIC") null else principal.userId
             val now = System.currentTimeMillis()
 
             val dto = dbQuery(db) {
+                if (scope == "PRIVATE") {
+                    val count = SourceSubscriptionsTable.selectAll()
+                        .where {
+                            (SourceSubscriptionsTable.scope eq "PRIVATE") and
+                                (SourceSubscriptionsTable.ownerId eq principal.userId)
+                        }
+                        .count()
+                    if (count >= MAX_PRIVATE_SUBSCRIPTIONS_PER_USER) {
+                        throw AuthException(400, "Maximum of $MAX_PRIVATE_SUBSCRIPTIONS_PER_USER PRIVATE subscriptions reached")
+                    }
+                }
                 val id = SourceSubscriptionsTable.insert {
                     it[SourceSubscriptionsTable.scope] = scope
                     it[SourceSubscriptionsTable.ownerId] = ownerId
@@ -512,9 +620,58 @@ internal fun Route.registerPhase2Routes(
                     SourceSubscriptionsTable.selectAll()
                         .where { SourceSubscriptionsTable.id eq id }
                         .first(),
+                    isAdmin = principal.isAdmin,
                 )
             }
             call.respond(HttpStatusCode.Created, dto)
+        }
+
+        patch("/{id}") {
+            val principal = requireSessionAuth(call)
+            val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid subscription id")
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = phase2Json.decodeFromString<UpdateSubscriptionRequest>(bodyText)
+
+            val cleanName = req.name?.let {
+                val trimmed = it.trim()
+                if (trimmed.isEmpty() || trimmed.length > 255) {
+                    throw AuthException(400, "Subscription name must be 1..255 characters")
+                }
+                trimmed
+            }
+            val cleanUrl = req.subscriptionUrl?.let {
+                val trimmed = it.trim()
+                if (trimmed.isEmpty() || trimmed.length > 1024) {
+                    throw AuthException(400, "subscriptionUrl must be 1..1024 characters")
+                }
+                validateSourceUrlSyntax(trimmed)
+                SsrfGuard.validateUrl(trimmed, allowPrivateHosts = services.httpClient.allowPrivateHosts)
+                trimmed
+            }
+            val nextInterval = req.syncIntervalMinutes?.coerceIn(15, 10_080)
+            val now = System.currentTimeMillis()
+
+            val updatedDto = dbQuery(db) {
+                val row = SourceSubscriptionsTable.selectAll()
+                    .where { SourceSubscriptionsTable.id eq id }
+                    .firstOrNull() ?: throw AuthException(404, "Subscription not found")
+                authorizeSubscriptionRow(row, principal)
+
+                SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                    if (cleanName != null) it[name] = cleanName
+                    if (cleanUrl != null) it[subscriptionUrl] = cleanUrl
+                    if (req.enabled != null) it[enabled] = req.enabled
+                    if (nextInterval != null) it[syncIntervalMinutes] = nextInterval
+                    it[updatedAt] = now
+                }
+                subscriptionRowToDto(
+                    SourceSubscriptionsTable.selectAll()
+                        .where { SourceSubscriptionsTable.id eq id }
+                        .first(),
+                    isAdmin = principal.isAdmin,
+                )
+            }
+            call.respond(updatedDto)
         }
 
         delete("/{id}") {
@@ -537,6 +694,11 @@ internal fun Route.registerPhase2Routes(
         post("/{id}/sync") {
             val principal = requireSessionAuth(call)
             val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid subscription id")
+            if (!services.subscriptionSyncRateLimiter.tryAcquire(principal.userId.toString())) {
+                call.response.header(HttpHeaders.RetryAfter, "60")
+                throw AuthException(429, "Too many subscription sync requests; please retry later")
+            }
+
             val subRow = dbQuery(db) {
                 SourceSubscriptionsTable.selectAll()
                     .where { SourceSubscriptionsTable.id eq id }
@@ -548,198 +710,245 @@ internal fun Route.registerPhase2Routes(
             val ownerId = subRow[SourceSubscriptionsTable.ownerId]
             val subUrl = subRow[SourceSubscriptionsTable.subscriptionUrl]
             validateSourceUrlSyntax(subUrl)
+            val hidePersistedDetail = (scope == "PUBLIC")
+            val maxSubscriptionBytes = minOf(config.maxImportPayloadBytes, services.httpClient.defaultMaxBodyBytes)
             val now = System.currentTimeMillis()
 
-            val response = try {
-                runInterruptible(Dispatchers.IO) {
-                    services.httpFetcher.fetch(HttpRequestSpec(url = subUrl, method = "GET"))
+            val responsePayload = withSearchSlot(services, principal.userId, call) {
+                if (!services.tryAcquireSubscriptionSync(id)) {
+                    throw AuthException(409, "Subscription sync already in progress")
                 }
-            } catch (se: SsrfBlockedException) {
-                dbQuery(db) {
-                    SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                        it[lastSyncedAt] = now
-                        it[lastStatus] = "BLOCKED"
-                        it[lastError] = "Target URL blocked by SSRF guard"
-                        it[updatedAt] = now
+                try {
+                    val response = try {
+                        runInterruptible(Dispatchers.IO) {
+                            services.httpFetcher.fetch(HttpRequestSpec(url = subUrl, method = "GET"))
+                        }
+                    } catch (se: SsrfBlockedException) {
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "BLOCKED"
+                                it[lastError] = "Target URL blocked by SSRF guard"
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw se
+                    } catch (_: ResponseBodyTooLargeException) {
+                        val errMsg = "Subscription payload exceeds size limit ($maxSubscriptionBytes bytes)"
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "ERROR"
+                                it[lastError] = if (hidePersistedDetail) "Subscription payload exceeds size limit" else errMsg
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw AuthException(400, errMsg)
+                    } catch (e: Exception) {
+                        val storedErr = sanitizeUpstreamError(e, hideDetail = hidePersistedDetail, fallback = "Failed to fetch subscription")
+                        val clientErr = sanitizeUpstreamError(e, hideDetail = (hidePersistedDetail && !principal.isAdmin), fallback = "Failed to fetch subscription")
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "ERROR"
+                                it[lastError] = storedErr.take(500)
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw AuthException(502, clientErr)
                     }
-                }
-                throw se
-            } catch (e: Exception) {
-                val errMsg = sanitizeUpstreamError(e, hideDetail = false, fallback = "Failed to fetch subscription")
-                dbQuery(db) {
-                    SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                        it[lastSyncedAt] = now
-                        it[lastStatus] = "ERROR"
-                        it[lastError] = errMsg.take(500)
-                        it[updatedAt] = now
+
+                    if (response.statusCode !in 200..299) {
+                        val storedErr = if (hidePersistedDetail) SUBSCRIPTION_GENERIC_ERROR else "Subscription returned HTTP ${response.statusCode}"
+                        val clientErr = "Subscription returned HTTP ${response.statusCode}"
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "ERROR"
+                                it[lastError] = storedErr
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw AuthException(502, clientErr)
                     }
-                }
-                throw AuthException(502, errMsg)
-            }
 
-            if (response.statusCode !in 200..299) {
-                val errMsg = "Subscription returned HTTP ${response.statusCode}"
-                dbQuery(db) {
-                    SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                        it[lastSyncedAt] = now
-                        it[lastStatus] = "ERROR"
-                        it[lastError] = errMsg
-                        it[updatedAt] = now
+                    val rawBody = response.decodedBody()
+                    val payloadHash = sha256Hex(rawBody)
+
+                    val existingRows = dbQuery(db) {
+                        BookSourcesTable.selectAll()
+                            .where {
+                                if (scope == "PUBLIC") {
+                                    BookSourcesTable.scope eq "PUBLIC"
+                                } else {
+                                    (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq ownerId)
+                                }
+                            }
+                            .toList()
                     }
-                }
-                throw AuthException(502, errMsg)
-            }
-
-            val rawBody = response.decodedBody()
-            val payloadHash = sha256Hex(rawBody)
-
-            val existingRows = dbQuery(db) {
-                BookSourcesTable.selectAll()
-                    .where {
-                        if (scope == "PUBLIC") {
-                            BookSourcesTable.scope eq "PUBLIC"
-                        } else {
-                            (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq ownerId)
+                    val existingByUrl = LinkedHashMap<String, ResultRow>()
+                    val existingParsed = mutableListOf<BookSource>()
+                    for (row in existingRows) {
+                        val url = row[BookSourcesTable.sourceUrl].trim()
+                        existingByUrl.putIfAbsent(url, row)
+                        runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()?.let {
+                            existingParsed.add(it)
                         }
                     }
-                    .toList()
-            }
-            val existingByUrl = LinkedHashMap<String, ResultRow>()
-            val existingParsed = mutableListOf<BookSource>()
-            for (row in existingRows) {
-                val url = row[BookSourcesTable.sourceUrl].trim()
-                existingByUrl.putIfAbsent(url, row)
-                runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()?.let {
-                    existingParsed.add(it)
+
+                    val diff = try {
+                        SourceSubscriptionParser.diff(
+                            existing = existingParsed,
+                            rawJson = rawBody,
+                            config = SubscriptionParseConfig(maxBytes = maxSubscriptionBytes),
+                            policy = SubscriptionDiffPolicy(autoDeleteRemoved = false),
+                        )
+                    } catch (e: SubscriptionPayloadTooLargeException) {
+                        val errMsg = e.message ?: "Subscription payload exceeds size limit"
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "ERROR"
+                                it[lastError] = if (hidePersistedDetail) "Subscription payload exceeds size limit" else errMsg.take(500)
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw AuthException(400, errMsg)
+                    } catch (e: Exception) {
+                        val storedErr = if (hidePersistedDetail) "Invalid subscription payload" else "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
+                        val clientErr = "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
+                        dbQuery(db) {
+                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                it[lastSyncedAt] = now
+                                it[lastStatus] = "ERROR"
+                                it[lastError] = storedErr
+                                it[updatedAt] = now
+                            }
+                        }
+                        throw AuthException(502, clientErr)
+                    }
+
+                    var addedCount = 0
+                    var updatedCount = 0
+                    var extraInvalidCount = 0
+                    var privateCount = if (scope == "PRIVATE") existingRows.size.toLong() else 0L
+                    val resetHealthIds = mutableListOf<Long>()
+
+                    for (src in diff.added) {
+                        val cleanUrl = src.bookSourceUrl.trim()
+                        val cleanName = src.bookSourceName.trim()
+                        if (cleanUrl.isEmpty() || cleanName.isEmpty()) {
+                            extraInvalidCount++
+                            continue
+                        }
+                        try {
+                            validateSourceUrlSyntax(cleanUrl)
+                        } catch (_: Exception) {
+                            extraInvalidCount++
+                            continue
+                        }
+                        if (existingByUrl.containsKey(cleanUrl)) {
+                            continue
+                        }
+                        if (scope == "PRIVATE" && privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
+                            extraInvalidCount++
+                            continue
+                        }
+                        val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
+                        val inserted = try {
+                            dbQuery(db) {
+                                BookSourcesTable.insert {
+                                    it[BookSourcesTable.scope] = scope
+                                    it[BookSourcesTable.ownerId] = ownerId
+                                    it[sourceUrl] = cleanUrl
+                                    it[name] = cleanName.take(255)
+                                    it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
+                                    it[rawJson] = canonicalJson
+                                    it[sourceHash] = src.computeHash()
+                                    it[enabled] = src.enabled
+                                    it[updatedAt] = now
+                                }
+                                true
+                            }
+                        } catch (e: Exception) {
+                            if (isUniqueConstraintViolation(e)) {
+                                false
+                            } else {
+                                throw e
+                            }
+                        }
+                        if (inserted) {
+                            addedCount++
+                            if (scope == "PRIVATE") {
+                                privateCount++
+                            }
+                        }
+                    }
+
+                    val updatedSubDto = dbQuery(db) {
+                        for (entry in diff.updated) {
+                            val src = entry.updated
+                            val cleanUrl = entry.bookSourceUrl.trim()
+                            val existing = existingByUrl[cleanUrl] ?: continue
+                            try {
+                                validateSourceUrlSyntax(cleanUrl)
+                            } catch (_: Exception) {
+                                extraInvalidCount++
+                                continue
+                            }
+                            val targetId = existing[BookSourcesTable.id]
+                            val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
+                            BookSourcesTable.update({ BookSourcesTable.id eq targetId }) {
+                                it[name] = src.bookSourceName.trim().ifEmpty { existing[BookSourcesTable.name] }.take(255)
+                                it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
+                                it[rawJson] = canonicalJson
+                                it[sourceHash] = entry.newHash
+                                it[enabled] = src.enabled
+                                it[healthScore] = 100.0
+                                it[failStreak] = 0
+                                it[updatedAt] = now
+                            }
+                            resetHealthIds.add(targetId)
+                            updatedCount++
+                        }
+
+                        // Never auto-delete diff.removed entries!
+                        SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                            it[lastSyncedAt] = now
+                            it[lastStatus] = "OK"
+                            it[lastError] = null
+                            it[lastAddedCount] = addedCount
+                            it[lastUpdatedCount] = updatedCount
+                            it[lastHash] = payloadHash
+                            it[updatedAt] = now
+                        }
+                        subscriptionRowToDto(
+                            SourceSubscriptionsTable.selectAll()
+                                .where { SourceSubscriptionsTable.id eq id }
+                                .first(),
+                            isAdmin = principal.isAdmin,
+                        )
+                    }
+
+                    resetHealthIds.forEach { srcId ->
+                        services.sourceHealthTracker.reset(srcId.toString())
+                        services.clearSourceHealthPersistState(srcId)
+                    }
+
+                    SyncSubscriptionResponse(
+                        subscription = updatedSubDto,
+                        added = addedCount,
+                        updated = updatedCount,
+                        unchanged = diff.unchanged.size,
+                        removedCandidates = diff.removed.size,
+                        invalidCount = diff.invalidCount + extraInvalidCount,
+                    )
+                } finally {
+                    services.releaseSubscriptionSync(id)
                 }
             }
 
-            val diff = try {
-                SourceSubscriptionParser.diff(
-                    existing = existingParsed,
-                    rawJson = rawBody,
-                    config = SubscriptionParseConfig(maxBytes = config.maxImportPayloadBytes),
-                    policy = SubscriptionDiffPolicy(autoDeleteRemoved = false),
-                )
-            } catch (e: SubscriptionPayloadTooLargeException) {
-                val errMsg = e.message ?: "Subscription payload exceeds size limit"
-                dbQuery(db) {
-                    SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                        it[lastSyncedAt] = now
-                        it[lastStatus] = "ERROR"
-                        it[lastError] = errMsg.take(500)
-                        it[updatedAt] = now
-                    }
-                }
-                throw AuthException(400, errMsg)
-            } catch (e: Exception) {
-                val errMsg = "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
-                dbQuery(db) {
-                    SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                        it[lastSyncedAt] = now
-                        it[lastStatus] = "ERROR"
-                        it[lastError] = errMsg
-                        it[updatedAt] = now
-                    }
-                }
-                throw AuthException(502, errMsg)
-            }
-
-            var addedCount = 0
-            var updatedCount = 0
-            var extraInvalidCount = 0
-            val resetHealthIds = mutableListOf<Long>()
-
-            val updatedSubDto = dbQuery(db) {
-                for (src in diff.added) {
-                    val cleanUrl = src.bookSourceUrl.trim()
-                    val cleanName = src.bookSourceName.trim()
-                    if (cleanUrl.isEmpty() || cleanName.isEmpty()) {
-                        extraInvalidCount++
-                        continue
-                    }
-                    try {
-                        validateSourceUrlSyntax(cleanUrl)
-                    } catch (_: Exception) {
-                        extraInvalidCount++
-                        continue
-                    }
-                    if (existingByUrl.containsKey(cleanUrl)) {
-                        continue
-                    }
-                    val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
-                    BookSourcesTable.insert {
-                        it[BookSourcesTable.scope] = scope
-                        it[BookSourcesTable.ownerId] = ownerId
-                        it[sourceUrl] = cleanUrl
-                        it[name] = cleanName.take(255)
-                        it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
-                        it[rawJson] = canonicalJson
-                        it[sourceHash] = src.computeHash()
-                        it[enabled] = src.enabled
-                        it[updatedAt] = now
-                    }
-                    addedCount++
-                }
-
-                for (entry in diff.updated) {
-                    val src = entry.updated
-                    val cleanUrl = entry.bookSourceUrl.trim()
-                    val existing = existingByUrl[cleanUrl] ?: continue
-                    try {
-                        validateSourceUrlSyntax(cleanUrl)
-                    } catch (_: Exception) {
-                        extraInvalidCount++
-                        continue
-                    }
-                    val targetId = existing[BookSourcesTable.id]
-                    val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
-                    BookSourcesTable.update({ BookSourcesTable.id eq targetId }) {
-                        it[name] = src.bookSourceName.trim().ifEmpty { existing[BookSourcesTable.name] }.take(255)
-                        it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
-                        it[rawJson] = canonicalJson
-                        it[sourceHash] = entry.newHash
-                        it[enabled] = src.enabled
-                        it[healthScore] = 100.0
-                        it[failStreak] = 0
-                        it[updatedAt] = now
-                    }
-                    resetHealthIds.add(targetId)
-                    updatedCount++
-                }
-
-                // Never auto-delete diff.removed entries!
-                SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                    it[lastSyncedAt] = now
-                    it[lastStatus] = "OK"
-                    it[lastError] = null
-                    it[lastAddedCount] = addedCount
-                    it[lastUpdatedCount] = updatedCount
-                    it[lastHash] = payloadHash
-                    it[updatedAt] = now
-                }
-                subscriptionRowToDto(
-                    SourceSubscriptionsTable.selectAll()
-                        .where { SourceSubscriptionsTable.id eq id }
-                        .first(),
-                )
-            }
-
-            resetHealthIds.forEach { srcId ->
-                services.sourceHealthTracker.reset(srcId.toString())
-                services.clearSourceHealthPersistState(srcId)
-            }
-
-            call.respond(
-                SyncSubscriptionResponse(
-                    subscription = updatedSubDto,
-                    added = addedCount,
-                    updated = updatedCount,
-                    unchanged = diff.unchanged.size,
-                    removedCandidates = diff.removed.size,
-                    invalidCount = diff.invalidCount + extraInvalidCount,
-                ),
-            )
+            call.respond(responsePayload)
         }
     }
 
@@ -770,7 +979,12 @@ internal fun Route.registerPhase2Routes(
 
         post {
             val principal = requireSessionAuth(call)
-            val req = call.receive<CreateApiKeyRequest>()
+            if (!services.apiKeyCreateRateLimiter.tryAcquire(principal.userId.toString())) {
+                call.response.header(HttpHeaders.RetryAfter, "60")
+                throw AuthException(429, "Too many API key creation requests; please retry later")
+            }
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = phase2Json.decodeFromString<CreateApiKeyRequest>(bodyText)
             val cleanName = req.name.trim()
             if (cleanName.isEmpty() || cleanName.length > 128) {
                 throw AuthException(400, "API key name must be 1..128 characters")
@@ -785,11 +999,25 @@ internal fun Route.registerPhase2Routes(
             if (disallowed.isNotEmpty()) {
                 throw AuthException(400, "Unsupported API key scope(s): ${disallowed.joinToString(", ")}")
             }
+            val now = System.currentTimeMillis()
             val expiresAt = req.ttlDays?.let { days ->
                 if (days !in 1..3650) {
                     throw AuthException(400, "ttlDays must be between 1 and 3650")
                 }
-                System.currentTimeMillis() + days.toLong() * 86_400_000L
+                now + days.toLong() * 86_400_000L
+            }
+
+            val activeCount = dbQuery(db) {
+                ApiKeysTable.selectAll()
+                    .where {
+                        (ApiKeysTable.userId eq principal.userId) and
+                            (ApiKeysTable.revoked eq false) and
+                            (ApiKeysTable.expiresAt.isNull() or (ApiKeysTable.expiresAt greater now))
+                    }
+                    .count()
+            }
+            if (activeCount >= MAX_API_KEYS_ACTIVE_PER_USER) {
+                throw AuthException(400, "Maximum of $MAX_API_KEYS_ACTIVE_PER_USER active API keys reached")
             }
 
             val created = withContext(Dispatchers.IO) {
@@ -840,7 +1068,12 @@ internal fun Route.registerPhase2Routes(
             val principal = requireAuth(call, arrayOf("search"))
             val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
             val bookRow = authorizeBookRow(bookId, principal)
-            val req = runCatching { call.receive<SwitchCandidatesRequest>() }.getOrElse { SwitchCandidatesRequest() }
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = if (bodyText.isBlank()) {
+                SwitchCandidatesRequest()
+            } else {
+                phase2Json.decodeFromString<SwitchCandidatesRequest>(bodyText)
+            }
             val queryKeyword = req.keyword?.trim()?.takeIf { it.isNotEmpty() }
                 ?: bookRow[BooksTable.name].trim()
             if (queryKeyword.isEmpty() || queryKeyword.length > 200) {
@@ -849,80 +1082,83 @@ internal fun Route.registerPhase2Routes(
 
             val currentSourceId = bookRow[BooksTable.sourceId]
             val currentBookUrl = bookRow[BooksTable.bookUrl]
-            val enabledRows = dbQuery(db) {
-                BookSourcesTable.selectAll()
-                    .where {
-                        (BookSourcesTable.enabled eq true) and (
-                            (BookSourcesTable.scope eq "PUBLIC") or
-                                (
-                                    (BookSourcesTable.scope eq "PRIVATE") and
-                                        (BookSourcesTable.ownerId eq principal.userId)
-                                    )
+            val candidates = withSearchSlot(services, principal.userId, call) {
+                val enabledRows = dbQuery(db) {
+                    BookSourcesTable.selectAll()
+                        .where {
+                            (BookSourcesTable.enabled eq true) and (
+                                (BookSourcesTable.scope eq "PUBLIC") or
+                                    (
+                                        (BookSourcesTable.scope eq "PRIVATE") and
+                                            (BookSourcesTable.ownerId eq principal.userId)
+                                        )
+                                )
+                        }
+                        .toList()
+                }
+
+                data class CandidateSource(val id: Long, val name: String, val url: String, val parsed: BookSource)
+
+                val targets = enabledRows.mapNotNull { row ->
+                    val parsed = runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()
+                        ?: return@mapNotNull null
+                    val src = CandidateSource(
+                        id = row[BookSourcesTable.id],
+                        name = row[BookSourcesTable.name],
+                        url = row[BookSourcesTable.sourceUrl],
+                        parsed = parsed,
+                    )
+                    SearchSourceTarget(
+                        sourceId = src.id.toString(),
+                        sourceName = src.name,
+                        host = null,
+                        payload = src,
+                    )
+                }
+
+                val collected = mutableListOf<FallbackCandidate>()
+                if (targets.isNotEmpty()) {
+                    services.searchScheduler.search(targets) { target ->
+                        val src = target.payload
+                        val rawResults = runInterruptible(Dispatchers.IO) {
+                            val userCtx = services.newUserSourceContext(principal.userId, src.id, src.url)
+                            services.bookSourceRunner.search(
+                                source = src.parsed,
+                                keyword = queryKeyword,
+                                page = 1,
+                                userCtx = userCtx,
+                                fetcher = services.httpFetcher,
                             )
-                    }
-                    .toList()
-            }
-
-            data class CandidateSource(val id: Long, val name: String, val url: String, val parsed: BookSource)
-
-            val targets = enabledRows.mapNotNull { row ->
-                val parsed = runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()
-                    ?: return@mapNotNull null
-                val src = CandidateSource(
-                    id = row[BookSourcesTable.id],
-                    name = row[BookSourcesTable.name],
-                    url = row[BookSourcesTable.sourceUrl],
-                    parsed = parsed,
-                )
-                SearchSourceTarget(
-                    sourceId = src.id.toString(),
-                    sourceName = src.name,
-                    host = null,
-                    payload = src,
-                )
-            }
-
-            val candidates = mutableListOf<FallbackCandidate>()
-            if (targets.isNotEmpty()) {
-                services.searchScheduler.search(targets) { target ->
-                    val src = target.payload
-                    val rawResults = runInterruptible(Dispatchers.IO) {
-                        val userCtx = services.newUserSourceContext(principal.userId, src.id, src.url)
-                        services.bookSourceRunner.search(
-                            source = src.parsed,
-                            keyword = queryKeyword,
-                            page = 1,
-                            userCtx = userCtx,
-                            fetcher = services.httpFetcher,
-                        )
-                    }
-                    rawResults.map { item ->
-                        FallbackCandidate(
-                            sourceId = src.id.toString(),
-                            sourceName = src.name,
-                            bookUrl = item.bookUrl,
-                            title = item.name,
-                            author = item.author,
-                            latestChapter = item.lastChapter,
-                            coverUrl = sanitizeHttpUrlOrNull(item.coverUrl),
-                        )
-                    }
-                }.collect { event ->
-                    when (event) {
-                        is SearchSourceEvent.Result -> {
-                            event.sourceId.toLongOrNull()?.let { persistSourceHealth(it) }
-                            event.items.forEach { c ->
-                                candidates.add(c.copy(latencyMs = event.latencyMs))
+                        }
+                        rawResults.map { item ->
+                            FallbackCandidate(
+                                sourceId = src.id.toString(),
+                                sourceName = src.name,
+                                bookUrl = item.bookUrl,
+                                title = item.name,
+                                author = item.author,
+                                latestChapter = item.lastChapter,
+                                coverUrl = sanitizeHttpUrlOrNull(item.coverUrl),
+                            )
+                        }
+                    }.collect { event ->
+                        when (event) {
+                            is SearchSourceEvent.Result -> {
+                                event.sourceId.toLongOrNull()?.let { persistSourceHealth(it) }
+                                event.items.forEach { c ->
+                                    collected.add(c.copy(latencyMs = event.latencyMs))
+                                }
                             }
-                        }
 
-                        is SearchSourceEvent.Error -> {
-                            event.sourceId.toLongOrNull()?.let { persistSourceHealth(it) }
-                        }
+                            is SearchSourceEvent.Error -> {
+                                event.sourceId.toLongOrNull()?.let { persistSourceHealth(it) }
+                            }
 
-                        else -> Unit
+                            else -> Unit
+                        }
                     }
                 }
+                collected
             }
 
             val ranked = services.sourceFallbackSelector.select(
@@ -965,7 +1201,8 @@ internal fun Route.registerPhase2Routes(
                 throw AuthException(400, "Only ONLINE books support source switching")
             }
 
-            val req = call.receive<SwitchSourceRequest>()
+            val bodyText = call.receiveTextBounded(MAX_CONTROL_JSON_BYTES)
+            val req = phase2Json.decodeFromString<SwitchSourceRequest>(bodyText)
             val targetUrl = req.bookUrl.trim()
             if (targetUrl.isEmpty() || targetUrl.length > 1024) {
                 throw AuthException(400, "bookUrl must be 1..1024 characters")
@@ -1002,6 +1239,7 @@ internal fun Route.registerPhase2Routes(
                     .firstOrNull()
 
                 val targetBookRow = existingTargetBook ?: run {
+                    val safeOldCover = sanitizeHttpUrlOrNull(oldBookRow[BooksTable.coverUrl])
                     val insertedId = BooksTable.insert {
                         it[type] = "ONLINE"
                         it[ownerId] = newBookOwnerId
@@ -1009,10 +1247,15 @@ internal fun Route.registerPhase2Routes(
                         it[bookUrl] = targetUrl
                         it[name] = oldBookRow[BooksTable.name]
                         it[author] = oldBookRow[BooksTable.author]
-                        it[coverUrl] = oldBookRow[BooksTable.coverUrl]
-                        it[intro] = oldBookRow[BooksTable.intro]
-                        it[latestChapter] = req.latestChapter?.trim()?.takeIf { c -> c.isNotEmpty() }?.take(255)
-                            ?: oldBookRow[BooksTable.latestChapter]
+                        // Avoid poisoning new shared PUBLIC book rows with unverified metadata/caller fields.
+                        it[coverUrl] = if (newBookOwnerId == null) null else safeOldCover
+                        it[intro] = if (newBookOwnerId == null) null else oldBookRow[BooksTable.intro]
+                        it[latestChapter] = if (newBookOwnerId == null) {
+                            null
+                        } else {
+                            req.latestChapter?.trim()?.takeIf { c -> c.isNotEmpty() }?.take(255)
+                                ?: oldBookRow[BooksTable.latestChapter]
+                        }
                         it[updatedAt] = now
                     }[BooksTable.id]
                     BooksTable.selectAll().where { BooksTable.id eq insertedId }.first()
@@ -1055,6 +1298,7 @@ internal fun Route.registerPhase2Routes(
                             it[progressTextPos] = oldShelf[BookshelfItemsTable.progressTextPos]
                             it[lastReadAt] = oldShelf[BookshelfItemsTable.lastReadAt]
                             it[hasUpdate] = false
+                            it[lastSeenChapterCount] = targetBookRow[BooksTable.latestChapterCount]
                         }
                     }
 
@@ -1097,209 +1341,312 @@ internal fun Route.registerPhase2Routes(
     // -------------------------------------------------------------------------
     post("/bookshelf/check-updates") {
         val principal = requireAuth(call, arrayOf("bookshelf:write"))
-        val shelfRows = dbQuery(db) {
-            (BookshelfItemsTable innerJoin BooksTable)
-                .selectAll()
-                .where {
-                    (BookshelfItemsTable.userId eq principal.userId) and
-                        (BooksTable.type eq "ONLINE")
-                }
-                .toList()
-        }
-
-        if (shelfRows.isEmpty()) {
-            call.respond(CheckUpdatesResponse(checked = 0, updated = 0, skipped = 0, failed = 0, items = emptyList()))
-            return@post
-        }
-
-        val sourceIds = shelfRows.mapNotNull { it[BooksTable.sourceId] }.distinct()
-        val sourcesById = if (sourceIds.isEmpty()) {
-            emptyMap()
-        } else {
-            dbQuery(db) {
-                BookSourcesTable.selectAll()
-                    .toList()
-                    .filter { it[BookSourcesTable.id] in sourceIds }
-                    .associateBy { it[BookSourcesTable.id] }
-            }
-        }
-
-        data class CheckContext(
-            val bookId: Long,
-            val bookUrl: String,
-            val sourceId: Long,
-            val sourceUrl: String,
-            val sourceScope: String,
-            val parsedSource: BookSource,
-        )
-
-        val contextsByBookKey = LinkedHashMap<String, CheckContext>()
-        val targets = mutableListOf<UpdateCheckTarget>()
-        val earlyItems = mutableListOf<CheckUpdateItemDto>()
-
-        for (row in shelfRows) {
-            val bookId = row[BooksTable.id]
-            val sourceId = row[BooksTable.sourceId]
-            val bookUrl = row[BooksTable.bookUrl]?.trim().orEmpty()
-            val srcRow = sourceId?.let { sourcesById[it] }
-
-            if (sourceId == null || bookUrl.isEmpty() || srcRow == null || !srcRow[BookSourcesTable.enabled]) {
-                earlyItems.add(
-                    CheckUpdateItemDto(
-                        bookId = bookId,
-                        status = UpdateCheckStatus.ERROR.name,
-                        latestChapter = row[BooksTable.latestChapter],
-                        chapterCount = row[BooksTable.latestChapterCount],
-                        error = "Book source unavailable",
-                    ),
-                )
-                continue
-            }
-            if (srcRow[BookSourcesTable.scope] == "PRIVATE" && srcRow[BookSourcesTable.ownerId] != principal.userId) {
-                earlyItems.add(
-                    CheckUpdateItemDto(
-                        bookId = bookId,
-                        status = UpdateCheckStatus.ERROR.name,
-                        latestChapter = row[BooksTable.latestChapter],
-                        chapterCount = row[BooksTable.latestChapterCount],
-                        error = "Book source belongs to another user",
-                    ),
-                )
-                continue
-            }
-            val parsed = runCatching { BookSourceParser.parseSingle(srcRow[BookSourcesTable.rawJson]) }.getOrNull()
-            if (parsed == null) {
-                earlyItems.add(
-                    CheckUpdateItemDto(
-                        bookId = bookId,
-                        status = UpdateCheckStatus.ERROR.name,
-                        latestChapter = row[BooksTable.latestChapter],
-                        chapterCount = row[BooksTable.latestChapterCount],
-                        error = "Invalid book source definition",
-                    ),
-                )
-                continue
-            }
-
-            val bookKey = bookId.toString()
-            contextsByBookKey[bookKey] = CheckContext(
-                bookId = bookId,
-                bookUrl = bookUrl,
-                sourceId = sourceId,
-                sourceUrl = srcRow[BookSourcesTable.sourceUrl],
-                sourceScope = srcRow[BookSourcesTable.scope],
-                parsedSource = parsed,
-            )
-            targets.add(
-                UpdateCheckTarget(
-                    bookKey = bookKey,
-                    sourceId = sourceId.toString(),
-                    host = null,
-                    currentLatestTitle = row[BooksTable.latestChapter],
-                    currentChapterCount = row[BooksTable.latestChapterCount],
-                ),
-            )
-        }
-
-        val results = if (targets.isEmpty()) {
-            emptyList()
-        } else {
-            services.bookUpdateScheduler.checkBatch(targets) { target ->
-                val ctx = contextsByBookKey.getValue(target.bookKey)
-                runInterruptible(Dispatchers.IO) {
-                    val userCtx = services.newUserSourceContext(principal.userId, ctx.sourceId, ctx.sourceUrl)
-                    val info = if (ctx.parsedSource.ruleBookInfo != null) {
-                        runCatching {
-                            services.bookSourceRunner.getBookInfo(ctx.parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-                    val tocUrl = info?.tocUrl?.takeIf { it.isNotBlank() } ?: ctx.bookUrl
-                    val chapters = services.bookSourceRunner.getChapterList(
-                        source = ctx.parsedSource,
-                        tocUrl = tocUrl,
-                        userCtx = userCtx,
-                        fetcher = services.httpFetcher,
-                    )
-                    val lastReadable = chapters.lastOrNull { !it.isVolume && it.title.isNotBlank() }?.title
-                        ?: info?.lastChapter?.takeIf { it.isNotBlank() }
-                    UpdateCheckSnapshot(
-                        latestTitle = lastReadable,
-                        chapterCount = chapters.size,
-                    )
-                }
-            }
-        }
-
-        val now = System.currentTimeMillis()
-        val finalItems = mutableListOf<CheckUpdateItemDto>()
-        finalItems.addAll(earlyItems)
-        var updatedCount = 0
-        var skippedCount = 0
-        var failedCount = earlyItems.size
-
-        for (result in results) {
-            val ctx = contextsByBookKey[result.bookKey] ?: continue
-            persistSourceHealth(ctx.sourceId)
-            val hideDetail = ctx.sourceScope == "PUBLIC" && !principal.isAdmin
-            val safeError = when (result.status) {
-                UpdateCheckStatus.ERROR -> if (hideDetail) "Update check failed" else result.errorMessage?.take(200)
-                UpdateCheckStatus.SKIPPED_CIRCUIT_OPEN -> "Source circuit breaker open"
-                else -> null
-            }
-
-            when (result.status) {
-                UpdateCheckStatus.UPDATED -> updatedCount++
-                UpdateCheckStatus.SKIPPED_CIRCUIT_OPEN -> skippedCount++
-                UpdateCheckStatus.ERROR -> failedCount++
-                UpdateCheckStatus.UNCHANGED -> Unit
-            }
-
-            dbQuery(db) {
-                BooksTable.update({ BooksTable.id eq ctx.bookId }) {
-                    it[lastCheckedAt] = now
-                    it[lastCheckError] = safeError
-                    if (result.status == UpdateCheckStatus.UPDATED || result.status == UpdateCheckStatus.UNCHANGED) {
-                        result.latestTitle?.trim()?.takeIf { t -> t.isNotEmpty() }?.let { t ->
-                            it[latestChapter] = t.take(255)
-                        }
-                        if (result.chapterCount != null) {
-                            it[latestChapterCount] = result.chapterCount
-                        }
-                        it[updatedAt] = now
-                    }
-                }
-                if (result.status == UpdateCheckStatus.UPDATED) {
-                    BookshelfItemsTable.update({
+        val response = withSearchSlot(services, principal.userId, call) {
+            val shelfRows = dbQuery(db) {
+                (BookshelfItemsTable innerJoin BooksTable)
+                    .selectAll()
+                    .where {
                         (BookshelfItemsTable.userId eq principal.userId) and
-                            (BookshelfItemsTable.bookId eq ctx.bookId)
-                    }) {
-                        it[hasUpdate] = true
+                            (BooksTable.type eq "ONLINE")
+                    }
+                    .toList()
+            }
+
+            if (shelfRows.isEmpty()) {
+                return@withSearchSlot CheckUpdatesResponse(checked = 0, updated = 0, skipped = 0, failed = 0, items = emptyList())
+            }
+
+            val boundedRows = shelfRows.take(MAX_CHECK_UPDATES_BATCH_SIZE)
+            val overflowSkipped = (shelfRows.size - boundedRows.size).coerceAtLeast(0)
+            val sourceIds = boundedRows.mapNotNull { it[BooksTable.sourceId] }.distinct()
+            val sourcesById = if (sourceIds.isEmpty()) {
+                emptyMap()
+            } else {
+                dbQuery(db) {
+                    BookSourcesTable.selectAll()
+                        .where {
+                            (BookSourcesTable.id inList sourceIds) and (
+                                (BookSourcesTable.scope eq "PUBLIC") or
+                                    (
+                                        (BookSourcesTable.scope eq "PRIVATE") and
+                                            (BookSourcesTable.ownerId eq principal.userId)
+                                        )
+                                )
+                        }
+                        .toList()
+                        .associateBy { it[BookSourcesTable.id] }
+                }
+            }
+
+            data class CheckContext(
+                val bookId: Long,
+                val bookUrl: String,
+                val sourceId: Long,
+                val sourceUrl: String,
+                val sourceScope: String,
+                val isSharedPublicBook: Boolean,
+                val previousShelfSeenCount: Int?,
+                val parsedSource: BookSource,
+            )
+
+            val contextsByBookKey = LinkedHashMap<String, CheckContext>()
+            val targets = mutableListOf<UpdateCheckTarget>()
+            val earlyItems = mutableListOf<CheckUpdateItemDto>()
+            var updatedCount = 0
+            var skippedCount = overflowSkipped
+            var failedCount = 0
+            val nowMs = System.currentTimeMillis()
+
+            for (row in boundedRows) {
+                val bookId = row[BooksTable.id]
+                val sourceId = row[BooksTable.sourceId]
+                val bookUrl = row[BooksTable.bookUrl]?.trim().orEmpty()
+                val srcRow = sourceId?.let { sourcesById[it] }
+
+                if (sourceId == null || bookUrl.isEmpty() || srcRow == null || !srcRow[BookSourcesTable.enabled]) {
+                    failedCount++
+                    earlyItems.add(
+                        CheckUpdateItemDto(
+                            bookId = bookId,
+                            status = UpdateCheckStatus.ERROR.name,
+                            latestChapter = row[BooksTable.latestChapter],
+                            chapterCount = row[BooksTable.latestChapterCount],
+                            error = "Book source unavailable",
+                        ),
+                    )
+                    continue
+                }
+                val parsed = runCatching { BookSourceParser.parseSingle(srcRow[BookSourcesTable.rawJson]) }.getOrNull()
+                if (parsed == null) {
+                    failedCount++
+                    earlyItems.add(
+                        CheckUpdateItemDto(
+                            bookId = bookId,
+                            status = UpdateCheckStatus.ERROR.name,
+                            latestChapter = row[BooksTable.latestChapter],
+                            chapterCount = row[BooksTable.latestChapterCount],
+                            error = "Invalid book source definition",
+                        ),
+                    )
+                    continue
+                }
+
+                val isSharedPublicBook = (srcRow[BookSourcesTable.scope] == "PUBLIC") && (row[BooksTable.ownerId] == null)
+                val shelfSeenCount = row[BookshelfItemsTable.lastSeenChapterCount]
+                val dbLatestCount = row[BooksTable.latestChapterCount]
+                val alreadyHasUnseenPublicUpdate = isSharedPublicBook && dbLatestCount != null && (
+                    (shelfSeenCount != null && shelfSeenCount < dbLatestCount) ||
+                        (shelfSeenCount == null && row[BookshelfItemsTable.hasUpdate])
+                    )
+                if (alreadyHasUnseenPublicUpdate) {
+                    dbQuery(db) {
+                        BookshelfItemsTable.update({
+                            (BookshelfItemsTable.userId eq principal.userId) and
+                                (BookshelfItemsTable.bookId eq bookId)
+                        }) {
+                            it[hasUpdate] = true
+                            it[lastSeenChapterCount] = dbLatestCount
+                        }
+                    }
+                    updatedCount++
+                    earlyItems.add(
+                        CheckUpdateItemDto(
+                            bookId = bookId,
+                            status = UpdateCheckStatus.UPDATED.name,
+                            latestChapter = row[BooksTable.latestChapter],
+                            chapterCount = dbLatestCount,
+                        ),
+                    )
+                    continue
+                }
+
+                if (services.isBookCheckOnCooldown(principal.userId, bookId, nowMs)) {
+                    skippedCount++
+                    earlyItems.add(
+                        CheckUpdateItemDto(
+                            bookId = bookId,
+                            status = "SKIPPED_COOLDOWN",
+                            latestChapter = row[BooksTable.latestChapter],
+                            chapterCount = dbLatestCount,
+                            error = "Checked recently; please wait before retrying",
+                        ),
+                    )
+                    continue
+                }
+
+                services.recordBookCheck(principal.userId, bookId, nowMs)
+                val bookKey = bookId.toString()
+                contextsByBookKey[bookKey] = CheckContext(
+                    bookId = bookId,
+                    bookUrl = bookUrl,
+                    sourceId = sourceId,
+                    sourceUrl = srcRow[BookSourcesTable.sourceUrl],
+                    sourceScope = srcRow[BookSourcesTable.scope],
+                    isSharedPublicBook = isSharedPublicBook,
+                    previousShelfSeenCount = shelfSeenCount,
+                    parsedSource = parsed,
+                )
+                targets.add(
+                    UpdateCheckTarget(
+                        bookKey = bookKey,
+                        sourceId = sourceId.toString(),
+                        host = null,
+                        currentLatestTitle = row[BooksTable.latestChapter],
+                        currentChapterCount = shelfSeenCount ?: dbLatestCount,
+                    ),
+                )
+            }
+
+            val results = if (targets.isEmpty()) {
+                emptyList()
+            } else {
+                services.bookUpdateScheduler.checkBatch(targets) { target ->
+                    val ctx = contextsByBookKey.getValue(target.bookKey)
+                    runInterruptible(Dispatchers.IO) {
+                        val userCtx = services.newUserSourceContext(principal.userId, ctx.sourceId, ctx.sourceUrl)
+                        val info = if (ctx.parsedSource.ruleBookInfo != null) {
+                            runCatching {
+                                services.bookSourceRunner.getBookInfo(ctx.parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val tocUrl = info?.tocUrl?.takeIf { it.isNotBlank() } ?: ctx.bookUrl
+                        val chapters = services.bookSourceRunner.getChapterList(
+                            source = ctx.parsedSource,
+                            tocUrl = tocUrl,
+                            userCtx = userCtx,
+                            fetcher = services.httpFetcher,
+                        )
+                        val lastReadable = chapters.lastOrNull { !it.isVolume && it.title.isNotBlank() }?.title
+                            ?: info?.lastChapter?.takeIf { it.isNotBlank() }
+                        UpdateCheckSnapshot(
+                            latestTitle = lastReadable,
+                            chapterCount = chapters.size,
+                        )
                     }
                 }
             }
 
-            finalItems.add(
-                CheckUpdateItemDto(
-                    bookId = ctx.bookId,
-                    status = result.status.name,
-                    latestChapter = result.latestTitle,
-                    chapterCount = result.chapterCount,
-                    error = safeError,
-                ),
-            )
-        }
+            val now = System.currentTimeMillis()
+            val finalItems = mutableListOf<CheckUpdateItemDto>()
+            finalItems.addAll(earlyItems)
 
-        call.respond(
+            for (result in results) {
+                val ctx = contextsByBookKey[result.bookKey] ?: continue
+                persistSourceHealth(ctx.sourceId)
+                val hideDetail = ctx.sourceScope == "PUBLIC" && !principal.isAdmin
+                val safeError = when (result.status) {
+                    UpdateCheckStatus.ERROR -> if (hideDetail) "Update check failed" else result.errorMessage?.take(200)
+                    UpdateCheckStatus.SKIPPED_CIRCUIT_OPEN -> "Source circuit breaker open"
+                    else -> null
+                }
+
+                when (result.status) {
+                    UpdateCheckStatus.UPDATED -> updatedCount++
+                    UpdateCheckStatus.SKIPPED_CIRCUIT_OPEN -> skippedCount++
+                    UpdateCheckStatus.ERROR -> failedCount++
+                    UpdateCheckStatus.UNCHANGED -> Unit
+                }
+
+                dbQuery(db) {
+                    val resultCount = result.chapterCount
+                    if (ctx.isSharedPublicBook) {
+                        // Never write per-user cookie-driven lastCheckError onto shared PUBLIC BooksTable rows!
+                        if (result.status == UpdateCheckStatus.UPDATED || result.status == UpdateCheckStatus.UNCHANGED) {
+                            val currentBook = BooksTable.selectAll()
+                                .where { BooksTable.id eq ctx.bookId }
+                                .firstOrNull()
+                            val dbPrevCount = currentBook?.get(BooksTable.latestChapterCount)
+                            val canUpdateSharedMeta = resultCount == null || dbPrevCount == null || resultCount >= dbPrevCount
+                            if (canUpdateSharedMeta) {
+                                BooksTable.update({ BooksTable.id eq ctx.bookId }) {
+                                    it[lastCheckedAt] = now
+                                    result.latestTitle?.trim()?.takeIf { t -> t.isNotEmpty() }?.let { t ->
+                                        it[latestChapter] = t.take(255)
+                                    }
+                                    if (resultCount != null) {
+                                        it[latestChapterCount] = resultCount
+                                    }
+                                    it[updatedAt] = now
+                                }
+                            }
+                            if (dbPrevCount != null && resultCount != null && resultCount > dbPrevCount) {
+                                BookshelfItemsTable.update({
+                                    (BookshelfItemsTable.bookId eq ctx.bookId) and (
+                                        BookshelfItemsTable.lastSeenChapterCount.isNull() or
+                                            (BookshelfItemsTable.lastSeenChapterCount less resultCount)
+                                        )
+                                }) {
+                                    it[hasUpdate] = true
+                                }
+                            } else if (result.status == UpdateCheckStatus.UPDATED && resultCount != null) {
+                                BookshelfItemsTable.update({
+                                    (BookshelfItemsTable.bookId eq ctx.bookId) and (
+                                        BookshelfItemsTable.lastSeenChapterCount.isNull() or
+                                            (BookshelfItemsTable.lastSeenChapterCount lessEq resultCount)
+                                        )
+                                }) {
+                                    it[hasUpdate] = true
+                                }
+                            }
+                        }
+                    } else {
+                        BooksTable.update({ BooksTable.id eq ctx.bookId }) {
+                            it[lastCheckedAt] = now
+                            it[lastCheckError] = safeError
+                            if (result.status == UpdateCheckStatus.UPDATED || result.status == UpdateCheckStatus.UNCHANGED) {
+                                result.latestTitle?.trim()?.takeIf { t -> t.isNotEmpty() }?.let { t ->
+                                    it[latestChapter] = t.take(255)
+                                }
+                                if (resultCount != null) {
+                                    it[latestChapterCount] = resultCount
+                                }
+                                it[updatedAt] = now
+                            }
+                        }
+                    }
+
+                    if (result.status == UpdateCheckStatus.UPDATED || result.status == UpdateCheckStatus.UNCHANGED) {
+                        val shouldAdvanceSeen = resultCount != null &&
+                            (ctx.previousShelfSeenCount == null || resultCount >= ctx.previousShelfSeenCount)
+                        if (result.status == UpdateCheckStatus.UPDATED || shouldAdvanceSeen) {
+                            BookshelfItemsTable.update({
+                                (BookshelfItemsTable.userId eq principal.userId) and
+                                    (BookshelfItemsTable.bookId eq ctx.bookId)
+                            }) {
+                                if (result.status == UpdateCheckStatus.UPDATED) {
+                                    it[hasUpdate] = true
+                                }
+                                if (shouldAdvanceSeen) {
+                                    it[lastSeenChapterCount] = resultCount
+                                }
+                            }
+                        }
+                    }
+                }
+
+                finalItems.add(
+                    CheckUpdateItemDto(
+                        bookId = ctx.bookId,
+                        status = result.status.name,
+                        latestChapter = result.latestTitle,
+                        chapterCount = result.chapterCount,
+                        error = safeError,
+                    ),
+                )
+            }
+
             CheckUpdatesResponse(
                 checked = results.size + earlyItems.size,
                 updated = updatedCount,
                 skipped = skippedCount,
                 failed = failedCount,
                 items = finalItems,
-            ),
-        )
+            )
+        }
+
+        call.respond(response)
     }
 }
 
@@ -1332,20 +1679,49 @@ private fun authorizeSubscriptionRow(row: ResultRow, principal: AuthPrincipal) {
     }
 }
 
-private fun subscriptionRowToDto(row: ResultRow): SubscriptionDto = SubscriptionDto(
-    id = row[SourceSubscriptionsTable.id],
-    scope = row[SourceSubscriptionsTable.scope],
-    ownerId = row[SourceSubscriptionsTable.ownerId],
-    name = row[SourceSubscriptionsTable.name],
-    subscriptionUrl = row[SourceSubscriptionsTable.subscriptionUrl],
-    enabled = row[SourceSubscriptionsTable.enabled],
-    syncIntervalMinutes = row[SourceSubscriptionsTable.syncIntervalMinutes],
-    lastSyncedAt = row[SourceSubscriptionsTable.lastSyncedAt],
-    lastStatus = row[SourceSubscriptionsTable.lastStatus],
-    lastError = row[SourceSubscriptionsTable.lastError],
-    lastAddedCount = row[SourceSubscriptionsTable.lastAddedCount],
-    lastUpdatedCount = row[SourceSubscriptionsTable.lastUpdatedCount],
-)
+private suspend fun <T> withSearchSlot(
+    services: AppServices,
+    userId: Long,
+    call: ApplicationCall,
+    block: suspend () -> T,
+): T {
+    if (!services.tryAcquireSearchSlot(userId)) {
+        call.response.header(HttpHeaders.RetryAfter, "2")
+        throw AuthException(
+            429,
+            "Too many concurrent outbound requests; please wait for an active request to finish",
+        )
+    }
+    try {
+        return block()
+    } finally {
+        services.releaseSearchSlot(userId)
+    }
+}
+
+private fun subscriptionRowToDto(row: ResultRow, isAdmin: Boolean): SubscriptionDto {
+    val scope = row[SourceSubscriptionsTable.scope]
+    val rawError = row[SourceSubscriptionsTable.lastError]
+    val maskedError = if (scope == "PUBLIC" && !isAdmin && rawError != null) {
+        SUBSCRIPTION_GENERIC_ERROR
+    } else {
+        rawError
+    }
+    return SubscriptionDto(
+        id = row[SourceSubscriptionsTable.id],
+        scope = scope,
+        ownerId = row[SourceSubscriptionsTable.ownerId],
+        name = row[SourceSubscriptionsTable.name],
+        subscriptionUrl = row[SourceSubscriptionsTable.subscriptionUrl],
+        enabled = row[SourceSubscriptionsTable.enabled],
+        syncIntervalMinutes = row[SourceSubscriptionsTable.syncIntervalMinutes],
+        lastSyncedAt = row[SourceSubscriptionsTable.lastSyncedAt],
+        lastStatus = row[SourceSubscriptionsTable.lastStatus],
+        lastError = maskedError,
+        lastAddedCount = row[SourceSubscriptionsTable.lastAddedCount],
+        lastUpdatedCount = row[SourceSubscriptionsTable.lastUpdatedCount],
+    )
+}
 
 private fun toSourceStateSummary(sourceId: Long, state: UserSourceState?): SourceStateSummaryDto {
     if (state == null) {
@@ -1415,9 +1791,8 @@ private fun extractVariableKeys(rawVarsJson: String?): List<String> {
     return obj.keys.sorted()
 }
 
-private fun resolveTemplateUrlForValidation(rawUrl: String, sourceBaseUrl: String, page: Int): String {
-    val trimmed = rawUrl.trim().substringBefore(',')
-    val substituted = trimmed.replace("{{page}}", page.toString())
+private fun resolvePlainUrl(rawUrl: String, sourceBaseUrl: String, page: Int): String {
+    val substituted = rawUrl.trim().replace("{{page}}", page.toString())
     val hasScheme = Regex("^[A-Za-z][A-Za-z0-9+.-]*:").containsMatchIn(substituted)
     return if (hasScheme) {
         substituted
@@ -1430,9 +1805,41 @@ private fun resolveTemplateUrlForValidation(rawUrl: String, sourceBaseUrl: Strin
     }
 }
 
-private fun validateRelativeOrAbsoluteHttpSyntax(rawUrl: String, sourceBaseUrl: String, page: Int) {
-    val resolved = resolveTemplateUrlForValidation(rawUrl, sourceBaseUrl, page)
-    validateSourceUrlSyntax(resolved)
+private fun validateDebugUrlStrict(
+    rawUrl: String,
+    sourceBaseUrl: String,
+    page: Int,
+    stage: String,
+    allowPrivateHosts: Boolean,
+    allowedExploreTemplates: Set<String> = emptySet(),
+) {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty() || trimmed.length > 2_048) {
+        throw AuthException(400, "url must be 1..2048 characters")
+    }
+    if (trimmed.any { it.code in 0..0x1F || it.code == 0x7F }) {
+        throw AuthException(400, "url contains invalid control characters")
+    }
+    if (stage == "EXPLORE" && trimmed in allowedExploreTemplates) {
+        val parsed = UrlTemplateBuilder.parse(trimmed)
+        val candidateUrl = resolvePlainUrl(parsed.urlTemplate, sourceBaseUrl, page)
+        SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = allowPrivateHosts)
+        return
+    }
+    if (trimmed.contains("@js:", ignoreCase = true) || trimmed.contains("<js>", ignoreCase = true)) {
+        throw AuthException(400, "Inline JS expressions are not allowed in debug url")
+    }
+    val parsed = UrlTemplateBuilder.parse(trimmed)
+    if (parsed.urlTemplate != trimmed || commaOptionRegex.containsMatchIn(trimmed)) {
+        throw AuthException(400, "URL option overrides are not allowed in debug url")
+    }
+    if (trimmed.contains("{{")) {
+        if (stage != "EXPLORE" || trimmed.replace("{{page}}", "").contains("{{")) {
+            throw AuthException(400, "Template expressions are not allowed in debug url")
+        }
+    }
+    val candidateUrl = resolvePlainUrl(trimmed, sourceBaseUrl, page)
+    SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = allowPrivateHosts)
 }
 
 private fun sha256Hex(text: String): String =

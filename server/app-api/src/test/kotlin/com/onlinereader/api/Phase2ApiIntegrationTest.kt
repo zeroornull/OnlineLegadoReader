@@ -884,7 +884,7 @@ class Phase2ApiIntegrationTest {
             val src1Json = """
                 {
                   "bookSourceName": "Primary Source",
-                  "bookSourceUrl": "$baseUrl",
+                  "bookSourceUrl": "$baseUrl/s1",
                   "searchUrl": "$baseUrl/s1/search?q={{key}}",
                   "ruleSearch": {"bookList":"$.books[*]","name":"$.name","author":"$.author","bookUrl":"$.bookUrl","lastChapter":"$.latestChapter"},
                   "ruleToc": {"chapterList":".toc li a","chapterName":"text","chapterUrl":"href"}
@@ -893,7 +893,7 @@ class Phase2ApiIntegrationTest {
             val src2Json = """
                 {
                   "bookSourceName": "Mirror Source",
-                  "bookSourceUrl": "$baseUrl",
+                  "bookSourceUrl": "$baseUrl/s2",
                   "searchUrl": "$baseUrl/s2/search?q={{key}}",
                   "ruleSearch": {"bookList":"$.books[*]","name":"$.name","author":"$.author","bookUrl":"$.bookUrl","lastChapter":"$.latestChapter"},
                   "ruleToc": {"chapterList":".toc li a","chapterName":"text","chapterUrl":"href"}
@@ -933,15 +933,15 @@ class Phase2ApiIntegrationTest {
                     client.post("/api/sources") {
                         header(HttpHeaders.Authorization, "Bearer ${admin.token}")
                         contentType(ContentType.Application.Json)
-                        setBody(json.encodeToString(CreateSourceRequest("PUBLIC", baseUrl, "Primary Source", rawJson = src1Json)))
-                    }.bodyAsText(),
+                        setBody(json.encodeToString(CreateSourceRequest("PUBLIC", "$baseUrl/s1", "Primary Source", rawJson = src1Json)))
+                    }.also { assertEquals(HttpStatusCode.Created, it.status) }.bodyAsText(),
                 )
                 val s2 = json.decodeFromString<BookSourceDto>(
                     client.post("/api/sources") {
                         header(HttpHeaders.Authorization, "Bearer ${admin.token}")
                         contentType(ContentType.Application.Json)
-                        setBody(json.encodeToString(CreateSourceRequest("PUBLIC", baseUrl, "Mirror Source", rawJson = src2Json)))
-                    }.bodyAsText(),
+                        setBody(json.encodeToString(CreateSourceRequest("PUBLIC", "$baseUrl/s2", "Mirror Source", rawJson = src2Json)))
+                    }.also { assertEquals(HttpStatusCode.Created, it.status) }.bodyAsText(),
                 )
 
                 // Both users add the same shared PUBLIC book from s1

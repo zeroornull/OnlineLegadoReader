@@ -320,16 +320,22 @@ fun Route.registerApiRoutes(services: AppServices) {
                 )
                 services.chapterCache.putToc(toc)
 
-                // Refresh authoritative metadata from source (always overwrite name/author for PUBLIC books, M-8).
+                // Refresh authoritative metadata from source (always overwrite all metadata for PUBLIC books).
                 if (info != null) {
                     val isPublic = ctx.cacheScope == CacheScope.PUBLIC
                     dbQuery(db) {
                         BooksTable.update({ BooksTable.id eq ctx.bookId }) {
                             if (isPublic && info.name.isNotBlank()) it[name] = info.name.trim().take(255)
                             if (isPublic && info.author.isNotBlank()) it[author] = info.author.trim().take(255)
-                            if (info.intro.isNotBlank()) it[intro] = info.intro.take(4_000)
-                            if (safeCover != null) it[coverUrl] = safeCover
-                            if (!info.lastChapter.isNullOrBlank()) it[latestChapter] = info.lastChapter!!.take(255)
+                            if (isPublic) {
+                                it[intro] = info.intro.takeIf { s -> s.isNotBlank() }?.take(4_000)
+                                it[coverUrl] = safeCover
+                                it[latestChapter] = info.lastChapter?.takeIf { s -> s.isNotBlank() }?.take(255)
+                            } else {
+                                if (info.intro.isNotBlank()) it[intro] = info.intro.take(4_000)
+                                if (safeCover != null) it[coverUrl] = safeCover
+                                if (!info.lastChapter.isNullOrBlank()) it[latestChapter] = info.lastChapter!!.take(255)
+                            }
                             it[updatedAt] = System.currentTimeMillis()
                         }
                     }
@@ -598,18 +604,36 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val ownerId = if (scope == "PUBLIC") null else principal.userId
                 val cleanGroup = req.groupName?.trim()?.takeIf { it.isNotEmpty() }
 
-                val id = dbQuery(db) {
-                    BookSourcesTable.insert {
-                        it[BookSourcesTable.scope] = scope
-                        it[BookSourcesTable.ownerId] = ownerId
-                        it[BookSourcesTable.sourceUrl] = trimmedUrl
-                        it[BookSourcesTable.name] = trimmedName
-                        it[BookSourcesTable.groupName] = cleanGroup
-                        it[BookSourcesTable.rawJson] = req.rawJson
-                        it[BookSourcesTable.sourceHash] = hash
-                        it[BookSourcesTable.enabled] = req.enabled
-                        it[BookSourcesTable.updatedAt] = now
-                    }[BookSourcesTable.id]
+                val id = try {
+                    dbQuery(db) {
+                        if (scope == "PRIVATE") {
+                            val privateCount = BookSourcesTable.selectAll()
+                                .where {
+                                    (BookSourcesTable.scope eq "PRIVATE") and
+                                        (BookSourcesTable.ownerId eq principal.userId)
+                                }
+                                .count()
+                            if (privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
+                                throw AuthException(400, "Maximum of $MAX_PRIVATE_SOURCES_PER_USER PRIVATE sources reached")
+                            }
+                        }
+                        BookSourcesTable.insert {
+                            it[BookSourcesTable.scope] = scope
+                            it[BookSourcesTable.ownerId] = ownerId
+                            it[BookSourcesTable.sourceUrl] = trimmedUrl
+                            it[BookSourcesTable.name] = trimmedName
+                            it[BookSourcesTable.groupName] = cleanGroup
+                            it[BookSourcesTable.rawJson] = req.rawJson
+                            it[BookSourcesTable.sourceHash] = hash
+                            it[BookSourcesTable.enabled] = req.enabled
+                            it[BookSourcesTable.updatedAt] = now
+                        }[BookSourcesTable.id]
+                    }
+                } catch (e: Exception) {
+                    if (isUniqueConstraintViolation(e)) {
+                        throw AuthException(409, "Book source with this sourceUrl already exists in the selected scope")
+                    }
+                    throw e
                 }
 
                 call.respond(
@@ -674,6 +698,10 @@ fun Route.registerApiRoutes(services: AppServices) {
                         }
                         .mapTo(mutableSetOf()) { it[BookSourcesTable.sourceUrl] }
                 }
+                var privateCount = if (scope == "PRIVATE") existingUrls.size.toLong() else 0L
+                if (scope == "PRIVATE" && privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
+                    throw AuthException(400, "Maximum of $MAX_PRIVATE_SOURCES_PER_USER PRIVATE sources reached")
+                }
 
                 val importedDtos = mutableListOf<BookSourceDto>()
                 var skipped = 0
@@ -704,21 +732,36 @@ fun Route.registerApiRoutes(services: AppServices) {
                         skipped++
                         continue
                     }
+                    if (scope == "PRIVATE" && privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
+                        skipped++
+                        continue
+                    }
 
                     val cleanGroup = parsed.bookSourceGroup?.trim()?.takeIf { it.isNotEmpty() }
                     val hash = parsed.computeHash()
-                    val id = dbQuery(db) {
-                        BookSourcesTable.insert {
-                            it[BookSourcesTable.scope] = scope
-                            it[BookSourcesTable.ownerId] = ownerId
-                            it[BookSourcesTable.sourceUrl] = sourceUrl
-                            it[BookSourcesTable.name] = name
-                            it[BookSourcesTable.groupName] = cleanGroup
-                            it[BookSourcesTable.rawJson] = elementJson
-                            it[BookSourcesTable.sourceHash] = hash
-                            it[BookSourcesTable.enabled] = parsed.enabled
-                            it[BookSourcesTable.updatedAt] = now
-                        }[BookSourcesTable.id]
+                    val id = try {
+                        dbQuery(db) {
+                            BookSourcesTable.insert {
+                                it[BookSourcesTable.scope] = scope
+                                it[BookSourcesTable.ownerId] = ownerId
+                                it[BookSourcesTable.sourceUrl] = sourceUrl
+                                it[BookSourcesTable.name] = name
+                                it[BookSourcesTable.groupName] = cleanGroup
+                                it[BookSourcesTable.rawJson] = elementJson
+                                it[BookSourcesTable.sourceHash] = hash
+                                it[BookSourcesTable.enabled] = parsed.enabled
+                                it[BookSourcesTable.updatedAt] = now
+                            }[BookSourcesTable.id]
+                        }
+                    } catch (e: Exception) {
+                        if (isUniqueConstraintViolation(e)) {
+                            skipped++
+                            continue
+                        }
+                        throw e
+                    }
+                    if (scope == "PRIVATE") {
+                        privateCount++
                     }
 
                     importedDtos.add(
@@ -817,98 +860,105 @@ fun Route.registerApiRoutes(services: AppServices) {
                     null
                 }
 
-                val (updatedRow, shouldResetHealth) = dbQuery(db) {
-                    val existing = BookSourcesTable.selectAll()
-                        .where { BookSourcesTable.id eq id }
-                        .firstOrNull() ?: return@dbQuery null to false
+                val (updatedRow, shouldResetHealth) = try {
+                    dbQuery(db) {
+                        val existing = BookSourcesTable.selectAll()
+                            .where { BookSourcesTable.id eq id }
+                            .firstOrNull() ?: return@dbQuery null to false
 
-                    val currentScope = existing[BookSourcesTable.scope]
-                    val currentOwner = existing[BookSourcesTable.ownerId]
-                    if (currentScope == "PUBLIC" && !principal.isAdmin) {
-                        throw AuthException(403, "Admin role required to modify PUBLIC sources")
-                    }
-                    if (currentScope == "PRIVATE" && currentOwner != principal.userId) {
-                        throw AuthException(403, "Cannot modify another user's PRIVATE source")
-                    }
-
-                    val nextScope = if (patchObj.containsKey("scope")) {
-                        val candidate = (patchObj["scope"] as? JsonPrimitive)?.contentOrNull?.uppercase()
-                            ?: throw AuthException(400, "Invalid scope value")
-                        if (candidate !in setOf("PUBLIC", "PRIVATE")) {
-                            throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
+                        val currentScope = existing[BookSourcesTable.scope]
+                        val currentOwner = existing[BookSourcesTable.ownerId]
+                        if (currentScope == "PUBLIC" && !principal.isAdmin) {
+                            throw AuthException(403, "Admin role required to modify PUBLIC sources")
                         }
-                        if (candidate == "PUBLIC" && !principal.isAdmin) {
-                            throw AuthException(403, "Only admins can move sources to PUBLIC scope")
+                        if (currentScope == "PRIVATE" && currentOwner != principal.userId) {
+                            throw AuthException(403, "Cannot modify another user's PRIVATE source")
                         }
-                        candidate
-                    } else {
-                        currentScope
-                    }
-                    val nextOwnerId = if (nextScope == "PUBLIC") null else (currentOwner ?: principal.userId)
 
-                    val nextName = if (patchObj.containsKey("name")) {
-                        (patchObj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: throw AuthException(400, "Source name must not be blank")
-                    } else {
-                        existing[BookSourcesTable.name]
-                    }
-
-                    val nextUrl = if (patchObj.containsKey("sourceUrl")) {
-                        val u = (patchObj["sourceUrl"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                            ?: throw AuthException(400, "sourceUrl must not be blank")
-                        validateSourceUrlSyntax(u)
-                        u
-                    } else {
-                        existing[BookSourcesTable.sourceUrl]
-                    }
-
-                    val nextGroup = if (patchObj.containsKey("groupName")) {
-                        val elem = patchObj["groupName"]
-                        if (elem is JsonNull) null
-                        else (elem as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                    } else {
-                        existing[BookSourcesTable.groupName]
-                    }
-
-                    val nextRawJson = patchedRawJsonParsed?.first ?: existing[BookSourcesTable.rawJson]
-
-                    val nextEnabled = if (patchObj.containsKey("enabled")) {
-                        (patchObj["enabled"] as? JsonPrimitive)?.booleanOrNull
-                            ?: throw AuthException(400, "Invalid enabled boolean value")
-                    } else {
-                        existing[BookSourcesTable.enabled]
-                    }
-
-                    val definitionChanged = nextRawJson != existing[BookSourcesTable.rawJson] ||
-                        nextUrl != existing[BookSourcesTable.sourceUrl]
-                    val reEnabled = nextEnabled && !existing[BookSourcesTable.enabled]
-                    val nextHash = if (definitionChanged) {
-                        patchedRawJsonParsed?.second?.computeHash() ?: computeSourceHash(nextRawJson)
-                    } else {
-                        existing[BookSourcesTable.sourceHash]
-                    }
-                    val now = System.currentTimeMillis()
-
-                    BookSourcesTable.update({ BookSourcesTable.id eq id }) {
-                        it[scope] = nextScope
-                        it[ownerId] = nextOwnerId
-                        it[name] = nextName
-                        it[sourceUrl] = nextUrl
-                        it[groupName] = nextGroup
-                        it[rawJson] = nextRawJson
-                        it[sourceHash] = nextHash
-                        it[enabled] = nextEnabled
-                        if (definitionChanged || reEnabled) {
-                            it[healthScore] = 100.0
-                            it[failStreak] = 0
+                        val nextScope = if (patchObj.containsKey("scope")) {
+                            val candidate = (patchObj["scope"] as? JsonPrimitive)?.contentOrNull?.uppercase()
+                                ?: throw AuthException(400, "Invalid scope value")
+                            if (candidate !in setOf("PUBLIC", "PRIVATE")) {
+                                throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
+                            }
+                            if (candidate == "PUBLIC" && !principal.isAdmin) {
+                                throw AuthException(403, "Only admins can move sources to PUBLIC scope")
+                            }
+                            candidate
+                        } else {
+                            currentScope
                         }
-                        it[updatedAt] = now
-                    }
+                        val nextOwnerId = if (nextScope == "PUBLIC") null else (currentOwner ?: principal.userId)
 
-                    val refreshed = BookSourcesTable.selectAll()
-                        .where { BookSourcesTable.id eq id }
-                        .first()
-                    refreshed to (definitionChanged || reEnabled)
+                        val nextName = if (patchObj.containsKey("name")) {
+                            (patchObj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: throw AuthException(400, "Source name must not be blank")
+                        } else {
+                            existing[BookSourcesTable.name]
+                        }
+
+                        val nextUrl = if (patchObj.containsKey("sourceUrl")) {
+                            val u = (patchObj["sourceUrl"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: throw AuthException(400, "sourceUrl must not be blank")
+                            validateSourceUrlSyntax(u)
+                            u
+                        } else {
+                            existing[BookSourcesTable.sourceUrl]
+                        }
+
+                        val nextGroup = if (patchObj.containsKey("groupName")) {
+                            val elem = patchObj["groupName"]
+                            if (elem is JsonNull) null
+                            else (elem as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        } else {
+                            existing[BookSourcesTable.groupName]
+                        }
+
+                        val nextRawJson = patchedRawJsonParsed?.first ?: existing[BookSourcesTable.rawJson]
+
+                        val nextEnabled = if (patchObj.containsKey("enabled")) {
+                            (patchObj["enabled"] as? JsonPrimitive)?.booleanOrNull
+                                ?: throw AuthException(400, "Invalid enabled boolean value")
+                        } else {
+                            existing[BookSourcesTable.enabled]
+                        }
+
+                        val definitionChanged = nextRawJson != existing[BookSourcesTable.rawJson] ||
+                            nextUrl != existing[BookSourcesTable.sourceUrl]
+                        val reEnabled = nextEnabled && !existing[BookSourcesTable.enabled]
+                        val nextHash = if (definitionChanged) {
+                            patchedRawJsonParsed?.second?.computeHash() ?: computeSourceHash(nextRawJson)
+                        } else {
+                            existing[BookSourcesTable.sourceHash]
+                        }
+                        val now = System.currentTimeMillis()
+
+                        BookSourcesTable.update({ BookSourcesTable.id eq id }) {
+                            it[scope] = nextScope
+                            it[ownerId] = nextOwnerId
+                            it[name] = nextName
+                            it[sourceUrl] = nextUrl
+                            it[groupName] = nextGroup
+                            it[rawJson] = nextRawJson
+                            it[sourceHash] = nextHash
+                            it[enabled] = nextEnabled
+                            if (definitionChanged || reEnabled) {
+                                it[healthScore] = 100.0
+                                it[failStreak] = 0
+                            }
+                            it[updatedAt] = now
+                        }
+
+                        val refreshed = BookSourcesTable.selectAll()
+                            .where { BookSourcesTable.id eq id }
+                            .first()
+                        refreshed to (definitionChanged || reEnabled)
+                    }
+                } catch (e: Exception) {
+                    if (isUniqueConstraintViolation(e)) {
+                        throw AuthException(409, "Book source with this sourceUrl already exists in the selected scope")
+                    }
+                    throw e
                 }
                 if (updatedRow == null) {
                     throw AuthException(404, "Source not found")
@@ -1299,7 +1349,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                         if (existingBook != null) {
                             existingBook
                         } else {
-                            val safeCover = sanitizeHttpUrlOrNull(req.coverUrl)
+                            // Avoid poisoning shared PUBLIC book rows with unverified caller-supplied coverUrl/intro.
+                            val safeCover = if (bookOwnerId == null) null else sanitizeHttpUrlOrNull(req.coverUrl)
+                            val safeIntro = if (bookOwnerId == null) null else req.intro?.take(4_000)
                             val insertedId = BooksTable.insert {
                                 it[type] = "ONLINE"
                                 it[ownerId] = bookOwnerId
@@ -1308,7 +1360,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                                 it[BooksTable.name] = name.take(255)
                                 it[author] = req.author.trim().take(255)
                                 it[coverUrl] = safeCover
-                                it[intro] = req.intro?.take(4_000)
+                                it[intro] = safeIntro
                                 it[latestChapter] = req.latestChapter?.take(255)
                                 it[updatedAt] = now
                             }[BooksTable.id]
@@ -1332,6 +1384,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                             it[bookId] = targetBookId
                             it[BookshelfItemsTable.groupName] = groupName
                             it[lastReadAt] = now
+                            it[lastSeenChapterCount] = bookRow[BooksTable.latestChapterCount]
+                            it[hasUpdate] = false
                         }
                         BookshelfItemsTable.selectAll()
                             .where {
@@ -1485,6 +1539,15 @@ fun Route.registerApiRoutes(services: AppServices) {
                     "ONLINE" -> {
                         val ctx = resolveOnlineBookContext(row, principal)
                         val toc = loadOrFetchOnlineToc(ctx, principal)
+                        dbQuery(db) {
+                            BookshelfItemsTable.update({
+                                (BookshelfItemsTable.userId eq principal.userId) and
+                                    (BookshelfItemsTable.bookId eq ctx.bookId)
+                            }) {
+                                it[lastSeenChapterCount] = toc.chapters.size
+                                it[hasUpdate] = false
+                            }
+                        }
                         val exposeUrl = ctx.cacheScope == CacheScope.PRIVATE || principal.isAdmin
                         call.respond(
                             toc.chapters.map { entry ->
@@ -2219,7 +2282,34 @@ private fun extractBearerToken(header: String?): String? {
     return token
 }
 
-private suspend fun ApplicationCall.receiveTextBounded(maxBytes: Long): String {
+internal const val MAX_PRIVATE_SOURCES_PER_USER: Long = 500L
+
+internal fun isUniqueConstraintViolation(error: Throwable): Boolean {
+    var cur: Throwable? = error
+    while (cur != null) {
+        if (cur is java.sql.SQLException) {
+            if (cur.sqlState == "23505") return true
+            if (cur.errorCode == 19) {
+                val msg = cur.message.orEmpty()
+                if (msg.contains("UNIQUE constraint failed", ignoreCase = true) ||
+                    msg.contains("PRIMARY KEY constraint failed", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+        }
+        val msg = cur.message.orEmpty()
+        if (msg.contains("UNIQUE constraint failed", ignoreCase = true) ||
+            msg.contains("duplicate key value violates unique constraint", ignoreCase = true)
+        ) {
+            return true
+        }
+        cur = cur.cause
+    }
+    return false
+}
+
+internal suspend fun ApplicationCall.receiveTextBounded(maxBytes: Long): String {
     val channel = receiveChannel()
     val out = ByteArrayOutputStream()
     val buffer = ByteArray(8_192)
