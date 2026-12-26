@@ -68,9 +68,6 @@ function validateAndSelect(file: File | null) {
     return
   }
   selectedFile.value = file
-  if (!title.value.trim()) {
-    title.value = file.name.replace(/\.(txt|epub)$/i, '')
-  }
 }
 
 function onFileChange(ev: Event) {
@@ -194,7 +191,7 @@ onBeforeUnmount(() => {
       <form class="row" @submit.prevent="upload">
         <input
           v-model="title"
-          placeholder="自定义书名（可选）"
+          placeholder="自定义书名（可选，留空自动解析）"
           :disabled="uploading"
           style="flex: 1; min-width: 200px"
         />

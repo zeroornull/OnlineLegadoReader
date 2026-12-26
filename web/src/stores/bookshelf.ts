@@ -197,8 +197,9 @@ export const useBookshelfStore = defineStore('bookshelf', () => {
     try {
       const result = await api.checkBookshelfUpdates()
       await load(true)
+      const skippedText = result.skipped ? `，跳过 ${result.skipped} 本` : ''
       const failedText = result.failed ? `，失败 ${result.failed} 本` : ''
-      notice.value = `更新检查完成：已检查 ${result.checked} 本，发现更新 ${result.updated} 本${failedText}`
+      notice.value = `更新检查完成：已检查 ${result.checked} 本，发现更新 ${result.updated} 本${skippedText}${failedText}`
       return result
     } catch (e) {
       if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {

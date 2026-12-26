@@ -59,16 +59,22 @@ async function addSubscription() {
   notice.value = ''
   try {
     const scope: SourceScope = newScope.value === 'PUBLIC' && !auth.isAdmin ? 'PRIVATE' : newScope.value
+    let fallbackName = '书源订阅'
+    try {
+      fallbackName = new URL(url).hostname || fallbackName
+    } catch {
+      // keep default
+    }
     const created = await api.createSubscription({
-      name: newName.value.trim() || undefined,
-      url,
+      name: newName.value.trim() || fallbackName,
+      subscriptionUrl: url,
       scope,
       enabled: true,
     })
     subscriptions.value = [created, ...subscriptions.value]
     newName.value = ''
     newUrl.value = ''
-    notice.value = `已添加书源订阅「${created.name || created.url}」`
+    notice.value = `已添加书源订阅「${created.name || created.subscriptionUrl}」`
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
       unavailable.value = '后端尚未启用书源订阅创建接口（POST /api/subscriptions）。'
@@ -103,7 +109,7 @@ async function syncNow(sub: SourceSubscriptionDto) {
   try {
     const res = await api.syncSubscription(sub.id)
     lastSyncMap.value = { ...lastSyncMap.value, [sub.id]: res }
-    notice.value = `订阅「${sub.name || sub.url}」同步完成：新增 ${res.added}，更新 ${res.updated}，未变 ${res.unchanged}，待移除候选 ${res.removedCandidates}，无效 ${res.invalidCount}`
+    notice.value = `订阅「${sub.name || sub.subscriptionUrl}」同步完成：新增 ${res.added}，更新 ${res.updated}，未变 ${res.unchanged}，待移除候选 ${res.removedCandidates}，无效 ${res.invalidCount}`
     await Promise.all([loadSubscriptions(), sourcesStore.load(true)])
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
@@ -122,7 +128,7 @@ async function removeSubscription(sub: SourceSubscriptionDto) {
   try {
     await api.deleteSubscription(sub.id)
     subscriptions.value = subscriptions.value.filter((s) => s.id !== sub.id)
-    notice.value = `已删除订阅「${sub.name || sub.url}」`
+    notice.value = `已删除订阅「${sub.name || sub.subscriptionUrl}」`
   } catch (e) {
     error.value = e instanceof Error ? e.message : '删除订阅失败'
   }
@@ -189,11 +195,11 @@ onMounted(() => {
               {{ sub.scope }}
             </span>
             <span v-if="!sub.enabled" class="badge badge-warn">已停用</span>
-            <span v-if="sub.sourceCount !== null && sub.sourceCount !== undefined" class="badge">
-              {{ sub.sourceCount }} 源
+            <span v-if="sub.lastAddedCount || sub.lastUpdatedCount" class="badge">
+              上次 +{{ sub.lastAddedCount ?? 0 }} / ~{{ sub.lastUpdatedCount ?? 0 }}
             </span>
           </div>
-          <div class="muted ellipsis" style="font-size: 0.84rem">{{ sub.url }}</div>
+          <div class="muted ellipsis" style="font-size: 0.84rem">{{ sub.subscriptionUrl }}</div>
           <div class="muted" style="font-size: 0.78rem">
             最近同步：{{ sub.lastSyncedAt ? formatDateTime(sub.lastSyncedAt) : '从未同步' }}
             <template v-if="sub.lastStatus"> · {{ sub.lastStatus }}</template>

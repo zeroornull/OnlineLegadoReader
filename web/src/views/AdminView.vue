@@ -35,16 +35,23 @@ const diagLoading = ref(true)
 const diagError = ref('')
 const diagUnavailable = ref('')
 
-// API Keys
-const availableScopes = ['read', 'write', 'sources', 'admin'] as const
+// API Keys (matches server ALLOWED_API_KEY_SCOPES)
+const availableScopes = [
+  'read',
+  'search',
+  'bookshelf:read',
+  'bookshelf:write',
+  'books:read',
+  'sources:read',
+] as const
 const apiKeys = ref<ApiKeyDto[]>([])
 const keysLoading = ref(true)
 const keysError = ref('')
 const keysNotice = ref('')
 const keysUnavailable = ref('')
 const newKeyName = ref('')
-const newKeyScopes = ref<string[]>(['read'])
-const newKeyTtlHours = ref<number>(720)
+const newKeyScopes = ref<string[]>(['read', 'search', 'bookshelf:write'])
+const newKeyTtlDays = ref<number>(30)
 const creatingKey = ref(false)
 const revealedPlaintextKey = ref('')
 const copiedKey = ref(false)
@@ -117,7 +124,7 @@ async function createApiKey() {
     const res = await api.createApiKey({
       name,
       scopes: newKeyScopes.value,
-      ttlHours: newKeyTtlHours.value > 0 ? newKeyTtlHours.value : null,
+      ttlDays: newKeyTtlDays.value > 0 ? newKeyTtlDays.value : null,
     })
     apiKeys.value = [res.apiKey, ...apiKeys.value]
     revealedPlaintextKey.value = res.plaintextKey
@@ -157,7 +164,9 @@ async function revokeApiKey(keyItem: ApiKeyDto) {
   keysNotice.value = ''
   try {
     await api.revokeApiKey(keyItem.id)
-    apiKeys.value = apiKeys.value.filter((k) => k.id !== keyItem.id)
+    apiKeys.value = apiKeys.value.map((k) =>
+      k.id === keyItem.id ? { ...k, revoked: true } : k,
+    )
     keysNotice.value = `已吊销 API Key「${keyItem.name}」`
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
@@ -166,6 +175,20 @@ async function revokeApiKey(keyItem: ApiKeyDto) {
       keysError.value = e instanceof Error ? e.message : '吊销 API Key 失败'
     }
   }
+}
+
+function sourceLabelById(sourceId: string): string {
+  const numId = Number(sourceId)
+  const found = Number.isFinite(numId)
+    ? sourcesStore.items.find((s) => s.id === numId)
+    : undefined
+  return found ? found.name : `#${sourceId}`
+}
+
+function circuitBadgeClass(state: string): string {
+  if (state === 'CLOSED') return 'badge-public'
+  if (state === 'HALF_OPEN') return 'badge-warn'
+  return 'badge-danger'
 }
 
 function healthColor(score: number): string {
@@ -383,19 +406,25 @@ onMounted(() => {
           <div class="state-chip">
             <span class="muted" style="font-size: 0.78rem">L1 内存缓存命中率</span>
             <strong style="font-size: 1.25rem">
-              {{ formatHitRate(diagnostics.cache.l1HitRate, diagnostics.cache.l1Hits, diagnostics.cache.l1Misses) }}
+              {{ formatHitRate(undefined, diagnostics.cache.l1HitCount, diagnostics.cache.l1MissCount) }}
             </strong>
             <span class="muted" style="font-size: 0.76rem">
-              条目 {{ diagnostics.cache.l1Entries ?? 0 }} · 命中 {{ diagnostics.cache.l1Hits ?? 0 }} / 未中 {{ diagnostics.cache.l1Misses ?? 0 }}
+              命中 {{ diagnostics.cache.l1HitCount }} / 未中 {{ diagnostics.cache.l1MissCount }} · 驱逐 {{ diagnostics.cache.l1EvictionCount }}
+            </span>
+            <span class="muted" style="font-size: 0.74rem">
+              TOC L1：{{ formatHitRate(undefined, diagnostics.cache.tocL1HitCount, diagnostics.cache.tocL1MissCount) }}（{{ diagnostics.cache.tocL1HitCount }}/{{ diagnostics.cache.tocL1MissCount }}）
             </span>
           </div>
           <div class="state-chip">
             <span class="muted" style="font-size: 0.78rem">L2 落盘缓存命中率</span>
             <strong style="font-size: 1.25rem">
-              {{ formatHitRate(diagnostics.cache.l2HitRate, diagnostics.cache.l2Hits, diagnostics.cache.l2Misses) }}
+              {{ formatHitRate(undefined, diagnostics.cache.l2HitCount, diagnostics.cache.l2MissCount) }}
             </strong>
             <span class="muted" style="font-size: 0.76rem">
-              条目 {{ diagnostics.cache.l2Entries ?? 0 }} · 占用 {{ formatSize(diagnostics.cache.l2Bytes ?? 0) }}
+              条目 {{ diagnostics.cache.l2EntryCount }} · 占用 {{ formatSize(diagnostics.cache.l2TotalBytes) }}
+            </span>
+            <span class="muted" style="font-size: 0.74rem">
+              命中 {{ diagnostics.cache.l2HitCount }} / 未中 {{ diagnostics.cache.l2MissCount }}
             </span>
           </div>
           <div class="state-chip">
@@ -417,26 +446,26 @@ onMounted(() => {
             <thead>
               <tr>
                 <th>书源</th>
-                <th>范围</th>
-                <th>状态</th>
+                <th>熔断状态</th>
                 <th>健康度</th>
-                <th>平均延迟</th>
+                <th>成功 / 失败 / 超时</th>
+                <th>平均 / P95 延迟</th>
                 <th>连续失败</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="src in diagnostics.sources" :key="src.id">
-                <td>{{ src.name }}</td>
+              <tr v-for="src in diagnostics.sources" :key="src.sourceId">
+                <td>{{ sourceLabelById(src.sourceId) }}</td>
                 <td>
-                  <span class="badge" :class="src.scope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
-                    {{ src.scope }}
+                  <span class="badge" :class="circuitBadgeClass(src.circuitState)">
+                    {{ src.circuitState }}
                   </span>
                 </td>
-                <td>{{ src.enabled ? '启用' : '停用' }}</td>
                 <td :style="{ color: healthColor(src.healthScore), fontWeight: 600 }">
                   {{ src.healthScore.toFixed(0) }}
                 </td>
-                <td>{{ src.avgLatencyMs }} ms</td>
+                <td>{{ src.successCount }} / {{ src.failureCount }} / {{ src.timeoutCount }}</td>
+                <td>{{ Math.round(src.avgLatencyMs) }} / {{ src.p95LatencyMs }} ms</td>
                 <td>{{ src.failStreak }}</td>
               </tr>
             </tbody>
@@ -483,11 +512,11 @@ onMounted(() => {
             required
             style="flex: 1; min-width: 200px"
           />
-          <select v-model.number="newKeyTtlHours" aria-label="有效期">
-            <option :value="24">24 小时</option>
-            <option :value="168">7 天</option>
-            <option :value="720">30 天</option>
-            <option :value="2160">90 天</option>
+          <select v-model.number="newKeyTtlDays" aria-label="有效期">
+            <option :value="1">1 天</option>
+            <option :value="7">7 天</option>
+            <option :value="30">30 天</option>
+            <option :value="90">90 天</option>
             <option :value="0">永不过期</option>
           </select>
           <button type="submit" :disabled="creatingKey || !newKeyName.trim()">

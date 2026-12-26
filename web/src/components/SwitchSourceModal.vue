@@ -168,7 +168,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
                   健康 {{ cand.healthScore.toFixed(0) }}
                 </span>
                 <span v-if="cand.latencyMs !== null && cand.latencyMs !== undefined" class="muted" style="font-size: 0.78rem">
-                  {{ cand.latencyMs }} ms
+                  {{ Math.round(cand.latencyMs) }} ms
                 </span>
               </div>
               <div class="muted ellipsis" style="font-size: 0.82rem">

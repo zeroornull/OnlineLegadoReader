@@ -314,29 +314,30 @@ export interface ExploreCategoriesResponse {
 
 export interface SourceSubscriptionDto {
   id: number
-  name: string
-  url: string
   scope: SourceScope
   ownerId?: number | null
+  name: string
+  subscriptionUrl: string
   enabled: boolean
-  autoUpdate?: boolean
+  syncIntervalMinutes: number
   lastSyncedAt?: number | null
   lastStatus?: string | null
   lastError?: string | null
-  sourceCount?: number | null
-  updatedAt?: number | null
+  lastAddedCount?: number
+  lastUpdatedCount?: number
 }
 
 export interface CreateSubscriptionPayload {
-  name?: string
-  url: string
   scope?: SourceScope
+  name: string
+  subscriptionUrl: string
   enabled?: boolean
+  syncIntervalMinutes?: number
 }
 
 export interface UpdateSubscriptionPayload {
   name?: string
-  url?: string
+  subscriptionUrl?: string
   enabled?: boolean
 }
 
@@ -362,7 +363,7 @@ export interface ApiKeyDto {
 export interface CreateApiKeyPayload {
   name: string
   scopes: string[]
-  ttlHours?: number | null
+  ttlDays?: number | null
 }
 
 export interface CreateApiKeyResponse {
@@ -372,8 +373,10 @@ export interface CreateApiKeyResponse {
 
 export interface UserSourceStateDto {
   sourceId: number
+  configured?: boolean
   hasCookies: boolean
   hasLoginHeader: boolean
+  cookieKeys?: string[]
   variableKeys: string[]
   updatedAt?: number | null
 }
@@ -382,8 +385,6 @@ export interface UpdateUserSourceStatePayload {
   cookies?: string | null
   loginHeader?: string | null
   variables?: Record<string, string> | null
-  clearCookies?: boolean
-  clearLoginHeader?: boolean
 }
 
 export interface SwitchCandidateDto {
@@ -397,6 +398,7 @@ export interface SwitchCandidateDto {
   coverUrl?: string | null
   healthScore?: number | null
   latencyMs?: number | null
+  matchRank?: number | null
   chapterCount?: number | null
   matchScore?: number | null
 }
@@ -409,30 +411,46 @@ export interface SwitchSourcePayload {
   coverUrl?: string | null
 }
 
-export interface CheckUpdatesDetailDto {
+export interface CheckUpdateItemDto {
   bookId: number
-  name?: string
+  status: string
   latestChapter?: string | null
-  hasUpdate?: boolean
+  chapterCount?: number | null
+  error?: string | null
 }
 
 export interface CheckUpdatesResult {
   checked: number
   updated: number
+  skipped?: number
   failed?: number
-  details?: CheckUpdatesDetailDto[]
+  items?: CheckUpdateItemDto[]
 }
 
 export interface DiagnosticsCacheStats {
-  l1Hits?: number
-  l1Misses?: number
-  l1Entries?: number
-  l1HitRate?: number
-  l2Hits?: number
-  l2Misses?: number
-  l2Entries?: number
-  l2Bytes?: number
-  l2HitRate?: number
+  l1HitCount: number
+  l1MissCount: number
+  l1EvictionCount: number
+  l2HitCount: number
+  l2MissCount: number
+  l2EntryCount: number
+  l2TotalBytes: number
+  tocL1HitCount: number
+  tocL1MissCount: number
+}
+
+export interface SourceHealthDto {
+  sourceId: string
+  successCount: number
+  failureCount: number
+  failStreak: number
+  timeoutCount: number
+  avgLatencyMs: number
+  p50LatencyMs: number
+  p95LatencyMs: number
+  healthScore: number
+  circuitState: string
+  circuitOpenUntilMs: number
 }
 
 export interface DiagnosticsActiveEnv {
@@ -444,6 +462,6 @@ export interface DiagnosticsActiveEnv {
 
 export interface AdminDiagnosticsResponse {
   cache: DiagnosticsCacheStats
-  sources: BookSourceDto[]
+  sources: SourceHealthDto[]
   activeEnv: DiagnosticsActiveEnv
 }

@@ -165,7 +165,13 @@ function normalizeSwitchCandidate(raw: unknown): SwitchCandidateDto | null {
           : null,
     coverUrl: typeof obj.coverUrl === 'string' ? obj.coverUrl : null,
     healthScore: typeof obj.healthScore === 'number' ? obj.healthScore : null,
-    latencyMs: typeof obj.latencyMs === 'number' ? obj.latencyMs : null,
+    latencyMs:
+      typeof obj.latencyMs === 'number'
+        ? obj.latencyMs
+        : typeof obj.avgLatencyMs === 'number'
+          ? obj.avgLatencyMs
+          : null,
+    matchRank: typeof obj.matchRank === 'number' ? obj.matchRank : null,
     chapterCount: typeof obj.chapterCount === 'number' ? obj.chapterCount : null,
     matchScore: typeof obj.matchScore === 'number' ? obj.matchScore : null,
   }

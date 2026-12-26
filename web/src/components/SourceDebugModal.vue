@@ -125,7 +125,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
             <input
               v-if="needsUrl"
               v-model="url"
-              type="url"
+              type="text"
               :placeholder="stage === 'FULL' ? '目标 URL（可选，覆盖默认链）' : '目标 URL（发现/详情/目录/正文）'"
               style="flex: 1.2; min-width: 220px"
             />

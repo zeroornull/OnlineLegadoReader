@@ -90,19 +90,15 @@ async function saveState() {
   }
 
   const payload = {
-    cookies: cookiesInput.value.trim() || undefined,
-    loginHeader: loginHeaderInput.value.trim() || undefined,
+    cookies: clearCookies.value ? '' : (cookiesInput.value.trim() || undefined),
+    loginHeader: clearLoginHeader.value ? '' : (loginHeaderInput.value.trim() || undefined),
     variables: parsedVars,
-    clearCookies: clearCookies.value || undefined,
-    clearLoginHeader: clearLoginHeader.value || undefined,
   }
 
   if (
-    !payload.cookies &&
-    !payload.loginHeader &&
-    !payload.variables &&
-    !payload.clearCookies &&
-    !payload.clearLoginHeader
+    payload.cookies === undefined &&
+    payload.loginHeader === undefined &&
+    payload.variables === undefined
   ) {
     error.value = '请至少填写一项要更新的凭据或勾选清除项'
     return
@@ -214,6 +210,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
               <span class="badge" :class="stateMeta.hasCookies ? 'badge-public' : ''">
                 {{ stateMeta.hasCookies ? '已加密配置' : '未设置' }}
               </span>
+              <div v-if="stateMeta.cookieKeys && stateMeta.cookieKeys.length > 0" class="row" style="gap: 4px">
+                <code v-for="k in stateMeta.cookieKeys" :key="k" class="badge">{{ k }}</code>
+              </div>
             </div>
             <div class="state-chip">
               <span class="muted" style="font-size: 0.76rem">Login Header</span>
