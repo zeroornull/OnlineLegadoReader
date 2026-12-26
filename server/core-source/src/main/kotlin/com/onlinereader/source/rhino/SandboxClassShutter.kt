@@ -66,17 +66,23 @@ object SandboxClassShutter : ClassShutter {
         "java.util.Collections",
         "java.util.regex.Pattern",
         "java.util.regex.Matcher",
-    )
-
-    private val allowedPrefixes = listOf(
-        "com.onlinereader.source.bridge.",
+        "com.onlinereader.source.bridge.JavaBridge",
+        "com.onlinereader.source.bridge.SafeJavaBridge",
+        "com.onlinereader.source.bridge.SourceBridge",
+        "com.onlinereader.source.bridge.SafeSourceBridge",
+        "com.onlinereader.source.bridge.CookieBridge",
+        "com.onlinereader.source.bridge.SafeCookieBridge",
+        "com.onlinereader.source.bridge.CacheBridge",
+        "com.onlinereader.source.bridge.SafeCacheBridge",
+        "com.onlinereader.source.bridge.BridgeHttpResponse",
+        "com.onlinereader.source.bridge.BridgeUrl",
+        "com.onlinereader.source.bridge.BridgeElement",
+        "com.onlinereader.source.bridge.BridgeBook",
     )
 
     override fun visibleToScripts(fullClassName: String): Boolean {
         if (fullClassName in deniedExact) return false
         if (deniedPrefixes.any { fullClassName.startsWith(it) }) return false
-        if (fullClassName in allowedExact) return true
-        if (allowedPrefixes.any { fullClassName.startsWith(it) }) return true
-        return false
+        return fullClassName in allowedExact
     }
 }

@@ -1,0 +1,426 @@
+package com.onlinereader.source.runner
+
+import com.onlinereader.source.http.ChineseConverter
+import com.onlinereader.source.http.HttpFetcher
+import com.onlinereader.source.http.HttpRequestSpec
+import com.onlinereader.source.http.HttpResponseData
+import com.onlinereader.source.http.UserSourceContext
+import com.onlinereader.source.http.WebViewFetcher
+import com.onlinereader.source.model.BookInfoRule
+import com.onlinereader.source.model.BookSource
+import com.onlinereader.source.model.BookSourceParser
+import com.onlinereader.source.model.ContentRule
+import com.onlinereader.source.model.SearchRule
+import com.onlinereader.source.model.TocRule
+import java.nio.charset.Charset
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class BookSourceRunnerTest {
+    private val syntheticHtmlSource = BookSource(
+        bookSourceUrl = "https://synthetic.test",
+        bookSourceName = "Synthetic HTML Source",
+        searchUrl = "/search?q={{key}}&p={{page}}",
+        ruleSearch = SearchRule(
+            bookList = "div.search-item",
+            name = "h3.name a@text",
+            author = "span.author@text",
+            bookUrl = "h3.name a@href",
+            coverUrl = "img.cover@data-src",
+            intro = "p.intro@text",
+            kind = "span.kind@text",
+            lastChapter = "a.latest@text",
+        ),
+        ruleBookInfo = BookInfoRule(
+            init = "section.book-detail",
+            name = "h1@text",
+            author = "meta.author@text||span.author@text",
+            intro = "div.summary@html",
+            kind = "span.category@text",
+            coverUrl = "img@src",
+            tocUrl = "a.toc-link@href",
+        ),
+        ruleToc = TocRule(
+            chapterList = "ul.chapters li!0:-1",
+            chapterName = "a@text||ownText",
+            chapterUrl = "a@href",
+            nextTocUrl = "a.next-toc@href",
+            isVolume = "span.vol@text",
+            isVip = "span.vip@text",
+        ),
+        ruleContent = ContentRule(
+            title = "h2.ch-title@text",
+            content = "div.chapter-body@html",
+            nextContentUrl = "a.next-page@href",
+            replaceRegex = "##【广告.*】##\n##请收藏本站##",
+        ),
+    )
+
+    @Test
+    fun `runs end-to-end HTML flow without instantiating Rhino`() {
+        val encodedQuery = URLEncoder.encode("星海", StandardCharsets.UTF_8)
+        val responses = mapOf(
+            "https://synthetic.test/search?q=$encodedQuery&p=1" to """
+                <html><body>
+                    <div class="search-item">
+                        <h3 class="name"><a href="/book/42">星海漂流</a></h3>
+                        <span class="author">虚构作者</span>
+                        <img class="cover" data-src="/img/42.jpg"/>
+                        <p class="intro">一段合成简介。</p>
+                        <span class="kind">科幻</span>
+                        <a class="latest" href="/ch/4">第四章</a>
+                    </div>
+                </body></html>
+            """.trimIndent(),
+            "https://synthetic.test/book/42" to """
+                <html><body>
+                    <section class="book-detail">
+                        <h1>星海漂流</h1>
+                        <span class="author">虚构作者</span>
+                        <span class="category">科幻</span>
+                        <img src="/img/42-full.jpg"/>
+                        <div class="summary"><p>第一行简介</p><script>evil()</script><p>第二行简介</p></div>
+                        <a class="toc-link" href="/book/42/toc/1">查看目录</a>
+                    </section>
+                </body></html>
+            """.trimIndent(),
+            "https://synthetic.test/book/42/toc/1" to """
+                <html><body>
+                    <ul class="chapters">
+                        <li>头部说明</li>
+                        <li><span class="vol">1</span>第一卷</li>
+                        <li><a href="/ch/1">第一章 起航</a></li>
+                        <li><a href="/ch/2">第二章 迷航</a><span class="vip">VIP</span></li>
+                        <li>尾部说明</li>
+                    </ul>
+                    <a class="next-toc" href="/book/42/toc/2">下一页</a>
+                </body></html>
+            """.trimIndent(),
+            "https://synthetic.test/book/42/toc/2" to """
+                <html><body>
+                    <ul class="chapters">
+                        <li>头部说明</li>
+                        <li><a href="/ch/2">第二章 迷航</a></li>
+                        <li><a href="/ch/3">第三章 归途</a></li>
+                        <li>尾部说明</li>
+                    </ul>
+                    <!-- Loops back to page 1 to verify loop guard -->
+                    <a class="next-toc" href="/book/42/toc/1">回到第一页</a>
+                </body></html>
+            """.trimIndent(),
+            "https://synthetic.test/ch/1" to """
+                <html><body>
+                    <h2 class="ch-title">第一章 起航</h2>
+                    <div class="chapter-body">
+                        <p>飞船离开了港口。</p>
+                        <script>alert("xss")</script>
+                        <p>【广告位招租】星光照亮舷窗。</p>
+                    </div>
+                    <a class="next-page" href="/ch/1_2">下一页</a>
+                </body></html>
+            """.trimIndent(),
+            "https://synthetic.test/ch/1_2" to """
+                <html><body>
+                    <h2 class="ch-title">第一章 起航（2）</h2>
+                    <div class="chapter-body">
+                        <p>旅途才刚刚开始。请收藏本站</p>
+                    </div>
+                    <a class="next-page" href="/ch/1_2">下一页</a>
+                </body></html>
+            """.trimIndent(),
+        )
+
+        val fetcher = HttpFetcher { req ->
+            val body = responses[req.url] ?: error("Unexpected URL: ${req.url}")
+            HttpResponseData(finalUrl = req.url, statusCode = 200, body = body)
+        }
+
+        BookSourceRunner().use { runner ->
+            val userCtx = UserSourceContext(userId = 1L)
+            val searchResults = runner.search(syntheticHtmlSource, "星海", 1, userCtx, fetcher)
+            assertEquals(1, searchResults.size)
+            assertEquals("星海漂流", searchResults[0].name)
+            assertEquals("https://synthetic.test/book/42", searchResults[0].bookUrl)
+            assertEquals("https://synthetic.test/img/42.jpg", searchResults[0].coverUrl)
+
+            val info = runner.getBookInfo(syntheticHtmlSource, searchResults[0].bookUrl, userCtx, fetcher)
+            assertEquals("星海漂流", info.name)
+            assertEquals("第一行简介\n第二行简介", info.intro)
+            assertEquals("https://synthetic.test/book/42/toc/1", info.tocUrl)
+
+            val chapters = runner.getChapterList(syntheticHtmlSource, info.tocUrl, userCtx, fetcher)
+            assertEquals(4, chapters.size)
+            assertTrue(chapters[0].isVolume)
+            assertEquals("第一卷", chapters[0].title)
+            assertEquals("https://synthetic.test/ch/1", chapters[1].url)
+            assertTrue(chapters[2].isVip)
+            assertEquals("https://synthetic.test/ch/3", chapters[3].url)
+
+            val content = runner.getChapterContent(syntheticHtmlSource, chapters[1].url, userCtx, fetcher)
+            assertEquals("第一章 起航", content.title)
+            assertEquals(2, content.pageCount)
+            assertEquals(
+                "飞船离开了港口。\n星光照亮舷窗。\n旅途才刚刚开始。",
+                content.content,
+            )
+            assertFalse(content.content.contains("alert"))
+            assertFalse(content.content.contains("广告"))
+            assertFalse(runner.rhinoCreated, "Rhino must never be instantiated for pure non-JS rules")
+            assertEquals(0, runner.rhinoInstanceCount)
+        }
+    }
+
+    @Test
+    fun `reverses TOC list when chapterList starts with minus and enforces maxTocPages`() {
+        val reversedSource = syntheticHtmlSource.copy(
+            ruleToc = TocRule(
+                chapterList = "-ul.chapters li a",
+                chapterName = "text",
+                chapterUrl = "href",
+                nextTocUrl = "a.next-toc@href",
+            ),
+        )
+        val fetcher = HttpFetcher { req ->
+            val pageNum = req.url.substringAfterLast('/').toInt()
+            val html = """
+                <ul class="chapters">
+                    <li><a href="/c/${pageNum}a">A$pageNum</a></li>
+                    <li><a href="/c/${pageNum}b">B$pageNum</a></li>
+                </ul>
+                <a class="next-toc" href="/toc/${pageNum + 1}">next</a>
+            """.trimIndent()
+            HttpResponseData(finalUrl = req.url, statusCode = 200, body = html)
+        }
+
+        BookSourceRunner(maxTocPages = 2).use { runner ->
+            val chapters = runner.getChapterList(reversedSource, "https://synthetic.test/toc/1", UserSourceContext(1L), fetcher)
+            assertEquals(listOf("B1", "A1", "B2", "A2"), chapters.map { it.title })
+            assertFalse(runner.rhinoCreated)
+        }
+    }
+
+    @Test
+    fun `supports pure JSON source and GBK byte decoding without Rhino`() {
+        val jsonSource = BookSourceParser.parseSingle(
+            """
+            {
+              "bookSourceUrl": "https://api.synthetic.test",
+              "bookSourceName": "JSON Source",
+              "searchUrl": "/v1/search?k={{key}}&p={{page}}",
+              "ruleSearch": {
+                "bookList": "$.data.list[*]",
+                "name": "$.title",
+                "author": "$.author",
+                "bookUrl": "/v1/book/{{$.id}}"
+              },
+              "ruleToc": {
+                "chapterList": "$.chapters[*]",
+                "chapterName": "$.name",
+                "chapterUrl": "/v1/ch/{{$.cid}}"
+              },
+              "ruleContent": {
+                "content": "$.text"
+              }
+            }
+            """.trimIndent(),
+        )
+        val gbkText = "中文GBK内容测试：远山苍茫，星河流转，这是一段用于编码探测的合成章节正文。"
+        val gbkBytes = """{"text":"$gbkText"}""".toByteArray(Charset.forName("GB18030"))
+        val gbkHeaderBytes = """{"text":"显式头GBK内容"}""".toByteArray(Charset.forName("GB18030"))
+        val fetcher = HttpFetcher { req ->
+            when {
+                req.url.contains("/v1/search") -> HttpResponseData(
+                    req.url,
+                    body = """{"data":{"list":[{"id":9,"title":"山海","author":"匿名"}]}}""",
+                )
+                req.url.endsWith("/v1/book/9") -> HttpResponseData(
+                    req.url,
+                    body = """{"chapters":[{"cid":100,"name":"序章"},{"cid":101,"name":"头解码"}]}""",
+                )
+                req.url.endsWith("/v1/ch/100") -> HttpResponseData(
+                    req.url,
+                    body = "",
+                    bodyBytes = gbkBytes,
+                    contentType = "application/json",
+                )
+                req.url.endsWith("/v1/ch/101") -> HttpResponseData(
+                    req.url,
+                    body = "",
+                    bodyBytes = gbkHeaderBytes,
+                    contentType = "application/json; charset=gbk",
+                )
+                else -> error("Unexpected ${req.url}")
+            }
+        }
+        BookSourceRunner().use { runner ->
+            val ctx = UserSourceContext(userId = 1L)
+            val books = runner.search(jsonSource, "山海", 1, ctx, fetcher)
+            assertEquals("https://api.synthetic.test/v1/book/9", books.single().bookUrl)
+            val chapters = runner.getChapterList(jsonSource, books.single().bookUrl, ctx, fetcher)
+            assertEquals("https://api.synthetic.test/v1/ch/100", chapters[0].url)
+            val content = runner.getChapterContent(jsonSource, chapters[0].url, ctx, fetcher)
+            assertEquals(gbkText, content.content)
+            val headerContent = runner.getChapterContent(jsonSource, chapters[1].url, ctx, fetcher)
+            assertEquals("显式头GBK内容", headerContent.content)
+            assertFalse(runner.rhinoCreated)
+        }
+    }
+
+    @Test
+    fun `retries 5xx responses and dispatches webView requests through hook`() {
+        var attempts = 0
+        val retrySource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(content = "div.c@text"),
+        )
+        val retryFetcher = HttpFetcher { req ->
+            attempts++
+            if (attempts < 3) {
+                HttpResponseData(req.url, statusCode = 502, body = "Bad Gateway")
+            } else {
+                HttpResponseData(req.url, statusCode = 200, body = "<div class='c'>恢复成功</div>")
+            }
+        }
+        BookSourceRunner().use { runner ->
+            val urlWithRetry = """https://synthetic.test/ch/retry,{"retry":2}"""
+            val result = runner.getChapterContent(retrySource, urlWithRetry, UserSourceContext(1L), retryFetcher)
+            assertEquals(3, attempts)
+            assertEquals("恢复成功", result.content)
+
+            val webViewCalled = mutableListOf<String>()
+            val webViewCtx = UserSourceContext(
+                userId = 1L,
+                webViewFetcher = WebViewFetcher { req, webJs, _ ->
+                    webViewCalled.add("${req.url}|$webJs")
+                    HttpResponseData(req.url, statusCode = 200, body = "<div class='c'>动态渲染内容</div>")
+                },
+            )
+            val wvSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(content = "div.c@text", webJs = "window.__done"),
+            )
+            val wvResult = runner.getChapterContent(
+                wvSource,
+                """https://synthetic.test/ch/wv,{"webView":true}""",
+                webViewCtx,
+                HttpFetcher { error("HTTP fetcher should not be called when webViewFetcher is present") },
+            )
+            assertEquals("动态渲染内容", wvResult.content)
+            assertEquals(listOf("https://synthetic.test/ch/wv|window.__done"), webViewCalled)
+        }
+    }
+
+    @Test
+    fun `executes Rhino js rules with java bridges and enforces per-user isolation`() {
+        val seenRequests = mutableListOf<HttpRequestSpec>()
+        val fetcher = HttpFetcher { req ->
+            seenRequests.add(req)
+            when {
+                req.url.endsWith("/page") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    headers = mapOf("Set-Cookie" to listOf("session=user-${req.headers["X-User"]}; Path=/")),
+                    body = """<div class="seed">aGVsbG8=</div>""",
+                )
+                req.url.endsWith("/extra") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """{"token":"tok-${req.headers["Cookie"]}"}""",
+                )
+                req.url.endsWith("/post-check") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = "POST:${req.body}:${req.headers["X-Custom"]}",
+                )
+                else -> HttpResponseData(req.url, 404, body = "missing")
+            }
+        }
+
+        val jsSource = BookSource(
+            bookSourceUrl = "https://js.synthetic.test",
+            bookSourceName = "JS Bridge Source",
+            jsLib = """function wrapVal(v) { return "[" + v + "]"; }""",
+            ruleContent = ContentRule(
+                content = """
+                    class.seed@text
+                    <js>
+                        var decoded = java.base64Decode(result);
+                        var md516 = java.md5Encode16(decoded);
+                        var hex = java.hexDecodeToString(java.hexEncodeToString("ok"));
+                        var enc = java.decodeURI(java.encodeURI("书名"));
+                        var u = java.toURL("/sub/path?a=1", baseUrl);
+                        var ts = java.timeFormatUTC(0, "yyyy-MM-dd HH:mm", 0);
+                        var ajaxBody = java.ajax("https://js.synthetic.test/extra");
+                        var tok = JSON.parse(ajaxBody).token;
+                        var postResp = java.post("https://js.synthetic.test/post-check", "b=1", {"X-Custom": "hv"});
+                        java.put("savedTok", tok);
+                        source.setVariable("sv-" + decoded);
+                        book.putVariable("bv", java.get("savedTok"));
+                        java.setContent("<div class='x'><span class='v'>val1</span><span class='v'>val2</span></div>", baseUrl);
+                        var els = java.getElements("span.v");
+                        var first = java.getString("span.v.0@text");
+                        var conv = java.t2s("繁");
+                        java.log("logged:" + tok);
+                        wrapVal(decoded + "|" + md516.length + "|" + hex + "|" + enc + "|" + u.getPath() + "|" + ts + "|" + tok + "|" + postResp.body() + "|" + els.size() + "|" + first + "|" + conv + "|" + source.getLoginHeader());
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+
+        val converter = object : ChineseConverter {
+            override fun t2s(text: String): String = text.replace("繁", "简")
+            override fun s2t(text: String): String = text.replace("简", "繁")
+        }
+
+        BookSourceRunner().use { runner ->
+            val userA = UserSourceContext(
+                userId = 10L,
+                loginHeader = """{"X-User":"A"}""",
+                chineseConverter = converter,
+            )
+            val userB = UserSourceContext(
+                userId = 20L,
+                loginHeader = """{"X-User":"B"}""",
+                chineseConverter = converter,
+            )
+
+            val resA = runner.getChapterContent(jsSource, "https://js.synthetic.test/page", userA, fetcher)
+            val resB = runner.getChapterContent(jsSource, "https://js.synthetic.test/page", userB, fetcher)
+
+            assertTrue(runner.rhinoCreated)
+            assertEquals(1, runner.rhinoInstanceCount)
+
+            assertTrue(resA.content.contains("hello|16|ok|书名|/sub/path|1970-01-01 00:00|tok-session=user-A|POST:b=1:hv|2|val1|简|"))
+            assertTrue(resB.content.contains("hello|16|ok|书名|/sub/path|1970-01-01 00:00|tok-session=user-B|POST:b=1:hv|2|val1|简|"))
+
+            assertEquals("tok-session=user-A", userA.variableStore.get("savedTok"))
+            assertEquals("tok-session=user-B", userB.variableStore.get("savedTok"))
+            assertEquals("session=user-A", userA.cookieStore.getCookie("https://js.synthetic.test"))
+            assertEquals("session=user-B", userB.cookieStore.getCookie("https://js.synthetic.test"))
+            assertEquals("sv-hello", userA.sourceVariable)
+            assertEquals("sv-hello", userB.sourceVariable)
+            // Repeat evaluation should reuse compiled script cache instead of recompiling.
+            assertTrue(runner.rhinoExecutionCount >= 2)
+        }
+    }
+
+    @Test
+    fun `handles invalid replaceRegex as warning without crashing`() {
+        val badRegexSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = "div.c@text",
+                replaceRegex = "##[unclosed##",
+            ),
+        )
+        val fetcher = HttpFetcher { req ->
+            HttpResponseData(req.url, 200, body = "<div class='c'>正文保留</div>")
+        }
+        BookSourceRunner().use { runner ->
+            val result = runner.getChapterContent(badRegexSource, "https://synthetic.test/c", UserSourceContext(1L), fetcher)
+            assertEquals("正文保留", result.content)
+            assertTrue(result.warnings.any { it.contains("Invalid regex") })
+        }
+    }
+}

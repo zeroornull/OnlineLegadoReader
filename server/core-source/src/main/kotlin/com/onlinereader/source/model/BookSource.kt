@@ -1,6 +1,11 @@
 package com.onlinereader.source.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 @Serializable
 enum class SourceScope {
@@ -9,7 +14,7 @@ enum class SourceScope {
 }
 
 /**
- * Legado 3.0 compatible book-source schema (subset ready for full engine porting).
+ * Legado 3.0 compatible book-source schema.
  */
 @Serializable
 data class BookSource(
@@ -32,7 +37,21 @@ data class BookSource(
     val ruleToc: TocRule? = null,
     val ruleContent: ContentRule? = null,
     val lastUpdateTime: Long = 0L,
-)
+    val bookSourceComment: String? = null,
+    val jsLib: String? = null,
+    val enabledCookieJar: Boolean = true,
+    val concurrentRate: String? = null,
+) {
+    /**
+     * Stable SHA-256 hash of the source definition for rule/script compiler cache partitioning.
+     */
+    fun computeHash(): String {
+        val canonical = BookSourceParser.json.encodeToString(serializer(), this)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}
 
 @Serializable
 data class SearchRule(
@@ -81,6 +100,9 @@ data class TocRule(
     val chapterName: String? = null,
     val chapterUrl: String? = null,
     val nextTocUrl: String? = null,
+    val isVolume: String? = null,
+    val isVip: String? = null,
+    val updateTime: String? = null,
 )
 
 @Serializable
@@ -90,4 +112,26 @@ data class ContentRule(
     val replaceRegex: String? = null,
     val webJs: String? = null,
     val sourceRegex: String? = null,
+    val title: String? = null,
 )
+
+object BookSourceParser {
+    val json: Json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    fun parseSingle(rawJson: String): BookSource =
+        json.decodeFromString(BookSource.serializer(), rawJson)
+
+    fun parseList(rawJson: String): List<BookSource> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return when (val element = json.parseToJsonElement(trimmed)) {
+            is JsonArray -> element.map { json.decodeFromJsonElement(BookSource.serializer(), it) }
+            is JsonObject -> listOf(json.decodeFromJsonElement(BookSource.serializer(), element))
+            else -> throw IllegalArgumentException("Book source JSON must be an object or array")
+        }
+    }
+}

@@ -1,5 +1,6 @@
 package com.onlinereader.source.rhino
 
+import com.github.benmanes.caffeine.cache.Caffeine
 import com.onlinereader.source.bridge.SafeCacheBridge
 import com.onlinereader.source.bridge.SafeCookieBridge
 import com.onlinereader.source.bridge.SafeJavaBridge
@@ -7,13 +8,20 @@ import com.onlinereader.source.bridge.SafeSourceBridge
 import com.onlinereader.source.bridge.SourceExecutionContext
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.ContextFactory
+import org.mozilla.javascript.Script
+import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
+import org.mozilla.javascript.Wrapper
 import java.io.Closeable
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.time.Duration
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
 
 class RhinoExecutionException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
@@ -45,6 +53,7 @@ private class SandboxContextFactory(
             languageVersion = Context.VERSION_ES6
             maximumInterpreterStackDepth = 128
             instructionObserverThreshold = instructionStep
+            wrapFactory.isJavaPrimitiveWrap = false
             setClassShutter(SandboxClassShutter)
         }
     }
@@ -70,18 +79,50 @@ class SandboxedRhinoEngine(
     private val defaultTimeoutMs: Long = 2_000L,
     private val maxInstructions: Long = 500_000L,
     workerThreads: Int = 4,
+    maxCompiledScripts: Long = 2_048L,
+    private val maxScriptLength: Int = 262_144,
 ) : Closeable {
 
     private val executor = Executors.newFixedThreadPool(workerThreads.coerceAtLeast(1)) { runnable ->
         Thread(runnable, "rhino-sandbox-worker").apply { isDaemon = true }
     }
 
+    private val compiledScriptCache = Caffeine.newBuilder()
+        .maximumSize(maxCompiledScripts)
+        .expireAfterAccess(Duration.ofMinutes(30))
+        .build<String, Script>()
+
+    private val executionCounter = AtomicLong(0L)
+    private val compileCounter = AtomicLong(0L)
+
+    val executionCount: Long
+        get() = executionCounter.get()
+
+    val compileCount: Long
+        get() = compileCounter.get()
+
+    val compiledScriptCacheSize: Long
+        get() = compiledScriptCache.estimatedSize()
+
     fun evaluate(
         script: String,
         context: SourceExecutionContext = SourceExecutionContext(),
         timeoutMs: Long = defaultTimeoutMs,
         sourceName: String = "book-source.js",
+        sourceHash: String = "default",
+        jsLib: String? = null,
     ): Any? {
+        if (script.length > maxScriptLength) {
+            throw RhinoExecutionException("Rhino script exceeds maximum length ($maxScriptLength)")
+        }
+        if (jsLib != null && jsLib.length > maxScriptLength) {
+            throw RhinoExecutionException("Book source jsLib exceeds maximum length ($maxScriptLength)")
+        }
+        executionCounter.incrementAndGet()
+
+        val scriptKey = scriptCacheKey(sourceHash, script)
+        val libKey = jsLib?.takeIf { it.isNotBlank() }?.let { scriptCacheKey("$sourceHash:lib", it) }
+
         val future = executor.submit(
             Callable<Any?> {
                 val factory = SandboxContextFactory(timeoutMs = timeoutMs, maxInstructions = maxInstructions)
@@ -97,11 +138,14 @@ class SandboxedRhinoEngine(
                         ScriptableObject.putProperty(scope, k, Context.javaToJS(v, scope))
                     }
 
-                    val raw = cx.evaluateString(scope, script, sourceName, 1, null)
-                    when (raw) {
-                        null, Context.getUndefinedValue() -> null
-                        else -> Context.jsToJava(raw, Any::class.java)
+                    if (libKey != null && !jsLib.isNullOrBlank()) {
+                        val compiledLib = getOrCompile(cx, libKey, jsLib, "$sourceName#jsLib")
+                        compiledLib.exec(cx, scope, scope)
                     }
+
+                    val compiled = getOrCompile(cx, scriptKey, script, sourceName)
+                    val raw = compiled.exec(cx, scope, scope)
+                    normalizeJsResult(raw)
                 } catch (abort: SandboxAbortError) {
                     throw RhinoTimeoutException(abort.message ?: "Rhino execution aborted")
                 } catch (e: RhinoTimeoutException) {
@@ -128,7 +172,52 @@ class SandboxedRhinoEngine(
         }
     }
 
+    fun invalidateCompiledScripts() {
+        compiledScriptCache.invalidateAll()
+    }
+
+    private fun getOrCompile(cx: Context, key: String, script: String, sourceName: String): Script =
+        compiledScriptCache.get(key) {
+            compileCounter.incrementAndGet()
+            cx.compileString(script, sourceName, 1, null)
+        }
+
+    private fun normalizeJsResult(raw: Any?): Any? = when (raw) {
+        null, Context.getUndefinedValue() -> null
+        is Wrapper -> normalizeJsResult(raw.unwrap())
+        is String -> raw
+        is CharSequence -> raw.toString()
+        is Boolean, is Number -> raw
+        is List<*> -> raw.mapTo(ArrayList(raw.size)) { normalizeJsResult(it) }
+        is Map<*, *> -> {
+            val out = LinkedHashMap<String, Any?>(raw.size)
+            raw.forEach { (k, v) -> out[k.toString()] = normalizeJsResult(v) }
+            out
+        }
+        is Scriptable -> {
+            val javaVal = Context.jsToJava(raw, Any::class.java)
+            if (javaVal === raw) raw.toString() else normalizeJsResult(javaVal)
+        }
+        else -> raw
+    }
+
+    private fun scriptCacheKey(sourceHash: String, script: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(script.toByteArray(StandardCharsets.UTF_8))
+        val hex = buildString(digest.size * 2) {
+            for (b in digest) {
+                append(HEX_DIGITS[(b.toInt() ushr 4) and 0x0F])
+                append(HEX_DIGITS[b.toInt() and 0x0F])
+            }
+        }
+        return "$sourceHash:$hex"
+    }
+
     override fun close() {
         executor.shutdownNow()
+    }
+
+    private companion object {
+        const val HEX_DIGITS = "0123456789abcdef"
     }
 }
