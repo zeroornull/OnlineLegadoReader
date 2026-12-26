@@ -5,6 +5,7 @@ import BookshelfView from '../views/BookshelfView.vue'
 import SourcesView from '../views/SourcesView.vue'
 import LocalUploadView from '../views/LocalUploadView.vue'
 import ReaderView from '../views/ReaderView.vue'
+import SettingsView from '../views/SettingsView.vue'
 import AdminView from '../views/AdminView.vue'
 
 const router = createRouter({
@@ -16,6 +17,7 @@ const router = createRouter({
     { path: '/bookshelf', name: 'bookshelf', component: BookshelfView },
     { path: '/sources', name: 'sources', component: SourcesView },
     { path: '/local-upload', name: 'local-upload', component: LocalUploadView },
+    { path: '/settings', name: 'settings', component: SettingsView },
     {
       path: '/read/:bookId',
       name: 'reader',

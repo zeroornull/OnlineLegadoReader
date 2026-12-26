@@ -8,18 +8,29 @@ import {
   type BookshelfItemDto,
   type BookType,
   type ChapterMetaDto,
+  type HighlightColor,
+  type HighlightDto,
+  type SwitchCandidateDto,
 } from '../api/client'
 import EpubReaderPane from '../components/EpubReaderPane.vue'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import SwitchSourceModal from '../components/SwitchSourceModal.vue'
 import VirtualTocDrawer, { type TocDrawerItem } from '../components/VirtualTocDrawer.vue'
+import { TTS_RATES, useTtsReader, type TtsRate } from '../composables/useTtsReader'
 import type { FlattenedTocEntry, FoliateRelocateDetail } from '../reader/foliateAdapter'
 import { chapterCache } from '../services/chapterCache'
 import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderPrefsStore } from '../stores/readerPrefs'
-import type { SwitchCandidateDto } from '../api/types'
+import {
+  downloadAnnotationsFile,
+  exportAnnotationsToMarkdown,
+  exportAnnotationsToTxt,
+  HIGHLIGHT_COLOR_LABELS,
+  HIGHLIGHT_COLORS,
+  normalizeHighlightColor,
+} from '../utils/exportAnnotations'
 import {
   buildSwitchedReaderQuery,
   formatDateTime,
@@ -81,11 +92,190 @@ const epubInitialCfi = ref<string | null>(null)
 const epubActiveHref = ref<string | null>(null)
 const epubPct = ref(0)
 
-// Bookmarks state
+// Bookmarks & Highlights drawer state
+const drawerTab = ref<'bookmarks' | 'highlights'>('bookmarks')
 const bookmarks = ref<BookmarkDto[]>([])
 const bookmarksUnsupported = ref(false)
 const bookmarkNotice = ref('')
 const bookmarkBusy = ref(false)
+
+const highlights = ref<HighlightDto[]>([])
+const highlightsUnsupported = ref(false)
+const highlightNotice = ref('')
+const highlightBusy = ref(false)
+const exportNotice = ref('')
+
+// Create highlight form state
+const newHighlightColor = ref<HighlightColor>('amber')
+const newHighlightParagraphIdx = ref(0)
+const newHighlightSelection = ref('')
+const newHighlightNote = ref('')
+
+// Inline edit highlight state
+const editingHighlightId = ref<number | null>(null)
+const editingHighlightColor = ref<HighlightColor>('amber')
+const editingHighlightNote = ref('')
+
+// TTS Read-Aloud state
+const ttsPanelOpen = ref(false)
+const paragraphEls = new Map<number, HTMLElement>()
+
+const tts = useTtsReader({
+  getParagraphs: () => displayParagraphs.value,
+  onParagraphChange: (idx) => {
+    void nextTick(() => {
+      if (prefs.mode !== 'scroll') return
+      const el = paragraphEls.get(idx)
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+  },
+})
+
+function setParagraphRef(idx: number, el: unknown) {
+  if (el instanceof HTMLElement) {
+    paragraphEls.set(idx, el)
+  } else {
+    paragraphEls.delete(idx)
+  }
+}
+
+function toggleTtsPanel() {
+  ttsPanelOpen.value = !ttsPanelOpen.value
+}
+
+function closeAndStopTts() {
+  tts.stop()
+  ttsPanelOpen.value = false
+}
+
+function handleTtsRateChange(ev: Event) {
+  const val = Number((ev.target as HTMLSelectElement).value) as TtsRate
+  if (TTS_RATES.includes(val)) {
+    tts.setRate(val)
+  }
+}
+
+function handleTtsVoiceChange(ev: Event) {
+  tts.setVoiceUri((ev.target as HTMLSelectElement).value)
+}
+
+// Highlight CSS class lookup for currently displayed chapter
+const chapterHighlightMap = computed(() => {
+  const map = new Map<number, HighlightColor>()
+  if (isEpub.value) return map
+  const prefix = `ch:${currentChapterIdx.value}:p:`
+  for (const hl of highlights.value) {
+    if (hl.chapterIdx !== currentChapterIdx.value) continue
+    if (!hl.startLocator.startsWith(prefix)) continue
+    const rawIdx = Number(hl.startLocator.slice(prefix.length))
+    if (Number.isInteger(rawIdx) && rawIdx >= 0 && !map.has(rawIdx)) {
+      map.set(rawIdx, normalizeHighlightColor(hl.color))
+    }
+  }
+  return map
+})
+
+function paragraphClasses(idx: number): Record<string, boolean> {
+  const hlColor = chapterHighlightMap.value.get(idx)
+  return {
+    'reader-paragraph-speaking': tts.currentIndex.value === idx,
+    ...(hlColor ? { [`reader-paragraph-hl-${hlColor}`]: true } : {}),
+  }
+}
+
+// Reading duration heartbeat state
+const HEARTBEAT_BATCH_SECONDS = 30
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+let heartbeatUnavailable = false
+let heartbeatBookId: number | null = null
+let heartbeatSeconds = 0
+let heartbeatChapters = 0
+let heartbeatChars = 0
+let chapterLoadedOnceForBookId: number | null = null
+const finishedChapters = new Set<string>()
+
+function currentChapterCharCount(): number {
+  let count = 0
+  for (let i = 0; i < displayParagraphs.value.length; i += 1) {
+    count += displayParagraphs.value[i]?.length ?? 0
+  }
+  return count
+}
+
+function resetHeartbeatState(nextBookId: number | null) {
+  heartbeatBookId = nextBookId
+  heartbeatSeconds = 0
+  heartbeatChapters = 0
+  heartbeatChars = 0
+  chapterLoadedOnceForBookId = null
+  finishedChapters.clear()
+}
+
+async function flushHeartbeat(useKeepalive = false) {
+  if (heartbeatUnavailable || !auth.isAuthenticated) return
+  const targetBookId = heartbeatBookId ?? bookId.value
+  if (!Number.isFinite(targetBookId) || targetBookId <= 0) return
+  if (switchingFromBookId !== null && switchingFromBookId === targetBookId) {
+    heartbeatSeconds = 0
+    heartbeatChapters = 0
+    heartbeatChars = 0
+    return
+  }
+
+  const deltaSeconds = Math.round(heartbeatSeconds)
+  const deltaChapters = Math.round(heartbeatChapters)
+  const deltaChars = Math.round(heartbeatChars)
+  if (deltaSeconds <= 0 && deltaChapters <= 0 && deltaChars <= 0) return
+
+  heartbeatSeconds = 0
+  heartbeatChapters = 0
+  heartbeatChars = 0
+
+  const payload = {
+    bookId: targetBookId,
+    deltaSeconds,
+    ...(deltaChapters > 0 ? { deltaChapters } : {}),
+    ...(deltaChars > 0 ? { deltaChars } : {}),
+  }
+
+  if (useKeepalive) {
+    api.sendReadingHeartbeatKeepalive(payload)
+    return
+  }
+
+  try {
+    await api.sendReadingHeartbeat(payload)
+  } catch (e) {
+    if (isOptionalEndpointError(e)) {
+      heartbeatUnavailable = true
+    }
+    // Never spam console errors for best-effort stats heartbeats
+  }
+}
+
+function startHeartbeatLoop() {
+  if (heartbeatTimer) return
+  heartbeatTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    if (!auth.isAuthenticated || loading.value || error.value) return
+    const activeId = bookId.value
+    if (!Number.isFinite(activeId) || activeId <= 0) return
+    if (heartbeatBookId !== activeId) {
+      heartbeatBookId = activeId
+    }
+    heartbeatSeconds += 1
+    if (heartbeatSeconds >= HEARTBEAT_BATCH_SECONDS) {
+      void flushHeartbeat(false)
+    }
+  }, 1000)
+}
+
+function stopHeartbeatLoop() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
+  }
+}
 
 // Status / loading
 const loading = ref(true)
@@ -281,6 +471,21 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
     void flushProgress()
   }
 
+  // Track chapter finish and stop TTS cleanly when moving to another chapter
+  if (chapterLoadedOnceForBookId === activeBookId && currentChapterIdx.value !== idx) {
+    const prevKey = `${activeBookId}:${currentChapterIdx.value}`
+    if (!finishedChapters.has(prevKey)) {
+      finishedChapters.add(prevKey)
+      heartbeatChapters += 1
+      heartbeatChars += currentChapterCharCount()
+    }
+    void flushHeartbeat(false)
+  }
+  if (tts.isActive.value || currentChapterIdx.value !== idx) {
+    tts.stop()
+  }
+  paragraphEls.clear()
+
   error.value = ''
   servedFromCache.value = false
   const userId = auth.user?.id
@@ -350,6 +555,7 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
   }
 
   const pct = chapters.value.length > 0 ? ((idx + 1) / chapters.value.length) * 100 : 0
+  chapterLoadedOnceForBookId = activeBookId
   recordProgress({ chapterIdx: idx, cfi: null, pct, textPos: 0 }, false)
 
   // Low-priority background prefetch for N+1 and N+2
@@ -491,7 +697,32 @@ function handleEpubRelocate(detail: FoliateRelocateDetail) {
   })
 }
 
-// ---------- Bookmarks ----------
+// ---------- Bookmarks, Highlights & Export ----------
+function openAnnotationsDrawer(initialTab: 'bookmarks' | 'highlights' = 'bookmarks') {
+  const selection = window.getSelection()?.toString().trim() ?? ''
+  newHighlightSelection.value = selection.slice(0, 600)
+  if (!isEpub.value && displayParagraphs.value.length > 0) {
+    const preferredIdx = tts.currentIndex.value ?? 0
+    newHighlightParagraphIdx.value = Math.min(preferredIdx, displayParagraphs.value.length - 1)
+  } else {
+    newHighlightParagraphIdx.value = 0
+  }
+  exportNotice.value = ''
+  drawerTab.value = initialTab
+  bookmarksOpen.value = true
+}
+
+function captureCurrentSelection() {
+  const selection = window.getSelection()?.toString().trim() ?? ''
+  if (selection) {
+    newHighlightSelection.value = selection.slice(0, 600)
+    highlightNotice.value = ''
+  } else {
+    newHighlightSelection.value = ''
+    highlightNotice.value = '当前未选中正文文本，将使用上方所选段落作为高亮摘录。'
+  }
+}
+
 async function loadBookmarks() {
   bookmarksUnsupported.value = false
   bookmarkNotice.value = ''
@@ -501,6 +732,19 @@ async function loadBookmarks() {
     if (isOptionalEndpointError(e)) {
       bookmarksUnsupported.value = true
       bookmarkNotice.value = '后端尚未启用书签接口（/api/books/{id}/bookmarks），待 app-api 联调后自动支持云端同步。'
+    }
+  }
+}
+
+async function loadHighlights() {
+  highlightsUnsupported.value = false
+  highlightNotice.value = ''
+  try {
+    highlights.value = await api.listHighlights(bookId.value)
+  } catch (e) {
+    if (isOptionalEndpointError(e)) {
+      highlightsUnsupported.value = true
+      highlightNotice.value = '后端尚未启用高亮与笔记接口（/api/books/{id}/highlights），待 app-api 联调后自动支持云端同步。'
     }
   }
 }
@@ -530,7 +774,7 @@ async function toggleBookmark() {
     if (isOptionalEndpointError(e)) {
       bookmarksUnsupported.value = true
       bookmarkNotice.value = '书签接口（POST /api/books/{id}/bookmarks）待 app-api 联调后生效。'
-      bookmarksOpen.value = true
+      openAnnotationsDrawer('bookmarks')
     } else {
       bookmarkNotice.value = e instanceof Error ? e.message : '书签操作失败'
     }
@@ -557,6 +801,143 @@ function jumpToBookmark(bm: BookmarkDto) {
   }
 }
 
+const newHighlightPreview = computed(() => {
+  if (newHighlightSelection.value.trim()) return newHighlightSelection.value.trim()
+  if (isEpub.value) return `EPUB 进度 ${epubPct.value.toFixed(1)}%`
+  const idx = Math.max(0, Math.min(displayParagraphs.value.length - 1, newHighlightParagraphIdx.value))
+  return (displayParagraphs.value[idx] ?? chapterTitle.value ?? '').trim()
+})
+
+async function createHighlight() {
+  if (highlightBusy.value || highlightsUnsupported.value) return
+  const excerpt = newHighlightPreview.value.slice(0, 600)
+  if (!excerpt) {
+    highlightNotice.value = '暂无可高亮的正文内容。'
+    return
+  }
+  highlightBusy.value = true
+  highlightNotice.value = ''
+  const locator = isEpub.value
+    ? currentLocator.value
+    : `ch:${currentChapterIdx.value}:p:${Math.max(0, newHighlightParagraphIdx.value)}`
+  try {
+    const created = await api.createHighlight(bookId.value, {
+      chapterIdx: currentChapterIdx.value,
+      startLocator: locator,
+      endLocator: locator,
+      excerpt,
+      note: newHighlightNote.value.trim() || null,
+      color: newHighlightColor.value,
+    })
+    highlights.value = [created, ...highlights.value]
+    newHighlightNote.value = ''
+    newHighlightSelection.value = ''
+    syncHint.value = '已添加高亮'
+  } catch (e) {
+    if (isOptionalEndpointError(e)) {
+      highlightsUnsupported.value = true
+      highlightNotice.value = '高亮接口（POST /api/books/{id}/highlights）待 app-api 联调后生效。'
+    } else {
+      highlightNotice.value = e instanceof Error ? e.message : '添加高亮失败'
+    }
+  } finally {
+    highlightBusy.value = false
+  }
+}
+
+function startEditHighlight(hl: HighlightDto) {
+  editingHighlightId.value = hl.id
+  editingHighlightColor.value = normalizeHighlightColor(hl.color)
+  editingHighlightNote.value = hl.note ?? ''
+}
+
+function cancelEditHighlight() {
+  editingHighlightId.value = null
+  editingHighlightNote.value = ''
+}
+
+async function saveHighlightEdit(hl: HighlightDto) {
+  if (highlightBusy.value) return
+  highlightBusy.value = true
+  highlightNotice.value = ''
+  try {
+    const updated = await api.updateHighlight(hl.id, {
+      color: editingHighlightColor.value,
+      note: editingHighlightNote.value.trim() || null,
+    })
+    highlights.value = highlights.value.map((item) => (item.id === hl.id ? updated : item))
+    editingHighlightId.value = null
+    editingHighlightNote.value = ''
+  } catch (e) {
+    if (isOptionalEndpointError(e)) {
+      highlightsUnsupported.value = true
+      highlightNotice.value = '高亮更新接口（PATCH /api/highlights/{id}）待 app-api 联调后生效。'
+    } else {
+      highlightNotice.value = e instanceof Error ? e.message : '更新高亮失败'
+    }
+  } finally {
+    highlightBusy.value = false
+  }
+}
+
+async function removeHighlight(hl: HighlightDto) {
+  highlightNotice.value = ''
+  try {
+    await api.deleteHighlight(hl.id)
+    highlights.value = highlights.value.filter((item) => item.id !== hl.id)
+    if (editingHighlightId.value === hl.id) cancelEditHighlight()
+  } catch (e) {
+    if (isOptionalEndpointError(e)) {
+      highlightsUnsupported.value = true
+      highlightNotice.value = '高亮删除接口（DELETE /api/highlights/{id}）待 app-api 联调后生效。'
+    } else {
+      highlightNotice.value = e instanceof Error ? e.message : '删除高亮失败'
+    }
+  }
+}
+
+function jumpToHighlight(hl: HighlightDto) {
+  bookmarksOpen.value = false
+  if (isEpub.value) {
+    void epubPaneRef.value?.goTo(hl.startLocator)
+    return
+  }
+  const match = /^ch:\d+:p:(\d+)$/.exec(hl.startLocator)
+  const targetPara = match ? Number(match[1]) : null
+  const scrollToTarget = () => {
+    if (targetPara === null || prefs.mode !== 'scroll') return
+    void nextTick(() => {
+      paragraphEls.get(targetPara)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+  }
+  if (hl.chapterIdx !== currentChapterIdx.value) {
+    void loadTextChapter(hl.chapterIdx).then(scrollToTarget)
+  } else {
+    scrollToTarget()
+  }
+}
+
+function exportBookAnnotations(ext: 'md' | 'txt') {
+  const shelfItem = bookshelf.findByBookId(bookId.value)
+  const chapterTitles: Record<number, string> = {}
+  for (const ch of chapters.value) {
+    chapterTitles[ch.index] = ch.title
+  }
+  const payload = {
+    bookTitle: bookTitle.value || shelfItem?.name || `书籍-${bookId.value}`,
+    author: shelfItem?.author ?? null,
+    bookmarks: bookmarks.value,
+    highlights: highlights.value,
+    chapterTitles,
+  }
+  const content =
+    ext === 'md'
+      ? exportAnnotationsToMarkdown(payload)
+      : exportAnnotationsToTxt(payload)
+  const filename = downloadAnnotationsFile(content, payload.bookTitle, ext)
+  exportNotice.value = `已导出：${filename}`
+}
+
 // ---------- Keyboard Shortcuts ----------
 function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
@@ -566,6 +947,7 @@ function handleKeydown(ev: KeyboardEvent) {
       bookmarksOpen.value = false
       tocOpen.value = false
       settingsOpen.value = false
+      cancelEditHighlight()
       return
     }
     chromeVisible.value = true
@@ -661,6 +1043,7 @@ async function handleSourceSwitched(switched: BookshelfItemDto, candidate: Switc
 
   // Same bookId returned (no route param change -> watcher won't fire); reload chapters directly
   const activeRunGen = ++readerInitGen
+  chapterLoadedOnceForBookId = null
   loading.value = true
   error.value = ''
   optionalNotice.value = ''
@@ -689,11 +1072,13 @@ async function handleSourceSwitched(switched: BookshelfItemDto, candidate: Switc
 function handleVisibilityChange() {
   if (document.visibilityState === 'hidden') {
     void flushProgress(true)
+    void flushHeartbeat(true)
   }
 }
 
 function handleBeforeUnload() {
   void flushProgress(true)
+  void flushHeartbeat(true)
 }
 
 // ---------- Init ----------
@@ -723,6 +1108,11 @@ async function initReader() {
   paragraphs.value = []
   epubToc.value = []
   bookmarks.value = []
+  highlights.value = []
+  cancelEditHighlight()
+  tts.stop()
+  paragraphEls.clear()
+  resetHeartbeatState(Number.isFinite(activeBookId) && activeBookId > 0 ? activeBookId : null)
 
   if (!Number.isFinite(activeBookId) || activeBookId <= 0) {
     error.value = '无效的书籍 ID'
@@ -746,6 +1136,7 @@ async function initReader() {
   }
 
   void loadBookmarks()
+  void loadHighlights()
 
   if (resolvedType.value === 'LOCAL_EPUB') {
     epubReady.value = true
@@ -850,14 +1241,30 @@ watch(
 )
 
 watch(
+  () => auth.isAuthenticated,
+  (isAuth) => {
+    if (!isAuth) {
+      tts.stop()
+      ttsPanelOpen.value = false
+      stopHeartbeatLoop()
+    }
+  },
+)
+
+watch(
   () => route.params.bookId,
   () => {
     if (switchingFromBookId !== null && bookId.value !== switchingFromBookId) {
       cancelPendingProgress(switchingFromBookId)
+      heartbeatSeconds = 0
+      heartbeatChapters = 0
+      heartbeatChars = 0
       switchingFromBookId = null
     } else {
       void flushProgress()
+      void flushHeartbeat(false)
     }
+    tts.stop()
     resolvedType.value = normalizeType(route.query.type)
     bookTitle.value = typeof route.query.title === 'string' ? route.query.title : ''
     void initReader()
@@ -869,6 +1276,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', handleBeforeUnload)
   window.addEventListener('pagehide', handleBeforeUnload)
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  startHeartbeatLoop()
   void initReader()
 })
 
@@ -878,7 +1286,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('pagehide', handleBeforeUnload)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   pagedResizeObserver?.disconnect()
+  stopHeartbeatLoop()
+  tts.stop()
   void flushProgress(true)
+  void flushHeartbeat(true)
 })
 </script>
 
@@ -912,6 +1323,16 @@ onBeforeUnmount(() => {
             换源
           </button>
           <button
+            v-if="!isEpub"
+            type="button"
+            class="reader-icon-btn"
+            :class="{ active: ttsPanelOpen || tts.isActive.value }"
+            title="语音朗读 (TTS)"
+            @click="toggleTtsPanel"
+          >
+            {{ tts.isPlaying.value ? '朗读中' : '朗读' }}
+          </button>
+          <button
             type="button"
             class="reader-icon-btn"
             :class="{ active: Boolean(currentBookmark) }"
@@ -924,10 +1345,10 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="reader-icon-btn"
-            title="书签列表"
-            @click="bookmarksOpen = true"
+            title="书签、高亮与笔记"
+            @click="openAnnotationsDrawer(drawerTab)"
           >
-            书签
+            标注
           </button>
           <button
             type="button"
@@ -986,7 +1407,13 @@ onBeforeUnmount(() => {
           :style="pagedColumnStyle"
         >
           <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
-          <p v-for="(para, i) in displayParagraphs" :key="i" class="reader-paragraph">{{ para }}</p>
+          <p
+            v-for="(para, i) in displayParagraphs"
+            :key="i"
+            :ref="(el) => setParagraphRef(i, el)"
+            class="reader-paragraph"
+            :class="paragraphClasses(i)"
+          >{{ para }}</p>
         </article>
 
         <!-- Left / Center / Right tap zones -->
@@ -1033,7 +1460,13 @@ onBeforeUnmount(() => {
         </div>
         <article v-else class="reader-article">
           <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
-          <p v-for="(para, i) in displayParagraphs" :key="i" class="reader-paragraph">{{ para }}</p>
+          <p
+            v-for="(para, i) in displayParagraphs"
+            :key="i"
+            :ref="(el) => setParagraphRef(i, el)"
+            class="reader-paragraph"
+            :class="paragraphClasses(i)"
+          >{{ para }}</p>
 
           <div v-if="chapters.length > 0" class="reader-chapter-nav" @click.stop>
             <button
@@ -1059,6 +1492,110 @@ onBeforeUnmount(() => {
         </article>
       </div>
     </main>
+
+    <!-- Compact TTS Read-Aloud Bar -->
+    <Transition name="chrome-bottom">
+      <section
+        v-if="ttsPanelOpen && !isEpub"
+        class="tts-bar"
+        :class="{ 'tts-bar-dark': prefs.themeSpec.isDark }"
+        role="region"
+        aria-label="语音朗读控制栏"
+        tabindex="-1"
+        @keydown.esc.stop="closeAndStopTts"
+      >
+        <div class="row" style="justify-content: space-between; gap: 8px">
+          <div class="row" style="gap: 6px">
+            <strong style="font-size: 0.86rem">语音朗读</strong>
+            <span v-if="tts.currentIndex.value !== null" class="muted" style="font-size: 0.76rem">
+              第 {{ tts.currentIndex.value + 1 }} / {{ displayParagraphs.length }} 段
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn-icon"
+            aria-label="停止并关闭朗读"
+            @click="closeAndStopTts"
+          >
+            ×
+          </button>
+        </div>
+
+        <p v-if="!tts.supported" class="muted" style="margin: 0; font-size: 0.82rem">
+          当前浏览器不支持 Web Speech API 语音朗读，请更换支持语音合成的现代浏览器。
+        </p>
+
+        <template v-else>
+          <div class="tts-bar-row">
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="displayParagraphs.length === 0 || (tts.currentIndex.value ?? 0) <= 0"
+              @click="tts.prevParagraph()"
+            >
+              上一段
+            </button>
+            <button
+              type="button"
+              class="btn-xs"
+              :disabled="displayParagraphs.length === 0"
+              @click="tts.togglePlayPause()"
+            >
+              {{ tts.isPlaying.value ? '暂停' : tts.isPaused.value ? '继续' : '播放' }}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="!tts.isActive.value"
+              @click="tts.stop()"
+            >
+              停止
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="
+                displayParagraphs.length === 0 ||
+                (tts.currentIndex.value !== null && tts.currentIndex.value >= displayParagraphs.length - 1)
+              "
+              @click="tts.nextParagraph()"
+            >
+              下一段
+            </button>
+
+            <select
+              class="tts-select"
+              aria-label="朗读语速"
+              :value="tts.rate.value"
+              @change="handleTtsRateChange"
+            >
+              <option v-for="r in TTS_RATES" :key="r" :value="r">
+                {{ r.toFixed(r === 1 || r === 2 ? 1 : 2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1') }}x
+              </option>
+            </select>
+
+            <select
+              v-if="tts.voiceOptions.value.length > 0"
+              class="tts-select tts-voice-select"
+              aria-label="朗读声音"
+              :value="tts.selectedVoiceUri.value"
+              @change="handleTtsVoiceChange"
+            >
+              <option
+                v-for="v in tts.voiceOptions.value"
+                :key="v.voiceURI"
+                :value="v.voiceURI"
+              >
+                {{ v.name }} ({{ v.lang }})
+              </option>
+            </select>
+          </div>
+          <div v-if="tts.statusMessage.value" class="tts-status">
+            {{ tts.statusMessage.value }}
+          </div>
+        </template>
+      </section>
+    </Transition>
 
     <!-- Auto-hiding bottom bar -->
     <Transition name="chrome-bottom">
@@ -1120,7 +1657,7 @@ onBeforeUnmount(() => {
       @switched="handleSourceSwitched"
     />
 
-    <!-- Bookmarks Drawer -->
+    <!-- Bookmarks, Highlights & Notes Drawer -->
     <Teleport to="body">
       <Transition name="drawer-fade">
         <div v-if="bookmarksOpen" class="drawer-backdrop" @click.self="bookmarksOpen = false">
@@ -1129,18 +1666,71 @@ onBeforeUnmount(() => {
             :class="{ 'toc-drawer-dark': prefs.themeSpec.isDark }"
             role="dialog"
             aria-modal="true"
-            aria-label="书签列表"
+            aria-label="书签、高亮与笔记"
           >
             <div class="toc-drawer-header">
-              <h3 class="toc-title">书签（{{ bookmarks.length }}）</h3>
-              <button type="button" class="btn-icon" aria-label="关闭书签" @click="bookmarksOpen = false">×</button>
+              <h3 class="toc-title">书签与笔记</h3>
+              <button type="button" class="btn-icon" aria-label="关闭标注抽屉" @click="bookmarksOpen = false">×</button>
             </div>
-            <div style="padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1">
+
+            <div class="toc-toolbar">
+              <div class="segmented" role="tablist" aria-label="标注视图">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="drawerTab === 'bookmarks'"
+                  :class="{ active: drawerTab === 'bookmarks' }"
+                  @click="drawerTab = 'bookmarks'"
+                >
+                  书签（{{ bookmarks.length }}）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="drawerTab === 'highlights'"
+                  :class="{ active: drawerTab === 'highlights' }"
+                  @click="drawerTab = 'highlights'"
+                >
+                  高亮与笔记（{{ highlights.length }}）
+                </button>
+              </div>
+              <div class="export-btn-row">
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  style="flex: 1"
+                  @click="exportBookAnnotations('md')"
+                >
+                  导出 Markdown
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  style="flex: 1"
+                  @click="exportBookAnnotations('txt')"
+                >
+                  导出 TXT
+                </button>
+              </div>
+              <StatusBanner
+                v-if="exportNotice"
+                kind="success"
+                :message="exportNotice"
+                dismissible
+                @dismiss="exportNotice = ''"
+              />
+            </div>
+
+            <!-- Tab: Bookmarks -->
+            <div
+              v-if="drawerTab === 'bookmarks'"
+              style="padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1"
+            >
               <button type="button" :disabled="bookmarkBusy || bookmarksUnsupported" @click="toggleBookmark">
                 {{ currentBookmark ? '移除当前位置书签' : '添加当前位置书签' }}
               </button>
               <StatusBanner v-if="bookmarkNotice" kind="warning" :message="bookmarkNotice" />
-              <p v-if="bookmarks.length === 0 && !bookmarkNotice" class="muted" style="font-size: 0.9rem">
+              <p v-if="bookmarks.length === 0 && !bookmarkNotice" class="muted" style="font-size: 0.9rem; margin: 0">
                 暂无书签，点击右上角 ☆ 或按快捷键 B 添加书签。
               </p>
               <div
@@ -1155,6 +1745,147 @@ onBeforeUnmount(() => {
                   </div>
                 </button>
                 <button type="button" class="btn-ghost btn-xs" @click="removeBookmark(bm)">删除</button>
+              </div>
+            </div>
+
+            <!-- Tab: Highlights & Notes -->
+            <div
+              v-else
+              style="padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1"
+            >
+              <StatusBanner v-if="highlightNotice" kind="warning" :message="highlightNotice" />
+
+              <div v-if="!highlightsUnsupported" class="highlight-form-box stack">
+                <div class="row" style="justify-content: space-between; gap: 6px">
+                  <span style="font-size: 0.82rem; font-weight: 600">添加高亮</span>
+                  <button type="button" class="btn-ghost btn-xs" @click="captureCurrentSelection">
+                    读取选中文字
+                  </button>
+                </div>
+
+                <label v-if="!isEpub && displayParagraphs.length > 0 && !newHighlightSelection" class="field">
+                  <span class="muted" style="font-size: 0.76rem">选择当前章段落</span>
+                  <select v-model.number="newHighlightParagraphIdx" style="font-size: 0.82rem">
+                    <option v-for="(p, idx) in displayParagraphs" :key="idx" :value="idx">
+                      第 {{ idx + 1 }} 段：{{ p.slice(0, 28) }}{{ p.length > 28 ? '…' : '' }}
+                    </option>
+                  </select>
+                </label>
+
+                <div class="highlight-preview">
+                  {{ newHighlightPreview.slice(0, 140) }}{{ newHighlightPreview.length > 140 ? '…' : '' }}
+                </div>
+
+                <div class="hl-color-pills" role="group" aria-label="选择高亮颜色">
+                  <button
+                    v-for="color in HIGHLIGHT_COLORS"
+                    :key="color"
+                    type="button"
+                    class="hl-color-pill"
+                    :class="[`hl-${color}`, { active: newHighlightColor === color }]"
+                    :aria-pressed="newHighlightColor === color"
+                    @click="newHighlightColor = color"
+                  >
+                    <span class="hl-dot" :class="`hl-dot-${color}`" aria-hidden="true" />
+                    <span>{{ HIGHLIGHT_COLOR_LABELS[color] }}</span>
+                  </button>
+                </div>
+
+                <textarea
+                  v-model="newHighlightNote"
+                  class="highlight-textarea"
+                  rows="2"
+                  placeholder="可选：写下阅读笔记或想法..."
+                />
+
+                <button
+                  type="button"
+                  class="btn-sm"
+                  :disabled="highlightBusy || !newHighlightPreview"
+                  @click="createHighlight"
+                >
+                  {{ highlightBusy ? '保存中...' : '保存高亮' }}
+                </button>
+              </div>
+
+              <p
+                v-if="highlights.length === 0 && !highlightNotice"
+                class="muted"
+                style="font-size: 0.88rem; margin: 0"
+              >
+                暂无高亮与笔记。
+              </p>
+
+              <div
+                v-for="hl in highlights"
+                :key="hl.id"
+                class="highlight-item"
+                :class="`highlight-item-${normalizeHighlightColor(hl.color)}`"
+              >
+                <button type="button" class="bookmark-jump" @click="jumpToHighlight(hl)">
+                  <div class="highlight-excerpt">{{ hl.excerpt }}</div>
+                  <div v-if="hl.note && editingHighlightId !== hl.id" class="highlight-note-text">
+                    笔记：{{ hl.note }}
+                  </div>
+                  <div class="muted" style="font-size: 0.74rem">
+                    <span class="hl-tag">{{ HIGHLIGHT_COLOR_LABELS[normalizeHighlightColor(hl.color)] }}</span>
+                    · 第 {{ hl.chapterIdx + 1 }} 章 · {{ formatDateTime(hl.updatedAt || hl.createdAt) }}
+                  </div>
+                </button>
+
+                <div v-if="editingHighlightId === hl.id" class="stack" style="gap: 8px; margin-top: 8px">
+                  <div class="hl-color-pills" role="group" aria-label="修改高亮颜色">
+                    <button
+                      v-for="color in HIGHLIGHT_COLORS"
+                      :key="color"
+                      type="button"
+                      class="hl-color-pill"
+                      :class="[`hl-${color}`, { active: editingHighlightColor === color }]"
+                      :aria-pressed="editingHighlightColor === color"
+                      @click="editingHighlightColor = color"
+                    >
+                      <span class="hl-dot" :class="`hl-dot-${color}`" aria-hidden="true" />
+                      <span>{{ HIGHLIGHT_COLOR_LABELS[color] }}</span>
+                    </button>
+                  </div>
+                  <textarea
+                    v-model="editingHighlightNote"
+                    class="highlight-textarea"
+                    rows="2"
+                    placeholder="编辑笔记内容..."
+                  />
+                  <div class="row" style="justify-content: flex-end; gap: 6px">
+                    <button type="button" class="btn-ghost btn-xs" @click="cancelEditHighlight">取消</button>
+                    <button
+                      type="button"
+                      class="btn-xs"
+                      :disabled="highlightBusy"
+                      @click="saveHighlightEdit(hl)"
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <div v-else class="row" style="justify-content: flex-end; gap: 6px; margin-top: 6px">
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    :disabled="highlightsUnsupported"
+                    @click="startEditHighlight(hl)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    style="color: var(--danger)"
+                    :disabled="highlightsUnsupported"
+                    @click="removeHighlight(hl)"
+                  >
+                    删除
+                  </button>
+                </div>
               </div>
             </div>
           </aside>

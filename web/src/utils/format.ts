@@ -232,3 +232,27 @@ export function buildSwitchedReaderQuery(
   next.chapter = String(Math.max(0, chapterIdx))
   return next
 }
+
+/**
+ * Formats a reading duration in seconds into a concise Chinese human-readable label.
+ */
+export function formatReadingDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0 分钟'
+  const totalSec = Math.round(seconds)
+  if (totalSec < 60) return `${totalSec} 秒`
+  const totalMin = Math.floor(totalSec / 60)
+  if (totalMin < 60) return `${totalMin} 分钟`
+  const hours = Math.floor(totalMin / 60)
+  const remMin = totalMin % 60
+  return remMin > 0 ? `${hours} 小时 ${remMin} 分钟` : `${hours} 小时`
+}
+
+/**
+ * Formats a character count for reading stats cards.
+ */
+export function formatCharCount(chars: number): string {
+  if (!Number.isFinite(chars) || chars <= 0) return '0 字'
+  const safe = Math.round(chars)
+  if (safe < 10000) return `${safe} 字`
+  return `${(safe / 10000).toFixed(1)} 万字`
+}

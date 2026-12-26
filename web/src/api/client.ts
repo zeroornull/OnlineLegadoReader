@@ -16,13 +16,17 @@ import {
   type CreateApiKeyPayload,
   type CreateApiKeyResponse,
   type CreateBookmarkPayload,
+  type CreateHighlightPayload,
   type CreateSourcePayload,
   type CreateSubscriptionPayload,
   type ExploreCategoriesResponse,
   type HealthResponse,
+  type HighlightDto,
   type ImportSourcesResult,
   type InviteCodeDto,
   type LocalBookDto,
+  type ReadingStatsHeartbeatPayload,
+  type ReadingStatsSummaryDto,
   type SearchDoneEvent,
   type SearchResultItem,
   type SearchStatusEvent,
@@ -35,6 +39,7 @@ import {
   type SwitchSourcePayload,
   type TxtChapterContent,
   type TxtChapterMeta,
+  type UpdateHighlightPayload,
   type UpdateProgressPayload,
   type UpdateSourcePayload,
   type UpdateSubscriptionPayload,
@@ -629,4 +634,70 @@ export const api = {
   // ---------- Phase 2: Admin Diagnostics ----------
   getAdminDiagnostics: () =>
     request<AdminDiagnosticsResponse>('/admin/diagnostics'),
+
+  // ---------- Phase 3: Highlights & Notes (optional until app-api wiring) ----------
+  listHighlights: (bookId: number) =>
+    request<HighlightDto[]>(`/books/${bookId}/highlights`),
+
+  createHighlight: (bookId: number, payload: CreateHighlightPayload) =>
+    request<HighlightDto>(`/books/${bookId}/highlights`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateHighlight: (highlightId: number, payload: UpdateHighlightPayload) =>
+    request<HighlightDto>(`/highlights/${highlightId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHighlight: (highlightId: number) =>
+    request<void>(`/highlights/${highlightId}`, { method: 'DELETE' }),
+
+  // ---------- Phase 3: Reading Stats (optional until app-api wiring) ----------
+  sendReadingHeartbeat: (payload: ReadingStatsHeartbeatPayload) => {
+    const safeSeconds = Math.max(0, Math.round(payload.deltaSeconds))
+    const safeChapters = Math.max(0, Math.round(payload.deltaChapters ?? 0))
+    const safeChars = Math.max(0, Math.round(payload.deltaChars ?? 0))
+    return request<void>('/stats/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({
+        bookId: payload.bookId,
+        deltaSeconds: safeSeconds,
+        ...(safeChapters > 0 ? { deltaChapters: safeChapters } : {}),
+        ...(safeChars > 0 ? { deltaChars: safeChars } : {}),
+      }),
+    })
+  },
+
+  /** Best-effort heartbeat flush using keepalive during pagehide/visibilitychange/unmount. */
+  sendReadingHeartbeatKeepalive: (payload: ReadingStatsHeartbeatPayload): void => {
+    const token = getStoredToken()
+    if (!token) return
+    const safeSeconds = Math.max(0, Math.round(payload.deltaSeconds))
+    const safeChapters = Math.max(0, Math.round(payload.deltaChapters ?? 0))
+    const safeChars = Math.max(0, Math.round(payload.deltaChars ?? 0))
+    if (safeSeconds <= 0 && safeChapters <= 0 && safeChars <= 0) return
+    void fetch(`${API_BASE}/stats/heartbeat`, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        bookId: payload.bookId,
+        deltaSeconds: safeSeconds,
+        ...(safeChapters > 0 ? { deltaChapters: safeChapters } : {}),
+        ...(safeChars > 0 ? { deltaChars: safeChars } : {}),
+      }),
+    }).catch(() => {
+      // best effort on unload
+    })
+  },
+
+  getReadingStats: (days = 30) => {
+    const safeDays = Number.isFinite(days) ? Math.min(365, Math.max(1, Math.trunc(days))) : 30
+    return request<ReadingStatsSummaryDto>(`/stats/reading?days=${safeDays}`)
+  },
 }
