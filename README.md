@@ -1,0 +1,94 @@
+# online-reader
+
+Self-hosted, multi-user web reader shell designed for **Legado 3.0** book-source compatibility and local **TXT / EPUB** reading.
+
+> **Compliance Notice**
+> This repository is an **empty reader shell**. It ships **no copyrighted books, no built-in book sources, and no third-party content**. Users and instance administrators are solely responsible for any book sources or local files they import.
+
+## Architecture Highlights
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture decisions and phased milestones.
+
+- **Backend (`server/`)**: Modular monolith on **JDK 25 LTS + Kotlin + Ktor + Exposed + Rhino**
+  - `app-api`: Ktor HTTP/SSE API, auth (`ADMIN`/`USER`, first-user-admin, invite codes), SPA static fallback
+  - `core-db`: Exposed schema & DB factory (SQLite WAL + `synchronous=NORMAL` by default, PostgreSQL switch via env)
+  - `core-source`: Legado 3.0 book-source models, sandboxed Rhino JS engine (`ClassShutter` + instruction/time limit), rule cache & bridge interfaces
+  - `core-crawler`: Shared OkHttp client with DNS-level SSRF guard (blocks loopback, private, link-local, multicast, cloud metadata across redirects), per-host rate limiter/circuit breaker, and `SingleFlight` deduplicator
+  - `core-cache`: L1 Caffeine + L2 Zstd-compressed chapter cache
+  - `core-localbook`: Streaming TXT charset detection & chapter splitter; EPUB magic/size/Zip-Bomb validator with UUID storage
+- **Frontend (`web/`)**: **Vue 3 + Vite + TypeScript + Pinia + Vue Router + PWA + `foliate-js`**
+- **Deployment (`deploy/`)**: Multi-stage Docker build (Node + JDK 25 with `-XX:+UseCompactObjectHeaders`) and Docker Compose with an optional network-isolated Chromium CDP `webview` sidecar profile.
+
+## Repository Layout
+
+```text
+online-reader/
+├── docs/ARCHITECTURE.md
+├── server/
+│   ├── app-api/
+│   ├── core-db/
+│   ├── core-source/
+│   ├── core-crawler/
+│   ├── core-cache/
+│   └── core-localbook/
+├── web/
+├── deploy/
+│   ├── Dockerfile
+│   └── docker-compose.yml
+├── .env.example
+├── LICENSE                  # GNU General Public License v3.0
+└── README.md
+```
+
+## Quick Start
+
+### 1. Environment Configuration
+
+```bash
+cp .env.example .env
+# Edit .env and set a strong AUTH_SECRET before exposing to any network.
+```
+
+### 2. Local Development
+
+**Backend (JDK 25+):**
+
+```bash
+cd server
+./gradlew test
+./gradlew :app-api:run
+```
+
+On Windows PowerShell:
+
+```powershell
+cd server
+.\gradlew.bat test
+.\gradlew.bat :app-api:run
+```
+
+**Frontend (Node 20+):**
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+Vite dev server proxies `/api` to `http://127.0.0.1:8080`.
+
+### 3. Docker Compose
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+Optional isolated Chromium CDP sidecar (for Legado `webView` sources):
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile webview up --build -d
+```
+
+## License
+
+Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).

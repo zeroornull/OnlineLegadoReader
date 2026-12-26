@@ -1,0 +1,105 @@
+package com.onlinereader.api
+
+import com.onlinereader.db.DatabaseFactory
+import com.onlinereader.localbook.BookValidationException
+import com.onlinereader.localbook.EpubValidator
+import com.onlinereader.localbook.LocalBookStorage
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationStopped
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.autohead.AutoHeadResponse
+import io.ktor.server.plugins.calllogging.CallLogging
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.cors.routing.CORS
+import io.ktor.server.plugins.partialcontent.PartialContent
+import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.response.respond
+import io.ktor.server.routing.routing
+import io.ktor.server.sse.SSE
+import kotlinx.serialization.json.Json
+import java.net.URI
+
+fun main() {
+    val config = AppConfig.fromEnv()
+    embeddedServer(CIO, host = config.host, port = config.port) {
+        onlineReaderModule(config)
+    }.start(wait = true)
+}
+
+fun Application.onlineReaderModule(config: AppConfig) {
+    val dbHandle = DatabaseFactory.init(config.database)
+    monitor.subscribe(ApplicationStopped) {
+        dbHandle.close()
+    }
+
+    val authService = AuthService(
+        db = dbHandle.database,
+        secret = config.authSecret,
+        tokenTtlSeconds = config.tokenTtlSeconds,
+        requireInviteCode = config.requireInviteCode,
+    )
+    val bookStorage = LocalBookStorage(config.dataDir.resolve("uploads"))
+    val epubValidator = EpubValidator(maxFileBytes = config.maxUploadBytes)
+
+    install(CallLogging)
+    install(AutoHeadResponse)
+    install(PartialContent)
+    install(SSE)
+    install(ContentNegotiation) {
+        json(
+            Json {
+                ignoreUnknownKeys = true
+                encodeDefaults = true
+            },
+        )
+    }
+    install(CORS) {
+        allowMethod(HttpMethod.Options)
+        allowMethod(HttpMethod.Get)
+        allowMethod(HttpMethod.Post)
+        allowMethod(HttpMethod.Put)
+        allowMethod(HttpMethod.Delete)
+        allowHeader(HttpHeaders.Authorization)
+        allowHeader(HttpHeaders.ContentType)
+        allowHeader(HttpHeaders.Range)
+        exposeHeader(HttpHeaders.AcceptRanges)
+        exposeHeader(HttpHeaders.ContentRange)
+        exposeHeader(HttpHeaders.ContentLength)
+        config.corsAllowedOrigins.forEach { origin ->
+            runCatching { URI(origin) }.getOrNull()?.let { uri ->
+                val hostPort = if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host
+                if (!hostPort.isNullOrBlank()) {
+                    allowHost(hostPort, schemes = listOf(uri.scheme ?: "http"))
+                }
+            }
+        }
+    }
+    install(StatusPages) {
+        exception<AuthException> { call, cause ->
+            call.respond(HttpStatusCode.fromValue(cause.statusCode), ErrorResponse(cause.message ?: "Auth error"))
+        }
+        exception<BookValidationException> { call, cause ->
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse(cause.message ?: "Invalid book upload"))
+        }
+        exception<Throwable> { call, cause ->
+            call.application.environment.log.error("Unhandled exception", cause)
+            call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Internal server error"))
+        }
+    }
+
+    routing {
+        registerApiRoutes(
+            config = config,
+            dbHandle = dbHandle,
+            authService = authService,
+            bookStorage = bookStorage,
+            epubValidator = epubValidator,
+        )
+    }
+}
