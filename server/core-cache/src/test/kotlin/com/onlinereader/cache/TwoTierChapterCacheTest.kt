@@ -225,4 +225,101 @@ class TwoTierChapterCacheTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `stats tracks L1 hits, misses, evictions, L2 hits, misses, size, and TOC L1 hits and misses`() {
+        val dir = Files.createTempDirectory("online-reader-stats-test")
+        try {
+            val l2 = FileL2ChapterStore(dir)
+            val cache = TwoTierChapterCache(l2, maxL1Entries = 1)
+
+            val k1 = ChapterCacheKey.publicChapterKey("s", "b", "/1")
+            val k2 = ChapterCacheKey.publicChapterKey("s", "b", "/2")
+            val kMissing = ChapterCacheKey.publicChapterKey("s", "b", "/missing")
+            val tocKey = ChapterCacheKey.publicTocKey("s", "b")
+
+            // Miss on both L1 and L2
+            assertNull(cache.get(kMissing))
+
+            val ch1 = CachedChapter(k1, "Ch 1", "content-one-".repeat(20), 1_000L)
+            val ch2 = CachedChapter(k2, "Ch 2", "content-two-".repeat(20), 1_000L)
+            cache.put(ch1)
+            // L1 hit on ch1
+            assertNotNull(cache.get(k1))
+
+            // Inserting ch2 exceeds maxL1Entries=1; calling stats() runs Caffeine maintenance so eviction completes deterministically
+            cache.put(ch2)
+            assertTrue(cache.stats().l1EvictionCount >= 1L)
+            assertEquals(ch1, cache.get(k1)) // L1 miss -> L2 hit (and evicts ch2)
+
+            val toc = CachedToc(tocKey, "b", "s", chapters = listOf(CachedTocEntry(0, "Ch 1", "/1")), fetchedAt = 1_000L)
+            cache.putToc(toc)
+            assertNotNull(cache.getToc(tocKey)) // TOC L1 hit
+
+            val coldCache = TwoTierChapterCache(l2, maxL1Entries = 2)
+            assertNotNull(coldCache.getToc(tocKey)) // TOC L1 miss -> L2 hit
+            assertNotNull(coldCache.getToc(tocKey)) // TOC L1 hit
+
+            val stats = cache.stats()
+            assertEquals(1L, stats.l1HitCount)
+            assertEquals(2L, stats.l1MissCount)
+            assertTrue(stats.l1EvictionCount >= 1L)
+            assertEquals(1L, stats.l2HitCount)
+            assertEquals(1L, stats.l2MissCount)
+            assertEquals(3, stats.l2EntryCount)
+            assertTrue(stats.l2TotalBytes > 0L)
+            assertEquals(1L, stats.tocL1HitCount)
+            assertEquals(0L, stats.tocL1MissCount)
+
+            val coldStats = coldCache.stats()
+            assertEquals(1L, coldStats.tocL1HitCount)
+            assertEquals(1L, coldStats.tocL1MissCount)
+            assertEquals(1L, coldStats.l2HitCount)
+            assertEquals(0L, coldStats.l2MissCount)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `PlainTextGuard keeps default mode strict while TECHNICAL_TEXT allows prose tag mentions and blocks HTML documents`() {
+        val dir = Files.createTempDirectory("online-reader-mode-test")
+        try {
+            val prose = "第一章 网页基础\n每个网页通常以 <html> 作为根元素，并包含 <head>、<body> 与 <script> 概念。"
+            val fullDoc = "<!DOCTYPE html><html><head><title>404</title></head><body>Not Found</body></html>"
+            val errorPageWithPrefix = "Error 502\n<html><body>Bad Gateway</body></html>"
+            val leadingRoot = "  <html lang=\"zh-CN\">\n<head>"
+            val scriptPayload = "Notice\n<script>window.location='/verify'</script>"
+            val scriptAttrTruncated = "Please wait\n<script type=\"text/javascript\">var x = 1;"
+            val closingTag = "Some text </html>"
+
+            // Default PLAIN_TEXT stays strict
+            assertTrue(PlainTextGuard.looksLikeRawHtml(prose))
+            assertTrue(PlainTextGuard.looksLikeRawHtml(fullDoc))
+            assertTrue(PlainTextGuard.looksLikeRawHtml(scriptPayload))
+
+            // TECHNICAL_TEXT allows inline prose discussing tag names
+            assertFalse(PlainTextGuard.looksLikeRawHtml(prose, ChapterContentMode.TECHNICAL_TEXT))
+
+            // TECHNICAL_TEXT still blocks real HTML documents, roots, closing tags, scripts, and attributed tags
+            listOf(fullDoc, errorPageWithPrefix, leadingRoot, scriptPayload, scriptAttrTruncated, closingTag).forEach { sample ->
+                assertTrue(
+                    PlainTextGuard.looksLikeRawHtml(sample, ChapterContentMode.TECHNICAL_TEXT),
+                    "Expected TECHNICAL_TEXT to reject: $sample",
+                )
+            }
+
+            val l2 = FileL2ChapterStore(dir)
+            val techCache = TwoTierChapterCache(l2, contentMode = ChapterContentMode.TECHNICAL_TEXT)
+            val k = ChapterCacheKey.publicChapterKey("tech-src", "html-book", "/ch/1")
+            techCache.put(CachedChapter(k, "HTML 入门", prose, 1_000L))
+            assertEquals(prose, techCache.get(k)?.content)
+
+            assertFailsWith<IllegalArgumentException> {
+                techCache.put(CachedChapter(k, "Error", errorPageWithPrefix, 1_000L))
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

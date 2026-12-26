@@ -16,6 +16,7 @@ import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.exists
 
 enum class CacheScope {
@@ -139,6 +140,23 @@ object ChapterCacheKey {
 }
 
 /**
+ * Controls how strictly [PlainTextGuard] validates cached chapter/intro text.
+ */
+enum class ChapterContentMode {
+    /**
+     * Strict default guard rejecting any HTML document root or `<script>` opening tag.
+     */
+    PLAIN_TEXT,
+
+    /**
+     * Opt-in mode for technical/programming books that discuss literal inline tags such as
+     * `<html>` or `<script>`. Still rejects full HTML document envelopes, leading structural
+     * tags, document tags with attributes, closing document tags, and paired `<script>...</script>`.
+     */
+    TECHNICAL_TEXT,
+}
+
+/**
  * Guard preventing raw HTML documents from being persisted into plain-text chapter cache.
  */
 object PlainTextGuard {
@@ -147,14 +165,47 @@ object PlainTextGuard {
         RegexOption.IGNORE_CASE,
     )
 
-    fun looksLikeRawHtml(text: String): Boolean {
+    private val doctypePattern = Regex("""<!doctype\s+html\b""", RegexOption.IGNORE_CASE)
+    private val leadingHtmlRootPattern = Regex(
+        """^\s*<(?:html|head|body|script)(?:\s|>)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val closingHtmlDocTagPattern = Regex(
+        """</\s*(?:html|head|body)\s*>""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val pairedScriptTagPattern = Regex(
+        """<\s*script\b[^>]*>[\s\S]*?</\s*script\s*>""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val structuralTagWithAttrsPattern = Regex(
+        """<\s*(?:html|head|body|script)\s+[a-z][a-z0-9-]*\s*=""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun looksLikeRawHtml(
+        text: String,
+        mode: ChapterContentMode = ChapterContentMode.PLAIN_TEXT,
+    ): Boolean {
         if (text.isEmpty()) return false
         val sample = if (text.length > 8192) text.substring(0, 8192) else text
-        return rawHtmlDocPattern.containsMatchIn(sample)
+        return when (mode) {
+            ChapterContentMode.PLAIN_TEXT -> rawHtmlDocPattern.containsMatchIn(sample)
+            ChapterContentMode.TECHNICAL_TEXT ->
+                doctypePattern.containsMatchIn(sample) ||
+                    leadingHtmlRootPattern.containsMatchIn(sample) ||
+                    closingHtmlDocTagPattern.containsMatchIn(sample) ||
+                    pairedScriptTagPattern.containsMatchIn(sample) ||
+                    structuralTagWithAttrsPattern.containsMatchIn(sample)
+        }
     }
 
-    fun assertNotRawHtml(label: String, text: String) {
-        require(!looksLikeRawHtml(text)) {
+    fun assertNotRawHtml(
+        label: String,
+        text: String,
+        mode: ChapterContentMode = ChapterContentMode.PLAIN_TEXT,
+    ) {
+        require(!looksLikeRawHtml(text, mode)) {
             "Refusing to cache raw HTML document in $label; extract plain text first"
         }
     }
@@ -196,6 +247,18 @@ data class L2EvictionStats(
     val remainingBytes: Long = 0L,
 )
 
+data class CacheStatsSnapshot(
+    val l1HitCount: Long = 0L,
+    val l1MissCount: Long = 0L,
+    val l1EvictionCount: Long = 0L,
+    val l2HitCount: Long = 0L,
+    val l2MissCount: Long = 0L,
+    val l2EntryCount: Int = 0,
+    val l2TotalBytes: Long = 0L,
+    val tocL1HitCount: Long = 0L,
+    val tocL1MissCount: Long = 0L,
+)
+
 interface L2ChapterStore {
     fun get(cacheKey: String): ByteArray?
     fun put(cacheKey: String, compressedPayload: ByteArray)
@@ -221,6 +284,7 @@ interface ChapterCache {
     }
     fun evictExpired(maxAge: Duration, nowMs: Long = System.currentTimeMillis()): Int = 0
     fun trimL2ToMaxBytes(maxTotalBytes: Long): L2EvictionStats = L2EvictionStats()
+    fun stats(): CacheStatsSnapshot = CacheStatsSnapshot()
 }
 
 /**
@@ -460,6 +524,7 @@ class TwoTierChapterCache(
     private val maxUncompressedBytes: Int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val rejectRawHtml: Boolean = true,
+    private val contentMode: ChapterContentMode = ChapterContentMode.PLAIN_TEXT,
 ) : ChapterCache {
 
     init {
@@ -470,37 +535,55 @@ class TwoTierChapterCache(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val l1HitCount = AtomicLong(0L)
+    private val l1MissCount = AtomicLong(0L)
+    private val l2HitCount = AtomicLong(0L)
+    private val l2MissCount = AtomicLong(0L)
+    private val tocL1HitCount = AtomicLong(0L)
+    private val tocL1MissCount = AtomicLong(0L)
+
     private val l1 = Caffeine.newBuilder()
         .maximumSize(maxL1Entries)
         .expireAfterAccess(l1ExpireAfterAccess)
+        .recordStats()
         .build<String, CachedChapter>()
 
     private val l1Toc = Caffeine.newBuilder()
         .maximumSize(maxOf(200L, maxL1Entries / 4))
         .expireAfterAccess(l1ExpireAfterAccess)
+        .recordStats()
         .build<String, CachedToc>()
 
     override fun get(cacheKey: String): CachedChapter? {
         require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
         l1.getIfPresent(cacheKey)?.let { cached ->
             if (!isExpired(cached.fetchedAt)) {
+                l1HitCount.incrementAndGet()
                 return cached
             }
             invalidate(cacheKey)
+            l1MissCount.incrementAndGet()
             return null
         }
 
-        val compressed = l2.get(cacheKey) ?: return null
+        l1MissCount.incrementAndGet()
+        val compressed = l2.get(cacheKey) ?: run {
+            l2MissCount.incrementAndGet()
+            return null
+        }
         val chapter = try {
             val raw = decompressBounded(compressed)
             json.decodeFromString(CachedChapter.serializer(), raw.toString(Charsets.UTF_8))
         } catch (_: Exception) {
+            l2MissCount.incrementAndGet()
             return null
         }
         if (chapter.cacheKey != cacheKey || isExpired(chapter.fetchedAt)) {
             invalidate(cacheKey)
+            l2MissCount.incrementAndGet()
             return null
         }
+        l2HitCount.incrementAndGet()
         l1.put(cacheKey, chapter)
         return chapter
     }
@@ -508,7 +591,7 @@ class TwoTierChapterCache(
     override fun put(chapter: CachedChapter) {
         require(chapter.cacheKey.isNotBlank()) { "chapter.cacheKey must not be blank" }
         if (rejectRawHtml) {
-            PlainTextGuard.assertNotRawHtml("chapter '${chapter.cacheKey}'", chapter.content)
+            PlainTextGuard.assertNotRawHtml("chapter '${chapter.cacheKey}'", chapter.content, contentMode)
         }
         val raw = json.encodeToString(CachedChapter.serializer(), chapter).toByteArray(Charsets.UTF_8)
         require(raw.size <= maxUncompressedBytes) {
@@ -558,23 +641,32 @@ class TwoTierChapterCache(
         require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
         l1Toc.getIfPresent(cacheKey)?.let { cached ->
             if (!isExpired(cached.fetchedAt)) {
+                tocL1HitCount.incrementAndGet()
                 return cached
             }
             invalidateToc(cacheKey)
+            tocL1MissCount.incrementAndGet()
             return null
         }
 
-        val compressed = l2.get(cacheKey) ?: return null
+        tocL1MissCount.incrementAndGet()
+        val compressed = l2.get(cacheKey) ?: run {
+            l2MissCount.incrementAndGet()
+            return null
+        }
         val toc = try {
             val raw = decompressBounded(compressed)
             json.decodeFromString(CachedToc.serializer(), raw.toString(Charsets.UTF_8))
         } catch (_: Exception) {
+            l2MissCount.incrementAndGet()
             return null
         }
         if (toc.cacheKey != cacheKey || isExpired(toc.fetchedAt)) {
             invalidateToc(cacheKey)
+            l2MissCount.incrementAndGet()
             return null
         }
+        l2HitCount.incrementAndGet()
         l1Toc.put(cacheKey, toc)
         return toc
     }
@@ -584,7 +676,7 @@ class TwoTierChapterCache(
         require(toc.bookKey.isNotBlank()) { "toc.bookKey must not be blank" }
         require(toc.sourceId.isNotBlank()) { "toc.sourceId must not be blank" }
         if (rejectRawHtml && toc.intro != null) {
-            PlainTextGuard.assertNotRawHtml("TOC intro '${toc.cacheKey}'", toc.intro)
+            PlainTextGuard.assertNotRawHtml("TOC intro '${toc.cacheKey}'", toc.intro, contentMode)
         }
         val raw = json.encodeToString(CachedToc.serializer(), toc).toByteArray(Charsets.UTF_8)
         require(raw.size <= maxUncompressedBytes) {
@@ -610,6 +702,21 @@ class TwoTierChapterCache(
 
     override fun trimL2ToMaxBytes(maxTotalBytes: Long): L2EvictionStats =
         l2.trimToMaxBytes(maxTotalBytes)
+
+    override fun stats(): CacheStatsSnapshot {
+        l1.cleanUp()
+        return CacheStatsSnapshot(
+            l1HitCount = l1HitCount.get(),
+            l1MissCount = l1MissCount.get(),
+            l1EvictionCount = l1.stats().evictionCount(),
+            l2HitCount = l2HitCount.get(),
+            l2MissCount = l2MissCount.get(),
+            l2EntryCount = l2.entryCount(),
+            l2TotalBytes = l2.totalBytes(),
+            tocL1HitCount = tocL1HitCount.get(),
+            tocL1MissCount = tocL1MissCount.get(),
+        )
+    }
 
     private fun isExpired(fetchedAtMs: Long): Boolean {
         val ttl = l2Ttl ?: return false

@@ -18,7 +18,7 @@ class SourceCircuitBreaker(
     private val cooldownMs: Long = 60_000L,
     private val halfOpenMaxProbes: Int = 1,
     private val halfOpenSuccessThreshold: Int = 1,
-    private val clockMs: () -> Long = System::currentTimeMillis,
+    internal val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     init {
         require(failureThreshold >= 1) { "failureThreshold must be >= 1" }
@@ -27,18 +27,20 @@ class SourceCircuitBreaker(
         require(halfOpenSuccessThreshold >= 1) { "halfOpenSuccessThreshold must be >= 1" }
     }
 
-    private class Entry {
+    private class Entry(initialActivityMs: Long) {
         val lock = Any()
         var state: CircuitState = CircuitState.CLOSED
         var failStreak: Int = 0
         var openUntilMs: Long = 0L
         var halfOpenInFlight: Int = 0
         var halfOpenSuccesses: Int = 0
+        var lastActivityMs: Long = initialActivityMs
     }
 
     private val entries = ConcurrentHashMap<String, Entry>()
 
-    private fun entry(sourceId: String): Entry = entries.computeIfAbsent(sourceId) { Entry() }
+    private fun entry(sourceId: String, now: Long = clockMs()): Entry =
+        entries.computeIfAbsent(sourceId) { Entry(now) }
 
     fun state(sourceId: String): CircuitState {
         val e = entries[sourceId] ?: return CircuitState.CLOSED
@@ -70,9 +72,10 @@ class SourceCircuitBreaker(
      * - HALF_OPEN: admits while in-flight probes < [halfOpenMaxProbes].
      */
     fun tryAcquire(sourceId: String): Boolean {
-        val e = entry(sourceId)
         val now = clockMs()
+        val e = entry(sourceId, now)
         synchronized(e.lock) {
+            e.lastActivityMs = now
             return when (effectiveStateLocked(e, now)) {
                 CircuitState.CLOSED -> true
                 CircuitState.OPEN -> false
@@ -94,8 +97,10 @@ class SourceCircuitBreaker(
     }
 
     fun recordSuccess(sourceId: String) {
-        val e = entry(sourceId)
+        val now = clockMs()
+        val e = entry(sourceId, now)
         synchronized(e.lock) {
+            e.lastActivityMs = now
             when (e.state) {
                 CircuitState.CLOSED -> {
                     e.failStreak = 0
@@ -125,9 +130,10 @@ class SourceCircuitBreaker(
     }
 
     fun recordFailure(sourceId: String) {
-        val e = entry(sourceId)
         val now = clockMs()
+        val e = entry(sourceId, now)
         synchronized(e.lock) {
+            e.lastActivityMs = now
             e.failStreak++
             when (e.state) {
                 CircuitState.CLOSED -> {
@@ -160,6 +166,41 @@ class SourceCircuitBreaker(
 
     fun reset(sourceId: String) {
         entries.remove(sourceId)
+    }
+
+    fun trackedCount(): Int = entries.size
+
+    fun evictStale(maxIdleMs: Long, nowMs: Long = clockMs()): Int {
+        require(maxIdleMs >= 0L) { "maxIdleMs must be >= 0" }
+        var evicted = 0
+        for (sourceId in entries.keys.toList()) {
+            if (removeIfIdle(sourceId, maxIdleMs, nowMs)) {
+                evicted++
+            }
+        }
+        return evicted
+    }
+
+    internal fun contains(sourceId: String): Boolean = entries.containsKey(sourceId)
+
+    internal fun trackedIds(): Set<String> = entries.keys.toHashSet()
+
+    internal fun lastActivityMs(sourceId: String): Long? {
+        val e = entries[sourceId] ?: return null
+        synchronized(e.lock) {
+            return e.lastActivityMs
+        }
+    }
+
+    internal fun removeIfIdle(sourceId: String, maxIdleMs: Long, nowMs: Long): Boolean {
+        val e = entries[sourceId] ?: return false
+        synchronized(e.lock) {
+            return if (nowMs - e.lastActivityMs >= maxIdleMs) {
+                entries.remove(sourceId, e)
+            } else {
+                false
+            }
+        }
     }
 
     private fun effectiveStateLocked(e: Entry, now: Long): CircuitState {
@@ -200,13 +241,16 @@ class SourceHealthTracker(
     val circuitBreaker: SourceCircuitBreaker = SourceCircuitBreaker(),
     private val emaAlpha: Double = 0.25,
     private val latencyWindowSize: Int = 64,
+    val maxTrackedSources: Int = DEFAULT_MAX_TRACKED_SOURCES,
+    private val clockMs: () -> Long = circuitBreaker.clockMs,
 ) {
     init {
         require(emaAlpha > 0.0 && emaAlpha <= 1.0) { "emaAlpha must be in (0, 1]" }
         require(latencyWindowSize >= 1) { "latencyWindowSize must be >= 1" }
+        require(maxTrackedSources >= 1) { "maxTrackedSources must be >= 1" }
     }
 
-    private class SourceMetrics(windowSize: Int) {
+    private class SourceMetrics(windowSize: Int, initialActivityMs: Long) {
         val lock = Any()
         var successCount: Long = 0L
         var failureCount: Long = 0L
@@ -216,32 +260,54 @@ class SourceHealthTracker(
         val latencyRing = LongArray(windowSize)
         var ringWriteIdx: Int = 0
         var ringCount: Int = 0
+        var lastActivityMs: Long = initialActivityMs
     }
 
     private val metrics = ConcurrentHashMap<String, SourceMetrics>()
+    private val evictionLock = Any()
 
-    private fun metricsFor(sourceId: String): SourceMetrics =
-        metrics.computeIfAbsent(sourceId) { SourceMetrics(latencyWindowSize) }
+    private fun metricsFor(sourceId: String, nowMs: Long): Pair<SourceMetrics, Boolean> {
+        var created = false
+        val m = metrics.computeIfAbsent(sourceId) {
+            created = true
+            SourceMetrics(latencyWindowSize, nowMs)
+        }
+        return m to created
+    }
 
-    fun tryAcquire(sourceId: String): Boolean = circuitBreaker.tryAcquire(sourceId)
+    fun tryAcquire(sourceId: String): Boolean {
+        val isNewInBreaker = !circuitBreaker.contains(sourceId)
+        val acquired = circuitBreaker.tryAcquire(sourceId)
+        if (isNewInBreaker) {
+            enforceMaxTracked(protectedSourceId = sourceId)
+        }
+        return acquired
+    }
 
     fun releaseProbeOnCancel(sourceId: String) = circuitBreaker.releaseProbeOnCancel(sourceId)
 
     fun circuitState(sourceId: String): CircuitState = circuitBreaker.state(sourceId)
 
     fun recordSuccess(sourceId: String, latencyMs: Long) {
+        val now = clockMs()
         val clampedLatency = latencyMs.coerceAtLeast(0L)
-        val m = metricsFor(sourceId)
+        val (m, created) = metricsFor(sourceId, now)
         synchronized(m.lock) {
+            m.lastActivityMs = now
             m.successCount++
             recordLatencyLocked(m, clampedLatency)
         }
         circuitBreaker.recordSuccess(sourceId)
+        if (created) {
+            enforceMaxTracked(protectedSourceId = sourceId)
+        }
     }
 
     fun recordFailure(sourceId: String, latencyMs: Long? = null, isTimeout: Boolean = false) {
-        val m = metricsFor(sourceId)
+        val now = clockMs()
+        val (m, created) = metricsFor(sourceId, now)
         synchronized(m.lock) {
+            m.lastActivityMs = now
             m.failureCount++
             if (isTimeout) {
                 m.timeoutCount++
@@ -251,6 +317,9 @@ class SourceHealthTracker(
             }
         }
         circuitBreaker.recordFailure(sourceId)
+        if (created) {
+            enforceMaxTracked(protectedSourceId = sourceId)
+        }
     }
 
     fun snapshot(sourceId: String): SourceHealthSnapshot {
@@ -352,6 +421,106 @@ class SourceHealthTracker(
         circuitBreaker.reset(sourceId)
     }
 
+    fun trackedCount(): Int = allTrackedIds().size
+
+    /**
+     * Returns snapshots for all currently tracked sources ordered by descending
+     * [SourceHealthSnapshot.healthScore], ascending [SourceHealthSnapshot.avgLatencyMs],
+     * then ascending [SourceHealthSnapshot.sourceId].
+     */
+    fun allSnapshots(): List<SourceHealthSnapshot> =
+        allTrackedIds()
+            .map { snapshot(it) }
+            .sortedWith(
+                compareByDescending<SourceHealthSnapshot> { it.healthScore }
+                    .thenBy { it.avgLatencyMs }
+                    .thenBy { it.sourceId },
+            )
+
+    /**
+     * Evicts tracked sources (from both metrics and circuit breaker) that have been idle
+     * for at least [maxIdleMs] milliseconds relative to [nowMs]. Returns the number of evicted sources.
+     */
+    fun evictStale(maxIdleMs: Long, nowMs: Long = clockMs()): Int {
+        require(maxIdleMs >= 0L) { "maxIdleMs must be >= 0" }
+        var evicted = 0
+        synchronized(evictionLock) {
+            for (sourceId in allTrackedIds()) {
+                val lastActive = lastActivityMs(sourceId) ?: continue
+                if (nowMs - lastActive < maxIdleMs) {
+                    continue
+                }
+                var removedAny = false
+                val m = metrics[sourceId]
+                if (m != null) {
+                    val cbLast = circuitBreaker.lastActivityMs(sourceId)
+                    val mIdle = synchronized(m.lock) {
+                        val combined = if (cbLast != null) maxOf(m.lastActivityMs, cbLast) else m.lastActivityMs
+                        if (nowMs - combined >= maxIdleMs) {
+                            metrics.remove(sourceId, m)
+                        } else {
+                            false
+                        }
+                    }
+                    if (mIdle) {
+                        removedAny = true
+                    }
+                }
+                if (circuitBreaker.removeIfIdle(sourceId, maxIdleMs, nowMs)) {
+                    removedAny = true
+                }
+                if (removedAny) {
+                    evicted++
+                }
+            }
+        }
+        return evicted
+    }
+
+    private fun allTrackedIds(): Set<String> {
+        val ids = LinkedHashSet<String>(metrics.keys)
+        ids.addAll(circuitBreaker.trackedIds())
+        return ids
+    }
+
+    private fun lastActivityMs(sourceId: String): Long? {
+        val mLast = metrics[sourceId]?.let { m ->
+            synchronized(m.lock) { m.lastActivityMs }
+        }
+        val cbLast = circuitBreaker.lastActivityMs(sourceId)
+        return when {
+            mLast != null && cbLast != null -> maxOf(mLast, cbLast)
+            mLast != null -> mLast
+            else -> cbLast
+        }
+    }
+
+    private fun enforceMaxTracked(protectedSourceId: String) {
+        if (metrics.size <= maxTrackedSources && circuitBreaker.trackedCount() <= maxTrackedSources) {
+            if (metrics.size + circuitBreaker.trackedCount() <= maxTrackedSources) {
+                return
+            }
+        }
+        synchronized(evictionLock) {
+            val allIds = allTrackedIds()
+            val excess = allIds.size - maxTrackedSources
+            if (excess <= 0) return
+
+            val victims = allIds
+                .asSequence()
+                .filter { it != protectedSourceId }
+                .map { id -> id to (lastActivityMs(id) ?: Long.MIN_VALUE) }
+                .sortedWith(compareBy<Pair<String, Long>> { it.second }.thenBy { it.first })
+                .take(excess)
+                .map { it.first }
+                .toList()
+
+            for (id in victims) {
+                reset(id)
+            }
+        }
+    }
+
     private fun recordLatencyLocked(m: SourceMetrics, latencyMs: Long) {
         m.avgLatencyMs = if (!m.hasLatencySample) {
             m.hasLatencySample = true
@@ -410,5 +579,6 @@ class SourceHealthTracker(
 
     companion object {
         const val DEFAULT_UNTESTED_SCORE: Double = 75.0
+        const val DEFAULT_MAX_TRACKED_SOURCES: Int = 2_000
     }
 }
