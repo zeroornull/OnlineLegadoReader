@@ -60,6 +60,24 @@ fun Application.onlineReaderModule(
     servicesOverride: AppServices? = null,
 ) {
     val services = servicesOverride ?: AppServices(config)
+    if (services.userSourceStateRepo.isEncryptionConfigured) {
+        runCatching {
+            services.maintenanceRepo.migrateLegacyVariablesJsonToEncrypted(services.userSourceStateRepo)
+        }.onSuccess { result ->
+            if (result.migratedCount > 0 || result.remainingCount > 0) {
+                environment.log.info(
+                    "Legacy user_source_state variables_json migration: migrated={}, remaining={}",
+                    result.migratedCount,
+                    result.remainingCount,
+                )
+            }
+        }.onFailure { err ->
+            environment.log.warn(
+                "Legacy user_source_state variables_json migration failed: {}",
+                err.javaClass.simpleName,
+            )
+        }
+    }
     monitor.subscribe(ApplicationStopped) {
         services.close()
     }

@@ -19,7 +19,10 @@ import com.onlinereader.crawler.SsrfGuard
 import com.onlinereader.db.ApiKeyRepository
 import com.onlinereader.db.DatabaseFactory
 import com.onlinereader.db.DatabaseHandle
+import com.onlinereader.db.MaintenanceRepository
+import com.onlinereader.db.ReadingStatsRepository
 import com.onlinereader.db.SecretCipher
+import com.onlinereader.db.UserHighlightRepository
 import com.onlinereader.db.UserSourceStateRepository
 import com.onlinereader.localbook.EpubMetadataExtractor
 import com.onlinereader.localbook.EpubValidator
@@ -122,6 +125,18 @@ class AppServices(
         database = dbHandle.database,
     )
 
+    val userHighlightRepo: UserHighlightRepository = UserHighlightRepository(
+        database = dbHandle.database,
+    )
+
+    val readingStatsRepo: ReadingStatsRepository = ReadingStatsRepository(
+        database = dbHandle.database,
+    )
+
+    val maintenanceRepo: MaintenanceRepository = MaintenanceRepository(
+        database = dbHandle.database,
+    )
+
     val authService: AuthService = AuthService(
         db = dbHandle.database,
         secret = config.authSecret,
@@ -148,6 +163,9 @@ class AppServices(
     )
     val subscriptionSyncRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
         maxRequests = 10,
+    )
+    val readingHeartbeatRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = 60,
     )
 
     private val activeSearchesByUser = ConcurrentHashMap<Long, AtomicInteger>()

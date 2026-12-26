@@ -456,6 +456,7 @@ data class SwitchSourceRequest(
     val sourceId: Long,
     val bookUrl: String,
     val latestChapter: String? = null,
+    val migrateAnnotations: Boolean = true,
 )
 
 @Serializable
@@ -516,4 +517,83 @@ data class AdminDiagnosticsResponse(
     val cache: CacheStatsDto,
     val sources: List<SourceHealthDto>,
     val activeEnv: ActiveEnvDiagnosticsDto,
+)
+
+// ---------- Phase 3 DTOs ----------
+
+@Serializable
+data class HighlightDto(
+    val id: Long,
+    val bookId: Long,
+    val chapterIdx: Int,
+    val startLocator: String,
+    val endLocator: String? = null,
+    val excerpt: String,
+    val note: String? = null,
+    val color: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
+@Serializable
+data class CreateHighlightRequest(
+    val chapterIdx: Int,
+    val startLocator: String,
+    val endLocator: String? = null,
+    val excerpt: String,
+    val note: String? = null,
+    val color: String = "amber",
+)
+
+@Serializable
+data class ReadingStatsHeartbeatRequest(
+    val bookId: Long,
+    val deltaSeconds: Int,
+    val deltaChapters: Int = 0,
+    val deltaChars: Long = 0L,
+)
+
+@Serializable
+data class ReadingStatsDailyDto(
+    val date: String,
+    val durationSeconds: Long,
+    val chaptersRead: Long,
+    val charsRead: Long,
+)
+
+@Serializable
+data class ReadingStatsTopBookDto(
+    val bookId: Long,
+    val title: String,
+    val author: String,
+    val durationSeconds: Long,
+    val chaptersRead: Long,
+)
+
+@Serializable
+data class ReadingStatsSummaryDto(
+    val totalSeconds: Long,
+    val totalChapters: Long,
+    val totalChars: Long,
+    val streakDays: Int,
+    val activeBooks: Int,
+    val daily: List<ReadingStatsDailyDto>,
+    val topBooks: List<ReadingStatsTopBookDto>,
+)
+
+@Serializable
+data class GcOrphanBooksRequest(
+    val olderThanDays: Int = 30,
+)
+
+@Serializable
+data class GcOrphanBooksResponse(
+    val deletedCount: Int,
+    val remainingOrphans: Long,
+)
+
+@Serializable
+data class MigrateLegacyStateResponse(
+    val migratedCount: Int,
+    val remainingCount: Int,
 )

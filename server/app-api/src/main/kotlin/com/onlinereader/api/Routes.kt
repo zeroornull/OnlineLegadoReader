@@ -12,7 +12,9 @@ import com.onlinereader.crawler.SsrfGuard
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.BooksTable
 import com.onlinereader.db.BookshelfItemsTable
+import com.onlinereader.db.ReadingDailyStatsTable
 import com.onlinereader.db.UserBookmarksTable
+import com.onlinereader.db.UserHighlightsTable
 import com.onlinereader.db.UserSourceStateTable
 import com.onlinereader.db.UsersTable
 import com.onlinereader.localbook.BookValidationException
@@ -605,7 +607,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val cleanGroup = req.groupName?.trim()?.takeIf { it.isNotEmpty() }
 
                 val id = try {
-                    dbQuery(db) {
+                    dbQuery(db, maxAttempts = 1) {
                         if (scope == "PRIVATE") {
                             val privateCount = BookSourcesTable.selectAll()
                                 .where {
@@ -740,7 +742,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     val cleanGroup = parsed.bookSourceGroup?.trim()?.takeIf { it.isNotEmpty() }
                     val hash = parsed.computeHash()
                     val id = try {
-                        dbQuery(db) {
+                        dbQuery(db, maxAttempts = 1) {
                             BookSourcesTable.insert {
                                 it[BookSourcesTable.scope] = scope
                                 it[BookSourcesTable.ownerId] = ownerId
@@ -861,7 +863,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
 
                 val (updatedRow, shouldResetHealth) = try {
-                    dbQuery(db) {
+                    dbQuery(db, maxAttempts = 1) {
                         val existing = BookSourcesTable.selectAll()
                             .where { BookSourcesTable.id eq id }
                             .firstOrNull() ?: return@dbQuery null to false
@@ -2213,6 +2215,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                     val token = row[BooksTable.filePath]
                     BookshelfItemsTable.deleteWhere { BookshelfItemsTable.bookId eq id }
                     UserBookmarksTable.deleteWhere { UserBookmarksTable.bookId eq id }
+                    UserHighlightsTable.deleteWhere { UserHighlightsTable.bookId eq id }
+                    ReadingDailyStatsTable.deleteWhere { ReadingDailyStatsTable.bookId eq id }
                     BooksTable.deleteWhere { BooksTable.id eq id }
                     token ?: ""
                 } ?: throw AuthException(404, "Local book not found")
@@ -2234,6 +2238,12 @@ fun Route.registerApiRoutes(services: AppServices) {
             requireSessionAuth = { call -> call.requireSessionAuth() },
             authorizeBookRow = ::authorizeBookRow,
             persistSourceHealth = ::persistSourceHealth,
+        )
+        registerPhase3Routes(
+            services = services,
+            requireAuth = { call, scopes -> call.requireAuth(*scopes) },
+            requireSessionAuth = { call -> call.requireSessionAuth() },
+            authorizeBookRow = ::authorizeBookRow,
         )
 
         // Ensure unknown /api and /api/* endpoints always return JSON 404 instead of SPA index.html.
@@ -2269,9 +2279,18 @@ fun Route.registerApiRoutes(services: AppServices) {
 
 private const val UPLOAD_FORM_FIELD_LIMIT_BYTES: Long = 16L * 1024L
 
-internal suspend fun <T> dbQuery(db: Database, block: JdbcTransaction.() -> T): T =
+internal suspend fun <T> dbQuery(
+    db: Database,
+    maxAttempts: Int? = null,
+    block: JdbcTransaction.() -> T,
+): T =
     withContext(Dispatchers.IO) {
-        transaction(db = db, statement = block)
+        transaction(db = db) {
+            if (maxAttempts != null) {
+                this.maxAttempts = maxAttempts
+            }
+            block()
+        }
     }
 
 private fun extractBearerToken(header: String?): String? {

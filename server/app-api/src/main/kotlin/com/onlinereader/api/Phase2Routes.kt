@@ -856,7 +856,7 @@ internal fun Route.registerPhase2Routes(
                         }
                         val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
                         val inserted = try {
-                            dbQuery(db) {
+                            dbQuery(db, maxAttempts = 1) {
                                 BookSourcesTable.insert {
                                     it[BookSourcesTable.scope] = scope
                                     it[BookSourcesTable.ownerId] = ownerId
@@ -1305,6 +1305,13 @@ internal fun Route.registerPhase2Routes(
                     BookshelfItemsTable.deleteWhere {
                         (BookshelfItemsTable.userId eq principal.userId) and
                             (BookshelfItemsTable.bookId eq oldBookId)
+                    }
+                    if (req.migrateAnnotations) {
+                        services.maintenanceRepo.migrateUserAnnotationsOnSwitchSource(
+                            userId = principal.userId,
+                            oldBookId = oldBookId,
+                            newBookId = newBookId,
+                        )
                     }
                     BookshelfItemsTable.selectAll()
                         .where {

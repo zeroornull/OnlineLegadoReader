@@ -174,7 +174,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
             <div class="row" style="gap: 8px; font-size: 0.8rem">
               <span v-if="result.truncated" class="badge badge-warn">输出已截断</span>
               <span v-if="typeof result.totalBytes === 'number'" class="muted">
-                总大小：{{ formatSize(result.totalBytes) }}（{{ result.totalBytes }} B）
+                总大小：{{ formatSize(result.totalBytes) }}<template v-if="result.totalBytes >= 1024">（{{ result.totalBytes }} B）</template>
               </span>
             </div>
             <div v-if="result.extractedSummary" class="stack" style="gap: 4px">
