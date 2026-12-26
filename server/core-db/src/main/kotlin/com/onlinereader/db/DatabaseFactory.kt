@@ -22,6 +22,26 @@ internal const val POSTGRES_ADD_TOKEN_VERSION_SQL: String =
 internal const val SQLITE_ADD_TOKEN_VERSION_SQL: String =
     "ALTER TABLE \"users\" ADD COLUMN \"token_version\" INTEGER NOT NULL DEFAULT 0"
 
+internal const val POSTGRES_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL: String =
+    "ALTER TABLE user_source_state ADD COLUMN IF NOT EXISTS variables_enc TEXT"
+internal const val SQLITE_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL: String =
+    "ALTER TABLE \"user_source_state\" ADD COLUMN \"variables_enc\" TEXT"
+
+internal const val POSTGRES_ADD_BOOKS_LAST_CHECKED_AT_SQL: String =
+    "ALTER TABLE books ADD COLUMN IF NOT EXISTS last_checked_at BIGINT"
+internal const val SQLITE_ADD_BOOKS_LAST_CHECKED_AT_SQL: String =
+    "ALTER TABLE \"books\" ADD COLUMN \"last_checked_at\" BIGINT"
+
+internal const val POSTGRES_ADD_BOOKS_LAST_CHECK_ERROR_SQL: String =
+    "ALTER TABLE books ADD COLUMN IF NOT EXISTS last_check_error TEXT"
+internal const val SQLITE_ADD_BOOKS_LAST_CHECK_ERROR_SQL: String =
+    "ALTER TABLE \"books\" ADD COLUMN \"last_check_error\" TEXT"
+
+internal const val POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL: String =
+    "ALTER TABLE books ADD COLUMN IF NOT EXISTS latest_chapter_count INTEGER"
+internal const val SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL: String =
+    "ALTER TABLE \"books\" ADD COLUMN \"latest_chapter_count\" INTEGER"
+
 class DatabaseHandle(
     val database: Database,
     val dataSource: HikariDataSource,
@@ -51,26 +71,84 @@ object DatabaseFactory {
 
     /**
      * Runs idempotent additive migrations for existing databases created before newer
-     * columns (such as `users.token_version`) were introduced.
+     * tables or columns (such as `users.token_version`, `user_source_state.variables_enc`,
+     * `books` update-check columns, `source_subscriptions`, and `api_keys`) were introduced.
      */
     fun ensureMigrations(database: Database, dbType: DbType) {
         transaction(database) {
+            SchemaUtils.create(SourceSubscriptionsTable, ApiKeysTable)
             val conn = connection.connection as Connection
             when (dbType) {
                 DbType.SQLITE -> {
-                    if (sqliteTableExists(conn, "users") && !sqliteHasColumn(conn, "users", "token_version")) {
-                        conn.createStatement().use { stmt ->
-                            stmt.execute(SQLITE_ADD_TOKEN_VERSION_SQL)
-                        }
-                    }
+                    addColumnIfMissingSqlite(conn, "users", "token_version", SQLITE_ADD_TOKEN_VERSION_SQL)
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "user_source_state",
+                        "variables_enc",
+                        SQLITE_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL,
+                    )
+                    addColumnIfMissingSqlite(conn, "books", "last_checked_at", SQLITE_ADD_BOOKS_LAST_CHECKED_AT_SQL)
+                    addColumnIfMissingSqlite(conn, "books", "last_check_error", SQLITE_ADD_BOOKS_LAST_CHECK_ERROR_SQL)
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "books",
+                        "latest_chapter_count",
+                        SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL,
+                    )
                 }
                 DbType.POSTGRES -> {
-                    if (postgresTableExists(conn, "users") && !postgresHasColumn(conn, "users", "token_version")) {
-                        conn.createStatement().use { stmt ->
-                            stmt.execute(POSTGRES_ADD_TOKEN_VERSION_SQL)
-                        }
-                    }
+                    addColumnIfMissingPostgres(conn, "users", "token_version", POSTGRES_ADD_TOKEN_VERSION_SQL)
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "user_source_state",
+                        "variables_enc",
+                        POSTGRES_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "books",
+                        "last_checked_at",
+                        POSTGRES_ADD_BOOKS_LAST_CHECKED_AT_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "books",
+                        "last_check_error",
+                        POSTGRES_ADD_BOOKS_LAST_CHECK_ERROR_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "books",
+                        "latest_chapter_count",
+                        POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL,
+                    )
                 }
+            }
+        }
+    }
+
+    private fun addColumnIfMissingSqlite(
+        conn: Connection,
+        tableName: String,
+        columnName: String,
+        alterSql: String,
+    ) {
+        if (sqliteTableExists(conn, tableName) && !sqliteHasColumn(conn, tableName, columnName)) {
+            conn.createStatement().use { stmt ->
+                stmt.execute(alterSql)
+            }
+        }
+    }
+
+    private fun addColumnIfMissingPostgres(
+        conn: Connection,
+        tableName: String,
+        columnName: String,
+        alterSql: String,
+    ) {
+        if (postgresTableExists(conn, tableName) && !postgresHasColumn(conn, tableName, columnName)) {
+            conn.createStatement().use { stmt ->
+                stmt.execute(alterSql)
             }
         }
     }

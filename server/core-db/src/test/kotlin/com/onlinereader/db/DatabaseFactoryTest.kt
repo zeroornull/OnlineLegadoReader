@@ -53,6 +53,8 @@ class DatabaseFactoryTest {
                         "chapter_cache",
                         "user_bookmarks",
                         "bootstrap_lock",
+                        "source_subscriptions",
+                        "api_keys",
                     )
                     assertTrue(
                         tableNames.containsAll(expectedTables),
@@ -226,6 +228,171 @@ class DatabaseFactoryTest {
     }
 
     @Test
+    fun `migrates legacy Phase 1 SQLite schema to Phase 2 idempotently without data loss`() {
+        val tempDir = Files.createTempDirectory("online-reader-db-phase2-migrate-test")
+        val dbFile = tempDir.resolve("legacy-phase1.db")
+        val normalizedPath = dbFile.toAbsolutePath().toString().replace('\\', '/')
+
+        // Create legacy tables missing token_version, variables_enc, books update-check columns,
+        // source_subscriptions, and api_keys, and populate pre-existing rows.
+        DriverManager.getConnection("jdbc:sqlite:$normalizedPath").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role VARCHAR(16) NOT NULL,
+                        quota_bytes BIGINT NOT NULL DEFAULT 209715200,
+                        disabled BOOLEAN NOT NULL DEFAULT 0,
+                        created_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE book_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_url VARCHAR(512) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        group_name VARCHAR(255),
+                        raw_json TEXT NOT NULL,
+                        source_hash VARCHAR(64) NOT NULL,
+                        enabled BOOLEAN NOT NULL DEFAULT 1,
+                        health_score DOUBLE NOT NULL DEFAULT 100.0,
+                        avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        fail_streak INTEGER NOT NULL DEFAULT 0,
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE user_source_state (
+                        user_id BIGINT NOT NULL REFERENCES users(id),
+                        source_id BIGINT NOT NULL REFERENCES book_sources(id),
+                        cookies_enc TEXT,
+                        variables_json TEXT,
+                        login_header_enc TEXT,
+                        updated_at BIGINT NOT NULL,
+                        PRIMARY KEY (user_id, source_id)
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE books (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        type VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_id BIGINT REFERENCES book_sources(id),
+                        book_url VARCHAR(1024),
+                        name VARCHAR(255) NOT NULL,
+                        author VARCHAR(255) NOT NULL DEFAULT '',
+                        cover_url VARCHAR(1024),
+                        intro TEXT,
+                        file_path VARCHAR(512),
+                        file_hash VARCHAR(64),
+                        file_size BIGINT NOT NULL DEFAULT 0,
+                        latest_chapter VARCHAR(255),
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    "INSERT INTO users (username, password_hash, role, created_at) " +
+                        "VALUES ('legacy_user', 'hash', 'USER', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, source_url, name, raw_json, source_hash, updated_at) " +
+                        "VALUES ('PUBLIC', 'https://legacy.example.com', 'Legacy Source', '{}', 'h1', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO user_source_state (user_id, source_id, variables_json, updated_at) " +
+                        "VALUES (1, 1, '{\"k\":\"v\"}', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO books (type, source_id, book_url, name, author, latest_chapter, updated_at) " +
+                        "VALUES ('ONLINE', 1, 'https://legacy.example.com/b/1', 'Legacy Book', 'Author', 'Ch 10', 1000)",
+                )
+            }
+        }
+
+        val firstHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            transaction(firstHandle.database) {
+                val stateRow = UserSourceStateTable.selectAll().single()
+                assertEquals("""{"k":"v"}""", stateRow[UserSourceStateTable.variablesJson])
+                assertEquals(null, stateRow[UserSourceStateTable.variablesEnc])
+
+                val bookRow = BooksTable.selectAll().single()
+                assertEquals("Legacy Book", bookRow[BooksTable.name])
+                assertEquals("Ch 10", bookRow[BooksTable.latestChapter])
+                assertEquals(null, bookRow[BooksTable.lastCheckedAt])
+                assertEquals(null, bookRow[BooksTable.lastCheckError])
+                assertEquals(null, bookRow[BooksTable.latestChapterCount])
+
+                BooksTable.update({ BooksTable.id eq bookRow[BooksTable.id] }) {
+                    it[lastCheckedAt] = 2_000L
+                    it[lastCheckError] = "timeout"
+                    it[latestChapterCount] = 12
+                }
+            }
+
+            // Calling ensureMigrations directly again must remain idempotent.
+            DatabaseFactory.ensureMigrations(firstHandle.database, DbType.SQLITE)
+        } finally {
+            firstHandle.close()
+        }
+
+        val secondHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            secondHandle.dataSource.connection.use { conn ->
+                conn.createStatement().use { stmt ->
+                    val tableNames = mutableSetOf<String>()
+                    stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'table'").use { rs ->
+                        while (rs.next()) {
+                            tableNames.add(rs.getString(1))
+                        }
+                    }
+                    assertTrue(tableNames.contains("source_subscriptions"))
+                    assertTrue(tableNames.contains("api_keys"))
+                }
+            }
+
+            transaction(secondHandle.database) {
+                val bookRow = BooksTable.selectAll().single()
+                assertEquals(2_000L, bookRow[BooksTable.lastCheckedAt])
+                assertEquals("timeout", bookRow[BooksTable.lastCheckError])
+                assertEquals(12, bookRow[BooksTable.latestChapterCount])
+
+                val stateRow = UserSourceStateTable.selectAll().single()
+                assertEquals("""{"k":"v"}""", stateRow[UserSourceStateTable.variablesJson])
+
+                // Verify new tables accept inserts cleanly.
+                SourceSubscriptionsTable.insert {
+                    it[scope] = "PUBLIC"
+                    it[name] = "Main Feed"
+                    it[subscriptionUrl] = "https://feed.example.com/sources.json"
+                    it[createdAt] = 2_000L
+                    it[updatedAt] = 2_000L
+                }
+                assertEquals(1L, SourceSubscriptionsTable.selectAll().count())
+            }
+        } finally {
+            secondHandle.close()
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `defines expected PostgreSQL advisory lock and migration statements`() {
         assertEquals(
             "SELECT pg_advisory_xact_lock($POSTGRES_BOOTSTRAP_ADVISORY_LOCK_KEY)",
@@ -233,5 +400,13 @@ class DatabaseFactoryTest {
         )
         assertTrue(POSTGRES_ADD_TOKEN_VERSION_SQL.contains("IF NOT EXISTS token_version"))
         assertTrue(SQLITE_ADD_TOKEN_VERSION_SQL.contains("token_version"))
+        assertTrue(POSTGRES_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL.contains("IF NOT EXISTS variables_enc"))
+        assertTrue(SQLITE_ADD_USER_SOURCE_STATE_VARIABLES_ENC_SQL.contains("variables_enc"))
+        assertTrue(POSTGRES_ADD_BOOKS_LAST_CHECKED_AT_SQL.contains("IF NOT EXISTS last_checked_at"))
+        assertTrue(SQLITE_ADD_BOOKS_LAST_CHECKED_AT_SQL.contains("last_checked_at"))
+        assertTrue(POSTGRES_ADD_BOOKS_LAST_CHECK_ERROR_SQL.contains("IF NOT EXISTS last_check_error"))
+        assertTrue(SQLITE_ADD_BOOKS_LAST_CHECK_ERROR_SQL.contains("last_check_error"))
+        assertTrue(POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL.contains("IF NOT EXISTS latest_chapter_count"))
+        assertTrue(SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL.contains("latest_chapter_count"))
     }
 }
