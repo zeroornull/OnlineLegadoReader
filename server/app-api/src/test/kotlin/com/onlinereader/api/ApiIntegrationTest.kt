@@ -78,6 +78,7 @@ class ApiIntegrationTest {
             val envCfg = AppConfig.fromEnv(
                 mapOf(
                     "DATA_DIR" to tempDir.toString(),
+                    "ALLOW_DEV_EPHEMERAL_SECRET" to "true",
                     "ALLOW_PRIVATE_HOSTS" to "true", // must be ignored in production fromEnv()
                 ),
             )

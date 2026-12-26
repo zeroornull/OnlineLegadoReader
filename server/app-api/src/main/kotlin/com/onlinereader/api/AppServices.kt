@@ -1,5 +1,7 @@
 package com.onlinereader.api
 
+import com.github.benmanes.caffeine.cache.Cache
+import com.github.benmanes.caffeine.cache.Caffeine
 import com.onlinereader.cache.CachedChapter
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.ChapterPrefetcher
@@ -20,8 +22,52 @@ import com.onlinereader.localbook.TxtBookIndexService
 import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.runner.BookSourceRunner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.Closeable
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Lightweight bounded fixed-window rate limiter backed by Caffeine so auth abuse cannot grow heap unboundedly.
+ */
+class FixedWindowRateLimiter(
+    private val maxRequests: Int,
+    private val windowMs: Long = 60_000L,
+    maxKeys: Long = 20_000L,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+) {
+    private class Bucket(var windowStartMs: Long, var count: Int)
+
+    private val buckets: Cache<String, Bucket> = Caffeine.newBuilder()
+        .maximumSize(maxKeys)
+        .expireAfterAccess(Duration.ofMillis((windowMs * 2L).coerceAtLeast(60_000L)))
+        .build()
+
+    fun tryAcquire(key: String): Boolean {
+        val now = clockMs()
+        val bucket = buckets.get(key) { Bucket(now, 0) }
+        synchronized(bucket) {
+            if (now - bucket.windowStartMs >= windowMs) {
+                bucket.windowStartMs = now
+                bucket.count = 0
+            }
+            if (bucket.count >= maxRequests) {
+                return false
+            }
+            bucket.count++
+            return true
+        }
+    }
+}
 
 /**
  * Shared production service graph wired once per Ktor application instance and closed cleanly on shutdown.
@@ -50,6 +96,59 @@ class AppServices(
         requireInviteCode = config.requireInviteCode,
         defaultQuotaBytes = config.defaultUserQuotaBytes,
     )
+
+    val registerRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = config.authRegisterRateLimitPerMin,
+    )
+    val loginIpRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = config.authLoginRateLimitPerMin,
+    )
+    val loginUserRateLimiter: FixedWindowRateLimiter = FixedWindowRateLimiter(
+        maxRequests = config.authLoginUserRateLimitPerMin,
+    )
+
+    private val activeSearchesByUser = ConcurrentHashMap<Long, AtomicInteger>()
+    private val lastHealthPersistBySource = ConcurrentHashMap<Long, Long>()
+    private val lastHealthStreakBySource = ConcurrentHashMap<Long, Int>()
+
+    fun tryAcquireSearchSlot(userId: Long): Boolean {
+        val counter = activeSearchesByUser.computeIfAbsent(userId) { AtomicInteger(0) }
+        while (true) {
+            val current = counter.get()
+            if (current >= config.searchMaxActivePerUser) {
+                return false
+            }
+            if (counter.compareAndSet(current, current + 1)) {
+                return true
+            }
+        }
+    }
+
+    fun releaseSearchSlot(userId: Long) {
+        val counter = activeSearchesByUser[userId] ?: return
+        val remaining = counter.decrementAndGet()
+        if (remaining <= 0) {
+            activeSearchesByUser.remove(userId, counter)
+        }
+    }
+
+    fun shouldPersistSourceHealth(sourceId: Long, failStreak: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val prevStreak = lastHealthStreakBySource.put(sourceId, failStreak)
+        val prevTs = lastHealthPersistBySource[sourceId] ?: 0L
+        val recoveredFromFailure = prevStreak != null && prevStreak > 0 && failStreak == 0
+        val crossedThreshold = (prevStreak ?: 0) < 5 && failStreak >= 5
+        val elapsed = nowMs - prevTs
+        if (recoveredFromFailure || crossedThreshold || elapsed >= HEALTH_PERSIST_DEBOUNCE_MS) {
+            lastHealthPersistBySource[sourceId] = nowMs
+            return true
+        }
+        return false
+    }
+
+    fun clearSourceHealthPersistState(sourceId: Long) {
+        lastHealthPersistBySource.remove(sourceId)
+        lastHealthStreakBySource.remove(sourceId)
+    }
 
     val bookStorage: LocalBookStorage = LocalBookStorage(config.dataDir.resolve("uploads"))
     val txtBookIndexService: TxtBookIndexService = TxtBookIndexService(bookStorage)
@@ -105,6 +204,28 @@ class AppServices(
         prefetchAhead = config.prefetchAhead,
     )
 
+    private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val cacheEvictionJob: Job = maintenanceScope.launch {
+        val intervalMs = Duration.ofMinutes(config.l2CacheEvictIntervalMinutes.coerceAtLeast(1L)).toMillis()
+        while (isActive) {
+            delay(intervalMs)
+            try {
+                runCacheMaintenanceNow()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // best-effort periodic L2 eviction
+            }
+        }
+    }
+
+    fun runCacheMaintenanceNow(nowMs: Long = System.currentTimeMillis()) {
+        val maxAge = Duration.ofHours(config.l2CacheTtlHours.coerceAtLeast(1L))
+        chapterCache.evictExpired(maxAge, nowMs)
+        chapterCache.trimL2ToMaxBytes(config.l2CacheMaxTotalBytes)
+    }
+
     private val ownsBookSourceRunner: Boolean = bookSourceRunnerOverride == null
     val bookSourceRunner: BookSourceRunner = bookSourceRunnerOverride ?: BookSourceRunner()
 
@@ -115,6 +236,8 @@ class AppServices(
     fun newUserSourceContext(userId: Long): UserSourceContext = UserSourceContext(userId = userId)
 
     override fun close() {
+        closeQuietly { cacheEvictionJob.cancel() }
+        closeQuietly { maintenanceScope.cancel() }
         closeQuietly { chapterPrefetcher.close() }
         if (ownsBookSourceRunner) {
             closeQuietly { bookSourceRunner.close() }
@@ -131,5 +254,9 @@ class AppServices(
         } catch (_: Throwable) {
             // best-effort shutdown
         }
+    }
+
+    private companion object {
+        const val HEALTH_PERSIST_DEBOUNCE_MS: Long = 5_000L
     }
 }

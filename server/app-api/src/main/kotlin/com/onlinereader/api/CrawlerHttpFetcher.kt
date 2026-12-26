@@ -1,5 +1,6 @@
 package com.onlinereader.api
 
+import com.onlinereader.crawler.HostCircuitOpenException
 import com.onlinereader.crawler.HostRateLimiter
 import com.onlinereader.crawler.SafeHttpClient
 import com.onlinereader.crawler.SsrfBlockedException
@@ -11,12 +12,15 @@ import com.onlinereader.source.http.HttpResponseData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.net.SocketTimeoutException
 
 /**
  * Bridges `core-source`'s synchronous [HttpFetcher] contract onto `core-crawler`'s
  * SSRF-hardened [SafeHttpClient] and per-host [HostRateLimiter].
  *
- * Supports GET, POST, and HEAD requests, propagates custom headers, POST body/mediaType,
+ * Supports GET, POST, and HEAD requests, propagates custom headers, POST body/mediaType
+ * (capped at [maxPostBodyBytes]), enforces per-hop redirect permits/circuit checks,
+ * honors remaining caller deadlines (aborting cleanly when `timeoutMs <= 0`),
  * preserves raw `bodyBytes` and multi-value response headers (including `Set-Cookie`),
  * and leaves charset decoding to [HttpResponseData.decodedBody].
  */
@@ -25,29 +29,51 @@ class CrawlerHttpFetcher(
     private val rateLimiter: HostRateLimiter,
     private val defaultTimeoutMs: Long = 15_000L,
     private val maxTimeoutMs: Long = 15_000L,
-    private val minTimeoutMs: Long = 500L,
+    private val maxPostBodyBytes: Int = DEFAULT_MAX_POST_BODY_BYTES,
 ) : HttpFetcher {
 
+    init {
+        require(defaultTimeoutMs > 0L) { "defaultTimeoutMs must be > 0" }
+        require(maxTimeoutMs > 0L) { "maxTimeoutMs must be > 0" }
+        require(maxPostBodyBytes > 0) { "maxPostBodyBytes must be > 0" }
+    }
+
     override fun fetch(request: HttpRequestSpec): HttpResponseData {
+        val rawTimeoutMs = request.timeoutMs ?: defaultTimeoutMs
+        if (rawTimeoutMs <= 0L) {
+            throw SocketTimeoutException("Request deadline expired before fetch (timeoutMs=$rawTimeoutMs)")
+        }
+        val timeoutMs = rawTimeoutMs.coerceAtMost(maxTimeoutMs)
+
         val method = request.method.trim().uppercase().ifEmpty { "GET" }
         require(method in ALLOWED_METHODS) { "Unsupported HTTP method: $method" }
+
+        val bodyBytes = if (method == "POST" && request.body != null) {
+            val rawBody = request.body!!
+            if (rawBody.length > maxPostBodyBytes) {
+                throw IllegalArgumentException(
+                    "Outbound POST body exceeds maximum size of $maxPostBodyBytes bytes",
+                )
+            }
+            val charset = CharsetDecoderUtil.resolveCharset(request.charset) ?: Charsets.UTF_8
+            val encoded = rawBody.toByteArray(charset)
+            if (encoded.size > maxPostBodyBytes) {
+                throw IllegalArgumentException(
+                    "Outbound POST body (${encoded.size} bytes) exceeds maximum size of $maxPostBodyBytes bytes",
+                )
+            }
+            encoded
+        } else {
+            null
+        }
 
         val validatedUri = SsrfGuard.validateUrl(request.url, allowPrivateHosts = httpClient.allowPrivateHosts)
         val host = validatedUri.host?.lowercase()
             ?: throw SsrfBlockedException("Missing host in URL: ${request.url}")
 
-        val bodyBytes = if (method == "POST" && request.body != null) {
-            val charset = CharsetDecoderUtil.resolveCharset(request.charset) ?: Charsets.UTF_8
-            request.body!!.toByteArray(charset)
-        } else {
-            null
-        }
-
         val contentType = request.mediaType?.takeIf { it.isNotBlank() }
             ?: request.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
             ?: if (method == "POST") DEFAULT_POST_MEDIA_TYPE else null
-
-        val timeoutMs = (request.timeoutMs ?: defaultTimeoutMs).coerceIn(minTimeoutMs, maxTimeoutMs)
 
         return runBlocking {
             withTimeout(timeoutMs) {
@@ -59,6 +85,10 @@ class CrawlerHttpFetcher(
                             method = method,
                             requestBody = bodyBytes,
                             requestContentType = contentType,
+                            perHopPermit = { hopHost ->
+                                rateLimiter.ensureCircuitClosed(hopHost)
+                                rateLimiter.acquireToken(hopHost)
+                            },
                         )
                         rateLimiter.recordSuccess(host)
                         HttpResponseData(
@@ -73,6 +103,8 @@ class CrawlerHttpFetcher(
                         throw ce
                     } catch (se: SsrfBlockedException) {
                         throw se
+                    } catch (hce: HostCircuitOpenException) {
+                        throw hce
                     } catch (e: Exception) {
                         rateLimiter.recordFailure(host)
                         throw e
@@ -82,8 +114,9 @@ class CrawlerHttpFetcher(
         }
     }
 
-    private companion object {
-        val ALLOWED_METHODS = setOf("GET", "POST", "HEAD")
-        const val DEFAULT_POST_MEDIA_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
+    companion object {
+        const val DEFAULT_MAX_POST_BODY_BYTES: Int = 1024 * 1024 // 1 MiB
+        private val ALLOWED_METHODS = setOf("GET", "POST", "HEAD")
+        private const val DEFAULT_POST_MEDIA_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
     }
 }

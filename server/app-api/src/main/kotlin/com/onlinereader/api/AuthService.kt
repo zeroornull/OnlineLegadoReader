@@ -1,10 +1,16 @@
 package com.onlinereader.api
 
 import at.favre.lib.crypto.bcrypt.BCrypt
+import com.github.benmanes.caffeine.cache.Cache
+import com.github.benmanes.caffeine.cache.Caffeine
 import com.onlinereader.db.InviteCodesTable
 import com.onlinereader.db.UsersTable
+import com.onlinereader.db.withBootstrapLock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
@@ -12,7 +18,10 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.sql.Connection
+import java.time.Duration
 import java.util.Base64
+import java.util.Optional
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -22,9 +31,19 @@ data class AuthPrincipal(
     val userId: Long,
     val username: String,
     val role: String,
+    val tokenVersion: Int = 0,
 ) {
     val isAdmin: Boolean get() = role == "ADMIN"
 }
+
+private data class CachedUserAuthState(
+    val userId: Long,
+    val username: String,
+    val role: String,
+    val disabled: Boolean,
+    val tokenVersion: Int,
+    val quotaBytes: Long,
+)
 
 class AuthService(
     private val db: Database,
@@ -32,10 +51,25 @@ class AuthService(
     private val tokenTtlSeconds: Long,
     private val requireInviteCode: Boolean,
     private val defaultQuotaBytes: Long = 200L * 1024 * 1024,
+    userStateCacheTtlSeconds: Long = 20L,
 ) {
     private val rng = SecureRandom()
 
-    fun register(req: RegisterRequest): AuthResponse {
+    // Pre-computed valid cost-12 hash used for constant-work verification when a login username does not exist.
+    private val dummyBcryptHash: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        BCrypt.withDefaults().hashToString(12, "dummy-timing-guard-password".toCharArray())
+    }
+
+    private val userStateCache: Cache<Long, Optional<CachedUserAuthState>> = Caffeine.newBuilder()
+        .maximumSize(10_000L)
+        .expireAfterWrite(Duration.ofSeconds(userStateCacheTtlSeconds.coerceAtLeast(1L)))
+        .build()
+
+    fun invalidateUserAuthCache(userId: Long) {
+        userStateCache.invalidate(userId)
+    }
+
+    suspend fun register(req: RegisterRequest): AuthResponse {
         val username = req.username.trim()
         if (!Regex("^[a-zA-Z0-9_\\-]{3,32}$").matches(username)) {
             throw AuthException(400, "Username must be 3-32 characters (letters, digits, _, -)")
@@ -44,76 +78,93 @@ class AuthService(
             throw AuthException(400, "Password length must be between 8 and 128 characters")
         }
 
-        val hash = BCrypt.withDefaults().hashToString(12, req.password.toCharArray())
+        val hash = withContext(Dispatchers.Default) {
+            BCrypt.withDefaults().hashToString(12, req.password.toCharArray())
+        }
         val now = System.currentTimeMillis()
 
-        val profile = transaction(db) {
-            val existingUserCount = UsersTable.selectAll().count()
-            val isFirstUser = existingUserCount == 0L
+        val (profile, tokenVersion) = withContext(Dispatchers.IO) {
+            withBootstrapLock(db) {
+                val isFirstUser = UsersTable.selectAll().limit(1).firstOrNull() == null
 
-            val duplicate = UsersTable.selectAll()
-                .where { UsersTable.username eq username }
-                .firstOrNull()
-            if (duplicate != null) {
-                throw AuthException(409, "Username already exists")
-            }
-
-            if (!isFirstUser && requireInviteCode) {
-                val code = req.inviteCode?.trim().orEmpty()
-                if (code.isBlank()) {
-                    throw AuthException(403, "Invite code is required for registration")
+                // Check & atomically redeem invite code BEFORE duplicate-username check (L-3, H-6).
+                // If duplicate-username throws 409 below, the transaction rolls back the redemption.
+                if (!isFirstUser && requireInviteCode) {
+                    val code = req.inviteCode?.trim().orEmpty()
+                    if (code.isBlank()) {
+                        throw AuthException(403, "Invite code is required for registration")
+                    }
+                    val conn = (this as JdbcTransaction).connection.connection as Connection
+                    val affected = conn.prepareStatement(
+                        """
+                        UPDATE invite_codes
+                        SET used_count = used_count + 1
+                        WHERE code = ?
+                          AND used_count < max_uses
+                          AND (expires_at IS NULL OR expires_at >= ?)
+                        """.trimIndent(),
+                    ).use { ps ->
+                        ps.setString(1, code)
+                        ps.setLong(2, now)
+                        ps.executeUpdate()
+                    }
+                    if (affected != 1) {
+                        throw AuthException(403, "Invalid, expired, or exhausted invite code")
+                    }
                 }
-                val invite = InviteCodesTable.selectAll()
-                    .where { InviteCodesTable.code eq code }
+
+                val duplicate = UsersTable.selectAll()
+                    .where { UsersTable.username eq username }
                     .firstOrNull()
-                    ?: throw AuthException(403, "Invalid invite code")
+                if (duplicate != null) {
+                    throw AuthException(409, "Username already exists")
+                }
 
-                val expiresAt = invite[InviteCodesTable.expiresAt]
-                if (expiresAt != null && expiresAt < now) {
-                    throw AuthException(403, "Invite code has expired")
-                }
-                val used = invite[InviteCodesTable.usedCount]
-                val maxUses = invite[InviteCodesTable.maxUses]
-                if (used >= maxUses) {
-                    throw AuthException(403, "Invite code has reached its usage limit")
-                }
-                InviteCodesTable.update({ InviteCodesTable.code eq code }) {
-                    it[usedCount] = used + 1
-                }
+                val assignedRole = if (isFirstUser) "ADMIN" else "USER"
+                val id = UsersTable.insert {
+                    it[UsersTable.username] = username
+                    it[UsersTable.passwordHash] = hash
+                    it[UsersTable.role] = assignedRole
+                    it[UsersTable.quotaBytes] = defaultQuotaBytes
+                    it[UsersTable.tokenVersion] = 0
+                    it[UsersTable.createdAt] = now
+                }[UsersTable.id]
+
+                UserProfile(id = id, username = username, role = assignedRole, quotaBytes = defaultQuotaBytes) to 0
             }
-
-            val assignedRole = if (isFirstUser) "ADMIN" else "USER"
-            val id = UsersTable.insert {
-                it[UsersTable.username] = username
-                it[UsersTable.passwordHash] = hash
-                it[UsersTable.role] = assignedRole
-                it[UsersTable.quotaBytes] = defaultQuotaBytes
-                it[UsersTable.createdAt] = now
-            }[UsersTable.id]
-
-            UserProfile(id = id, username = username, role = assignedRole, quotaBytes = defaultQuotaBytes)
         }
 
-        return AuthResponse(token = signToken(profile), user = profile)
+        invalidateUserAuthCache(profile.id)
+        return AuthResponse(token = signToken(profile, tokenVersion), user = profile)
     }
 
-    fun login(req: LoginRequest): AuthResponse {
+    suspend fun login(req: LoginRequest): AuthResponse {
         val username = req.username.trim()
-        val row = transaction(db) {
-            UsersTable.selectAll()
-                .where { UsersTable.username eq username }
-                .firstOrNull()
-        } ?: throw AuthException(401, "Invalid username or password")
-
-        if (row[UsersTable.disabled]) {
-            throw AuthException(403, "Account is disabled")
+        val row = withContext(Dispatchers.IO) {
+            transaction(db) {
+                UsersTable.selectAll()
+                    .where { UsersTable.username eq username }
+                    .firstOrNull()
+            }
         }
 
-        val verified = BCrypt.verifyer()
-            .verify(req.password.toCharArray(), row[UsersTable.passwordHash])
-            .verified
-        if (!verified) {
+        val verified = withContext(Dispatchers.Default) {
+            if (row == null) {
+                BCrypt.verifyer().verify(req.password.toCharArray(), dummyBcryptHash)
+                false
+            } else {
+                BCrypt.verifyer()
+                    .verify(req.password.toCharArray(), row[UsersTable.passwordHash])
+                    .verified
+            }
+        }
+
+        if (row == null || !verified) {
             throw AuthException(401, "Invalid username or password")
+        }
+        // Check disabled only AFTER password verification to avoid account-state oracle (L-3).
+        if (row[UsersTable.disabled]) {
+            throw AuthException(403, "Account is disabled")
         }
 
         val profile = UserProfile(
@@ -122,10 +173,37 @@ class AuthService(
             role = row[UsersTable.role],
             quotaBytes = row[UsersTable.quotaBytes],
         )
-        return AuthResponse(token = signToken(profile), user = profile)
+        val tokenVersion = row[UsersTable.tokenVersion]
+        return AuthResponse(token = signToken(profile, tokenVersion), user = profile)
     }
 
-    fun createInviteCode(admin: AuthPrincipal, req: CreateInviteRequest): InviteCodeDto {
+    suspend fun revokeUserTokens(userId: Long) {
+        withContext(Dispatchers.IO) {
+            transaction(db) {
+                val conn = connection.connection as Connection
+                conn.prepareStatement(
+                    "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                ).use { ps ->
+                    ps.setLong(1, userId)
+                    ps.executeUpdate()
+                }
+            }
+        }
+        invalidateUserAuthCache(userId)
+    }
+
+    suspend fun setUserDisabled(userId: Long, disabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            transaction(db) {
+                UsersTable.update({ UsersTable.id eq userId }) {
+                    it[UsersTable.disabled] = disabled
+                }
+            }
+        }
+        invalidateUserAuthCache(userId)
+    }
+
+    suspend fun createInviteCode(admin: AuthPrincipal, req: CreateInviteRequest): InviteCodeDto {
         if (!admin.isAdmin) throw AuthException(403, "Admin role required")
         val maxUses = req.maxUses.coerceIn(1, 1000)
         val raw = ByteArray(12)
@@ -133,38 +211,44 @@ class AuthService(
         val code = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
         val expiresAt = if (req.ttlHours > 0) System.currentTimeMillis() + req.ttlHours * 3600_000L else null
 
-        transaction(db) {
-            InviteCodesTable.insert {
-                it[InviteCodesTable.code] = code
-                it[InviteCodesTable.maxUses] = maxUses
-                it[InviteCodesTable.usedCount] = 0
-                it[InviteCodesTable.expiresAt] = expiresAt
-                it[InviteCodesTable.createdBy] = admin.userId
+        withContext(Dispatchers.IO) {
+            transaction(db) {
+                InviteCodesTable.insert {
+                    it[InviteCodesTable.code] = code
+                    it[InviteCodesTable.maxUses] = maxUses
+                    it[InviteCodesTable.usedCount] = 0
+                    it[InviteCodesTable.expiresAt] = expiresAt
+                    it[InviteCodesTable.createdBy] = admin.userId
+                }
             }
         }
         return InviteCodeDto(code = code, maxUses = maxUses, usedCount = 0, expiresAt = expiresAt)
     }
 
-    fun listInviteCodes(admin: AuthPrincipal): List<InviteCodeDto> {
+    suspend fun listInviteCodes(admin: AuthPrincipal): List<InviteCodeDto> {
         if (!admin.isAdmin) throw AuthException(403, "Admin role required")
-        return transaction(db) {
-            InviteCodesTable.selectAll().map {
-                InviteCodeDto(
-                    code = it[InviteCodesTable.code],
-                    maxUses = it[InviteCodesTable.maxUses],
-                    usedCount = it[InviteCodesTable.usedCount],
-                    expiresAt = it[InviteCodesTable.expiresAt],
-                )
+        return withContext(Dispatchers.IO) {
+            transaction(db) {
+                InviteCodesTable.selectAll().map {
+                    InviteCodeDto(
+                        code = it[InviteCodesTable.code],
+                        maxUses = it[InviteCodesTable.maxUses],
+                        usedCount = it[InviteCodesTable.usedCount],
+                        expiresAt = it[InviteCodesTable.expiresAt],
+                    )
+                }
             }
         }
     }
 
-    fun deleteInviteCode(admin: AuthPrincipal, code: String): Boolean {
+    suspend fun deleteInviteCode(admin: AuthPrincipal, code: String): Boolean {
         if (!admin.isAdmin) throw AuthException(403, "Admin role required")
         val trimmed = code.trim()
         if (trimmed.isEmpty()) throw AuthException(400, "Invalid invite code")
-        return transaction(db) {
-            InviteCodesTable.deleteWhere { InviteCodesTable.code eq trimmed } > 0
+        return withContext(Dispatchers.IO) {
+            transaction(db) {
+                InviteCodesTable.deleteWhere { InviteCodesTable.code eq trimmed } > 0
+            }
         }
     }
 
@@ -181,19 +265,61 @@ class AuthService(
         }.getOrNull() ?: return null
 
         val fields = payload.split('|')
-        if (fields.size != 4) return null
+        if (fields.size != 5) return null
         val userId = fields[0].toLongOrNull() ?: return null
         val username = fields[1]
         val role = fields[2]
         val exp = fields[3].toLongOrNull() ?: return null
+        val tokenVersion = fields[4].toIntOrNull() ?: return null
+        if (tokenVersion < 0) return null
         if (exp < System.currentTimeMillis() / 1000L) return null
 
-        return AuthPrincipal(userId = userId, username = username, role = role)
+        return AuthPrincipal(userId = userId, username = username, role = role, tokenVersion = tokenVersion)
     }
 
-    private fun signToken(user: UserProfile): String {
+    suspend fun authenticateToken(bearerToken: String): AuthPrincipal {
+        val parsed = verifyToken(bearerToken) ?: throw AuthException(401, "Invalid or expired token")
+        val state = loadUserAuthState(parsed.userId) ?: throw AuthException(401, "User not found")
+        if (state.disabled) {
+            throw AuthException(403, "Account is disabled")
+        }
+        if (state.tokenVersion != parsed.tokenVersion) {
+            throw AuthException(401, "Token has been revoked")
+        }
+        return AuthPrincipal(
+            userId = state.userId,
+            username = state.username,
+            role = state.role,
+            tokenVersion = state.tokenVersion,
+        )
+    }
+
+    private suspend fun loadUserAuthState(userId: Long): CachedUserAuthState? {
+        userStateCache.getIfPresent(userId)?.let { return it.orElse(null) }
+        val loaded = withContext(Dispatchers.IO) {
+            transaction(db) {
+                UsersTable.selectAll()
+                    .where { UsersTable.id eq userId }
+                    .firstOrNull()
+                    ?.let { row ->
+                        CachedUserAuthState(
+                            userId = row[UsersTable.id],
+                            username = row[UsersTable.username],
+                            role = row[UsersTable.role],
+                            disabled = row[UsersTable.disabled],
+                            tokenVersion = row[UsersTable.tokenVersion],
+                            quotaBytes = row[UsersTable.quotaBytes],
+                        )
+                    }
+            }
+        }
+        userStateCache.put(userId, Optional.ofNullable(loaded))
+        return loaded
+    }
+
+    private fun signToken(user: UserProfile, tokenVersion: Int): String {
         val exp = (System.currentTimeMillis() / 1000L) + tokenTtlSeconds
-        val payload = "${user.id}|${user.username}|${user.role}|$exp"
+        val payload = "${user.id}|${user.username}|${user.role}|$exp|$tokenVersion"
         val payloadB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toByteArray(Charsets.UTF_8))
         val sigB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(hmacSha256(payloadB64.toByteArray(Charsets.UTF_8)))
         return "$payloadB64.$sigB64"

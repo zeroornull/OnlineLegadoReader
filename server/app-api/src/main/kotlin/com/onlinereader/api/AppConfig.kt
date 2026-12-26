@@ -22,8 +22,14 @@ data class AppConfig(
     val l1CacheMaxEntries: Long = 2_000L,
     val l2CacheTtlHours: Long = 24L * 7,
     val l2CacheMaxEntryBytes: Int = 2 * 1024 * 1024,
+    val l2CacheMaxTotalBytes: Long = 2L * 1024 * 1024 * 1024,
+    val l2CacheEvictIntervalMinutes: Long = 30L,
     val searchMaxConcurrency: Int = 8,
     val searchPerSourceTimeoutMs: Long = 6_000L,
+    val searchMaxActivePerUser: Int = 2,
+    val authRegisterRateLimitPerMin: Int = 20,
+    val authLoginRateLimitPerMin: Int = 30,
+    val authLoginUserRateLimitPerMin: Int = 15,
     val prefetchAhead: Int = 2,
     val prefetchMaxConcurrency: Int = 2,
     val maxImportPayloadBytes: Int = 5 * 1024 * 1024,
@@ -33,7 +39,97 @@ data class AppConfig(
      */
     val allowPrivateHosts: Boolean = false,
 ) {
+    init {
+        require(!isWeakOrPlaceholderSecret(authSecret)) {
+            "AUTH_SECRET must be at least $MIN_AUTH_SECRET_LENGTH characters and must not be a placeholder value."
+        }
+    }
+
     companion object {
+        const val MIN_AUTH_SECRET_LENGTH: Int = 32
+
+        private val KNOWN_PLACEHOLDER_EXACT = setOf(
+            "secret",
+            "password",
+            "changeme",
+            "todo",
+            "change-me-please",
+            "change-me-to-a-long-random-secret-in-production",
+            "replace-with-a-random-32-char-secret",
+            "replace-with-a-random-secret",
+        )
+
+        private val KNOWN_PLACEHOLDER_PREFIXES = listOf(
+            "change-me",
+            "changeme",
+            "change_me",
+            "replace-with",
+            "replace_with",
+            "your-secret",
+            "your_secret",
+            "example-secret",
+            "example_secret",
+            "default-secret",
+            "default_secret",
+            "placeholder",
+            "dev-secret",
+            "dev_secret",
+            "secret-key",
+            "secret_key",
+            "<",
+        )
+
+        fun isPlaceholderSecret(secret: String): Boolean {
+            val lower = secret.trim().lowercase()
+            if (lower in KNOWN_PLACEHOLDER_EXACT) return true
+            if (KNOWN_PLACEHOLDER_PREFIXES.any { lower.startsWith(it) }) return true
+            return false
+        }
+
+        fun isWeakOrPlaceholderSecret(secret: String): Boolean {
+            val trimmed = secret.trim()
+            if (trimmed.length < MIN_AUTH_SECRET_LENGTH) return true
+            if (isPlaceholderSecret(trimmed)) return true
+            if (trimmed.toSet().size < 6) return true
+            return false
+        }
+
+        private fun resolveAuthSecret(env: Map<String, String>): String {
+            val configuredSecret = env["AUTH_SECRET"]?.trim().orEmpty()
+            val allowDevEphemeral = env["ALLOW_DEV_EPHEMERAL_SECRET"]
+                ?.trim()
+                ?.equals("true", ignoreCase = true) == true
+
+            if (configuredSecret.isEmpty()) {
+                if (allowDevEphemeral) {
+                    val randomBytes = ByteArray(32)
+                    SecureRandom().nextBytes(randomBytes)
+                    return Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes)
+                }
+                throw IllegalStateException(
+                    "AUTH_SECRET is required and must be at least $MIN_AUTH_SECRET_LENGTH random characters " +
+                        "(or set ALLOW_DEV_EPHEMERAL_SECRET=true for local development).",
+                )
+            }
+
+            if (isPlaceholderSecret(configuredSecret)) {
+                throw IllegalStateException(
+                    "AUTH_SECRET must not use a known placeholder value; generate >= $MIN_AUTH_SECRET_LENGTH random characters.",
+                )
+            }
+            if (configuredSecret.length < MIN_AUTH_SECRET_LENGTH) {
+                throw IllegalStateException(
+                    "AUTH_SECRET must be at least $MIN_AUTH_SECRET_LENGTH characters long (got ${configuredSecret.length}).",
+                )
+            }
+            if (configuredSecret.toSet().size < 6) {
+                throw IllegalStateException(
+                    "AUTH_SECRET has insufficient character variety; generate >= $MIN_AUTH_SECRET_LENGTH random characters.",
+                )
+            }
+            return configuredSecret
+        }
+
         fun fromEnv(env: Map<String, String> = System.getenv()): AppConfig {
             val dataDir = Path.of(env["DATA_DIR"]?.takeIf { it.isNotBlank() } ?: "data")
             val dbType = when (env["DB_TYPE"]?.lowercase()) {
@@ -43,14 +139,7 @@ data class AppConfig(
             val sqlitePath = env["SQLITE_PATH"]?.takeIf { it.isNotBlank() }
                 ?: dataDir.resolve("online-reader.db").toString()
 
-            val configuredSecret = env["AUTH_SECRET"]?.trim().orEmpty()
-            val secret = if (configuredSecret.length >= 16) {
-                configuredSecret
-            } else {
-                val randomBytes = ByteArray(32)
-                SecureRandom().nextBytes(randomBytes)
-                Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes)
-            }
+            val secret = resolveAuthSecret(env)
 
             val staticDir = env["STATIC_WEB_DIR"]?.takeIf { it.isNotBlank() }?.let { Path.of(it) }
             val origins = env["CORS_ALLOWED_ORIGINS"]
@@ -80,9 +169,20 @@ data class AppConfig(
                 corsAllowedOrigins = origins,
                 l1CacheMaxEntries = env["L1_CACHE_MAX_ENTRIES"]?.toLongOrNull()?.coerceAtLeast(0L) ?: 2_000L,
                 l2CacheTtlHours = env["L2_CACHE_TTL_HOURS"]?.toLongOrNull()?.coerceAtLeast(1L) ?: (24L * 7),
+                l2CacheMaxTotalBytes = env["L2_CACHE_MAX_TOTAL_BYTES"]?.toLongOrNull()?.coerceAtLeast(1024L * 1024L)
+                    ?: (2L * 1024 * 1024 * 1024),
+                l2CacheEvictIntervalMinutes = env["L2_CACHE_EVICT_INTERVAL_MINUTES"]?.toLongOrNull()?.coerceAtLeast(1L)
+                    ?: 30L,
                 searchMaxConcurrency = env["SEARCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 32) ?: 8,
                 searchPerSourceTimeoutMs = env["SEARCH_SOURCE_TIMEOUT_MS"]?.toLongOrNull()?.coerceIn(500L, 30_000L)
                     ?: 6_000L,
+                searchMaxActivePerUser = env["SEARCH_MAX_ACTIVE_PER_USER"]?.toIntOrNull()?.coerceIn(1, 16) ?: 2,
+                authRegisterRateLimitPerMin = env["AUTH_REGISTER_RATE_LIMIT_PER_MIN"]?.toIntOrNull()?.coerceIn(1, 1000)
+                    ?: 20,
+                authLoginRateLimitPerMin = env["AUTH_LOGIN_RATE_LIMIT_PER_MIN"]?.toIntOrNull()?.coerceIn(1, 1000)
+                    ?: 30,
+                authLoginUserRateLimitPerMin = env["AUTH_LOGIN_USER_RATE_LIMIT_PER_MIN"]?.toIntOrNull()?.coerceIn(1, 1000)
+                    ?: 15,
                 prefetchAhead = env["PREFETCH_AHEAD"]?.toIntOrNull()?.coerceIn(0, 10) ?: 2,
                 prefetchMaxConcurrency = env["PREFETCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 8) ?: 2,
                 // Always enforce SSRF protection in production configuration.

@@ -27,6 +27,7 @@ dependencies {
     implementation(libs.ktor.server.partial.content)
     implementation(libs.ktor.server.auto.head.response)
     implementation(libs.bcrypt)
+    implementation(libs.caffeine)
     implementation(libs.logback.classic)
 
     testImplementation(kotlin("test"))
@@ -39,4 +40,8 @@ tasks.named<com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar>("shadowJ
     archiveVersion.set("")
     duplicatesStrategy = DuplicatesStrategy.INCLUDE
     mergeServiceFiles()
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
+    filesMatching(listOf("META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/DEPENDENCIES*")) {
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
 }

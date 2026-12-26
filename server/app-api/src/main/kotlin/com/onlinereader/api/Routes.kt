@@ -23,15 +23,20 @@ import com.onlinereader.source.model.BookSource
 import com.onlinereader.source.model.BookSourceParser
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
 import io.ktor.http.content.PartData
 import io.ktor.http.content.forEachPart
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.hooks.ResponseSent
 import io.ktor.server.http.content.staticFiles
+import io.ktor.server.plugins.origin
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveMultipart
-import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
@@ -44,8 +49,10 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.jvm.javaio.copyTo
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
@@ -65,14 +72,22 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.or
+import org.jetbrains.exposed.v1.jdbc.Database
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.file.Files
+import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val AUTH_PRINCIPAL_ATTR = AttributeKey<AuthPrincipal>("OnlineReaderAuthPrincipal")
+private val SEARCH_SLOT_RELEASED_ATTR = AttributeKey<AtomicBoolean>("OnlineReaderSearchSlotReleased")
 
 private val apiJson = Json {
     ignoreUnknownKeys = true
@@ -110,11 +125,10 @@ fun Route.registerApiRoutes(services: AppServices) {
     val txtBookIndexService = services.txtBookIndexService
     val epubMetadataExtractor = services.epubMetadataExtractor
 
-    fun ApplicationCall.requireAuth(): AuthPrincipal {
-        val header = request.headers[HttpHeaders.Authorization].orEmpty()
-        val token = header.removePrefix("Bearer ").trim()
-        if (token.isEmpty()) throw AuthException(401, "Missing Bearer token")
-        return authService.verifyToken(token) ?: throw AuthException(401, "Invalid or expired token")
+    suspend fun ApplicationCall.requireAuth(): AuthPrincipal {
+        val token = extractBearerToken(request.headers[HttpHeaders.Authorization])
+            ?: throw AuthException(401, "Missing Bearer token")
+        return authService.authenticateToken(token)
     }
 
     fun sourceToDto(row: ResultRow): BookSourceDto {
@@ -140,22 +154,26 @@ fun Route.registerApiRoutes(services: AppServices) {
         )
     }
 
-    fun persistSourceHealth(sourceId: Long) {
+    suspend fun persistSourceHealth(sourceId: Long) {
         val snap = services.sourceHealthTracker.snapshot(sourceId.toString())
-        transaction(db) {
+        val now = System.currentTimeMillis()
+        if (!services.shouldPersistSourceHealth(sourceId, snap.failStreak, now)) {
+            return
+        }
+        dbQuery(db) {
             BookSourcesTable.update({ BookSourcesTable.id eq sourceId }) {
                 it[healthScore] = snap.healthScore
                 if (snap.successCount > 0L) {
                     it[avgLatencyMs] = snap.avgLatencyMs.toInt().coerceAtLeast(0)
                 }
                 it[failStreak] = snap.failStreak
-                it[updatedAt] = System.currentTimeMillis()
+                it[updatedAt] = now
             }
         }
     }
 
-    fun authorizeBookRow(bookId: Long, principal: AuthPrincipal): ResultRow {
-        val row = transaction(db) {
+    suspend fun authorizeBookRow(bookId: Long, principal: AuthPrincipal): ResultRow {
+        val row = dbQuery(db) {
             BooksTable.selectAll()
                 .where { BooksTable.id eq bookId }
                 .firstOrNull()
@@ -176,7 +194,7 @@ fun Route.registerApiRoutes(services: AppServices) {
         }
         val sourceId = row[BooksTable.sourceId]
         if (sourceId != null) {
-            val sourceRow = transaction(db) {
+            val sourceRow = dbQuery(db) {
                 BookSourcesTable.selectAll()
                     .where { BookSourcesTable.id eq sourceId }
                     .firstOrNull()
@@ -188,13 +206,13 @@ fun Route.registerApiRoutes(services: AppServices) {
         return row
     }
 
-    fun resolveOnlineBookContext(bookRow: ResultRow, principal: AuthPrincipal): OnlineBookContext {
+    suspend fun resolveOnlineBookContext(bookRow: ResultRow, principal: AuthPrincipal): OnlineBookContext {
         val bookId = bookRow[BooksTable.id]
         val bookUrl = bookRow[BooksTable.bookUrl]?.takeIf { it.isNotBlank() }
             ?: throw AuthException(400, "Online book is missing bookUrl")
         val sourceId = bookRow[BooksTable.sourceId]
             ?: throw AuthException(400, "Online book has no linked book source")
-        val sourceRow = transaction(db) {
+        val sourceRow = dbQuery(db) {
             BookSourcesTable.selectAll()
                 .where { BookSourcesTable.id eq sourceId }
                 .firstOrNull()
@@ -284,13 +302,16 @@ fun Route.registerApiRoutes(services: AppServices) {
                 )
                 services.chapterCache.putToc(toc)
 
-                // Backfill book metadata when missing without overriding user-facing data recklessly
+                // Refresh authoritative metadata from source (always overwrite name/author for PUBLIC books, M-8).
                 if (info != null) {
-                    transaction(db) {
+                    val isPublic = ctx.cacheScope == CacheScope.PUBLIC
+                    dbQuery(db) {
                         BooksTable.update({ BooksTable.id eq ctx.bookId }) {
-                            if (!info.intro.isBlank()) it[intro] = info.intro
+                            if (isPublic && info.name.isNotBlank()) it[name] = info.name.trim().take(255)
+                            if (isPublic && info.author.isNotBlank()) it[author] = info.author.trim().take(255)
+                            if (info.intro.isNotBlank()) it[intro] = info.intro.take(4_000)
                             if (safeCover != null) it[coverUrl] = safeCover
-                            if (!info.lastChapter.isNullOrBlank()) it[latestChapter] = info.lastChapter
+                            if (!info.lastChapter.isNullOrBlank()) it[latestChapter] = info.lastChapter!!.take(255)
                             it[updatedAt] = System.currentTimeMillis()
                         }
                     }
@@ -358,65 +379,67 @@ fun Route.registerApiRoutes(services: AppServices) {
         }
     }
 
-    fun loadAllTxtChapters(bookUuid: String, offsetParam: Int?, limitParam: Int?): List<TxtChapterMetaDto> {
-        if (offsetParam != null || limitParam != null) {
-            val page = txtBookIndexService.listChaptersByBookId(
-                bookId = bookUuid,
-                offset = offsetParam ?: 0,
-                limit = limitParam ?: 100,
-            )
-            return page.chapters.map {
-                TxtChapterMetaDto(
-                    index = it.index,
-                    title = it.title,
-                    startLine = 0,
-                    endLine = 0,
-                    byteStart = it.byteStart,
-                    byteEnd = it.byteEnd,
-                    charCount = it.charCount,
+    suspend fun loadAllTxtChapters(bookUuid: String, offsetParam: Int?, limitParam: Int?): List<TxtChapterMetaDto> =
+        withContext(Dispatchers.IO) {
+            if (offsetParam != null || limitParam != null) {
+                val page = txtBookIndexService.listChaptersByBookId(
+                    bookId = bookUuid,
+                    offset = offsetParam ?: 0,
+                    limit = limitParam ?: 100,
                 )
-            }
-        }
-
-        val collected = mutableListOf<TxtChapterMetaDto>()
-        var offset = 0
-        while (true) {
-            val page = txtBookIndexService.listChaptersByBookId(bookUuid, offset = offset, limit = 1_000)
-            for (ch in page.chapters) {
-                collected.add(
+                return@withContext page.chapters.map {
                     TxtChapterMetaDto(
-                        index = ch.index,
-                        title = ch.title,
+                        index = it.index,
+                        title = it.title,
                         startLine = 0,
                         endLine = 0,
-                        byteStart = ch.byteStart,
-                        byteEnd = ch.byteEnd,
-                        charCount = ch.charCount,
-                    ),
-                )
+                        byteStart = it.byteStart,
+                        byteEnd = it.byteEnd,
+                        charCount = it.charCount,
+                    )
+                }
             }
-            offset += page.chapters.size
-            if (page.chapters.isEmpty() || offset >= page.totalChapters) break
-        }
-        return collected
-    }
 
-    fun readTxtChapterOr404(bookUuid: String, idx: Int): TxtChapterContentResponse {
-        val index = txtBookIndexService.loadIndexByBookId(bookUuid)
-        if (idx < 0 || idx >= index.chapters.size) {
-            throw AuthException(404, "Chapter not found")
+            val collected = mutableListOf<TxtChapterMetaDto>()
+            var offset = 0
+            while (true) {
+                val page = txtBookIndexService.listChaptersByBookId(bookUuid, offset = offset, limit = 1_000)
+                for (ch in page.chapters) {
+                    collected.add(
+                        TxtChapterMetaDto(
+                            index = ch.index,
+                            title = ch.title,
+                            startLine = 0,
+                            endLine = 0,
+                            byteStart = ch.byteStart,
+                            byteEnd = ch.byteEnd,
+                            charCount = ch.charCount,
+                        ),
+                    )
+                }
+                offset += page.chapters.size
+                if (page.chapters.isEmpty() || offset >= page.totalChapters) break
+            }
+            collected
         }
-        val ch = txtBookIndexService.readChapter(bookUuid, idx)
-        return TxtChapterContentResponse(
-            index = ch.index,
-            title = ch.title,
-            content = ch.content,
-            paragraphs = splitPlainParagraphs(ch.content),
-            charCount = ch.charCount,
-            byteStart = ch.byteStart,
-            byteEnd = ch.byteEnd,
-        )
-    }
+
+    suspend fun readTxtChapterOr404(bookUuid: String, idx: Int): TxtChapterContentResponse =
+        withContext(Dispatchers.IO) {
+            val index = txtBookIndexService.loadIndexByBookId(bookUuid)
+            if (idx < 0 || idx >= index.chapters.size) {
+                throw AuthException(404, "Chapter not found")
+            }
+            val ch = txtBookIndexService.readChapter(bookUuid, idx)
+            TxtChapterContentResponse(
+                index = ch.index,
+                title = ch.title,
+                content = ch.content,
+                paragraphs = splitPlainParagraphs(ch.content),
+                charCount = ch.charCount,
+                byteStart = ch.byteStart,
+                byteEnd = ch.byteEnd,
+            )
+        }
 
     route("/api") {
         get("/health") {
@@ -432,18 +455,33 @@ fun Route.registerApiRoutes(services: AppServices) {
 
         route("/auth") {
             post("/register") {
+                val clientIp = call.request.origin.remoteHost.ifBlank { "unknown" }
+                if (!services.registerRateLimiter.tryAcquire(clientIp)) {
+                    call.response.header(HttpHeaders.RetryAfter, "60")
+                    throw AuthException(429, "Too many registration attempts; please retry later")
+                }
                 val req = call.receive<RegisterRequest>()
                 call.respond(HttpStatusCode.Created, authService.register(req))
             }
 
             post("/login") {
+                val clientIp = call.request.origin.remoteHost.ifBlank { "unknown" }
+                if (!services.loginIpRateLimiter.tryAcquire(clientIp)) {
+                    call.response.header(HttpHeaders.RetryAfter, "60")
+                    throw AuthException(429, "Too many login attempts; please retry later")
+                }
                 val req = call.receive<LoginRequest>()
+                val usernameKey = req.username.trim().lowercase().take(64)
+                if (usernameKey.isNotEmpty() && !services.loginUserRateLimiter.tryAcquire(usernameKey)) {
+                    call.response.header(HttpHeaders.RetryAfter, "60")
+                    throw AuthException(429, "Too many login attempts; please retry later")
+                }
                 call.respond(authService.login(req))
             }
 
             get("/me") {
                 val principal = call.requireAuth()
-                val user = transaction(db) {
+                val user = dbQuery(db) {
                     UsersTable.selectAll()
                         .where { UsersTable.id eq principal.userId }
                         .firstOrNull()
@@ -484,10 +522,12 @@ fun Route.registerApiRoutes(services: AppServices) {
         }
 
         route("/sources") {
+            val maxSourceEnvelopeBytes = config.maxImportPayloadBytes.toLong() * 2L + 64L * 1024L
+
             // Lists PUBLIC pool metadata + caller's own PRIVATE sources (never exposes rawJson in list)
             get {
                 val principal = call.requireAuth()
-                val sources = transaction(db) {
+                val sources = dbQuery(db) {
                     BookSourcesTable.selectAll()
                         .where {
                             (BookSourcesTable.scope eq "PUBLIC") or
@@ -500,7 +540,8 @@ fun Route.registerApiRoutes(services: AppServices) {
 
             post {
                 val principal = call.requireAuth()
-                val req = call.receive<CreateSourceRequest>()
+                val bodyText = call.receiveTextBounded(maxSourceEnvelopeBytes)
+                val req = apiJson.decodeFromString<CreateSourceRequest>(bodyText)
                 val scope = req.scope.uppercase()
                 if (scope !in setOf("PUBLIC", "PRIVATE")) {
                     throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
@@ -515,12 +556,26 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
                 validateSourceUrlSyntax(trimmedUrl)
 
+                val rawBytes = req.rawJson.toByteArray(Charsets.UTF_8).size
+                if (rawBytes > config.maxImportPayloadBytes) {
+                    throw AuthException(400, "Source payload exceeds ${config.maxImportPayloadBytes} bytes")
+                }
+                val parsed = try {
+                    BookSourceParser.parseSingle(req.rawJson)
+                } catch (_: Exception) {
+                    throw AuthException(400, "Invalid BookSource JSON definition")
+                }
+                if (parsed.bookSourceName.isBlank() || parsed.bookSourceUrl.isBlank()) {
+                    throw AuthException(400, "BookSource rawJson requires non-blank bookSourceName and bookSourceUrl")
+                }
+                validateSourceUrlSyntax(parsed.bookSourceUrl.trim())
+
                 val now = System.currentTimeMillis()
-                val hash = computeSourceHash(req.rawJson)
+                val hash = parsed.computeHash()
                 val ownerId = if (scope == "PUBLIC") null else principal.userId
                 val cleanGroup = req.groupName?.trim()?.takeIf { it.isNotEmpty() }
 
-                val id = transaction(db) {
+                val id = dbQuery(db) {
                     BookSourcesTable.insert {
                         it[BookSourcesTable.scope] = scope
                         it[BookSourcesTable.ownerId] = ownerId
@@ -554,7 +609,8 @@ fun Route.registerApiRoutes(services: AppServices) {
 
             post("/import") {
                 val principal = call.requireAuth()
-                val req = call.receive<ImportSourcesRequest>()
+                val bodyText = call.receiveTextBounded(maxSourceEnvelopeBytes)
+                val req = apiJson.decodeFromString<ImportSourcesRequest>(bodyText)
                 val scope = req.scope.uppercase()
                 if (scope !in setOf("PUBLIC", "PRIVATE")) {
                     throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
@@ -584,7 +640,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
 
                 val ownerId = if (scope == "PUBLIC") null else principal.userId
-                val existingUrls = transaction(db) {
+                val existingUrls = dbQuery(db) {
                     BookSourcesTable.selectAll()
                         .where {
                             if (scope == "PUBLIC") {
@@ -628,7 +684,7 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                     val cleanGroup = parsed.bookSourceGroup?.trim()?.takeIf { it.isNotEmpty() }
                     val hash = parsed.computeHash()
-                    val id = transaction(db) {
+                    val id = dbQuery(db) {
                         BookSourcesTable.insert {
                             it[BookSourcesTable.scope] = scope
                             it[BookSourcesTable.ownerId] = ownerId
@@ -673,7 +729,7 @@ fun Route.registerApiRoutes(services: AppServices) {
             get("/{id}") {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
-                val row = transaction(db) {
+                val row = dbQuery(db) {
                     BookSourcesTable.selectAll()
                         .where { BookSourcesTable.id eq id }
                         .firstOrNull()
@@ -710,17 +766,38 @@ fun Route.registerApiRoutes(services: AppServices) {
             patch("/{id}") {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
-                val bodyText = call.receiveText()
+                val bodyText = call.receiveTextBounded(maxSourceEnvelopeBytes)
                 val patchObj = try {
                     apiJson.parseToJsonElement(bodyText).jsonObject
                 } catch (_: Exception) {
                     throw AuthException(400, "Invalid JSON patch payload")
                 }
 
-                val (updatedRow, shouldResetHealth) = transaction(db) {
+                // Validate rawJson payload size & schema before entering DB write transaction (L-1).
+                val patchedRawJsonParsed = if (patchObj.containsKey("rawJson")) {
+                    val candidateRaw = (patchObj["rawJson"] as? JsonPrimitive)?.contentOrNull
+                        ?: throw AuthException(400, "Invalid rawJson value")
+                    if (candidateRaw.toByteArray(Charsets.UTF_8).size > config.maxImportPayloadBytes) {
+                        throw AuthException(400, "Source payload exceeds ${config.maxImportPayloadBytes} bytes")
+                    }
+                    val parsed = try {
+                        BookSourceParser.parseSingle(candidateRaw)
+                    } catch (_: Exception) {
+                        throw AuthException(400, "Invalid BookSource JSON definition")
+                    }
+                    if (parsed.bookSourceName.isBlank() || parsed.bookSourceUrl.isBlank()) {
+                        throw AuthException(400, "BookSource rawJson requires non-blank bookSourceName and bookSourceUrl")
+                    }
+                    validateSourceUrlSyntax(parsed.bookSourceUrl.trim())
+                    candidateRaw to parsed
+                } else {
+                    null
+                }
+
+                val (updatedRow, shouldResetHealth) = dbQuery(db) {
                     val existing = BookSourcesTable.selectAll()
                         .where { BookSourcesTable.id eq id }
-                        .firstOrNull() ?: return@transaction null to false
+                        .firstOrNull() ?: return@dbQuery null to false
 
                     val currentScope = existing[BookSourcesTable.scope]
                     val currentOwner = existing[BookSourcesTable.ownerId]
@@ -770,12 +847,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                         existing[BookSourcesTable.groupName]
                     }
 
-                    val nextRawJson = if (patchObj.containsKey("rawJson")) {
-                        (patchObj["rawJson"] as? JsonPrimitive)?.contentOrNull
-                            ?: throw AuthException(400, "Invalid rawJson value")
-                    } else {
-                        existing[BookSourcesTable.rawJson]
-                    }
+                    val nextRawJson = patchedRawJsonParsed?.first ?: existing[BookSourcesTable.rawJson]
 
                     val nextEnabled = if (patchObj.containsKey("enabled")) {
                         (patchObj["enabled"] as? JsonPrimitive)?.booleanOrNull
@@ -787,7 +859,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                     val definitionChanged = nextRawJson != existing[BookSourcesTable.rawJson] ||
                         nextUrl != existing[BookSourcesTable.sourceUrl]
                     val reEnabled = nextEnabled && !existing[BookSourcesTable.enabled]
-                    val nextHash = if (definitionChanged) computeSourceHash(nextRawJson) else existing[BookSourcesTable.sourceHash]
+                    val nextHash = if (definitionChanged) {
+                        patchedRawJsonParsed?.second?.computeHash() ?: computeSourceHash(nextRawJson)
+                    } else {
+                        existing[BookSourcesTable.sourceHash]
+                    }
                     val now = System.currentTimeMillis()
 
                     BookSourcesTable.update({ BookSourcesTable.id eq id }) {
@@ -816,6 +892,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
                 if (shouldResetHealth) {
                     services.sourceHealthTracker.reset(id.toString())
+                    services.clearSourceHealthPersistState(id)
                 }
 
                 call.respond(sourceToDto(updatedRow))
@@ -825,10 +902,10 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
 
-                val deleted = transaction(db) {
+                val deleted = dbQuery(db) {
                     val row = BookSourcesTable.selectAll()
                         .where { BookSourcesTable.id eq id }
-                        .firstOrNull() ?: return@transaction -1
+                        .firstOrNull() ?: return@dbQuery -1
                     val scope = row[BookSourcesTable.scope]
                     val ownerId = row[BookSourcesTable.ownerId]
                     if (scope == "PUBLIC" && !principal.isAdmin) {
@@ -849,48 +926,66 @@ fun Route.registerApiRoutes(services: AppServices) {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("Source not found"))
                 } else {
                     services.sourceHealthTracker.reset(id.toString())
+                    services.clearSourceHealthPersistState(id)
                     call.respond(HttpStatusCode.NoContent)
                 }
             }
         }
 
-        // Live SSE streaming search backed by SearchFanoutScheduler + BookSourceRunner + SourceHealthTracker
-        sse("/search/stream") {
-            val header = call.request.headers[HttpHeaders.Authorization].orEmpty()
-            val token = header.removePrefix("Bearer ").trim()
-                .ifEmpty { call.request.queryParameters["token"].orEmpty() }
-            val principal = authService.verifyToken(token)
-            if (principal == null) {
-                send(
-                    ServerSentEvent(
-                        event = "error",
-                        data = apiJson.encodeToString(ErrorResponse("Unauthorized")),
-                    ),
-                )
-                return@sse
-            }
-
-            val query = call.request.queryParameters["q"]?.trim().orEmpty()
-            if (query.isBlank() || query.length > 200) {
-                send(
-                    ServerSentEvent(
-                        event = "error",
-                        data = apiJson.encodeToString(ErrorResponse("Missing or invalid query parameter q")),
-                    ),
-                )
-                return@sse
-            }
-
-            val enabledRows = transaction(db) {
-                BookSourcesTable.selectAll()
-                    .where {
-                        (BookSourcesTable.enabled eq true) and (
-                            (BookSourcesTable.scope eq "PUBLIC") or
-                                ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
+        // Live SSE streaming search backed by SearchFanoutScheduler + BookSourceRunner + SourceHealthTracker.
+        // Strictly Bearer-header authenticated (no ?token= fallback, M-1) with per-user concurrency cap (M-5).
+        route("/search/stream") {
+            install(
+                createRouteScopedPlugin("SearchStreamAuth") {
+                    onCall { call ->
+                        if (call.request.httpMethod != HttpMethod.Get) return@onCall
+                        val principal = call.requireAuth()
+                        if (!services.tryAcquireSearchSlot(principal.userId)) {
+                            call.response.header(HttpHeaders.RetryAfter, "2")
+                            throw AuthException(
+                                429,
+                                "Too many concurrent searches; please wait for an active search to finish",
                             )
+                        }
+                        call.attributes.put(AUTH_PRINCIPAL_ATTR, principal)
+                        call.attributes.put(SEARCH_SLOT_RELEASED_ATTR, AtomicBoolean(false))
                     }
-                    .toList()
-            }
+                    on(ResponseSent) { call ->
+                        val principal = call.attributes.getOrNull(AUTH_PRINCIPAL_ATTR) ?: return@on
+                        val released = call.attributes.getOrNull(SEARCH_SLOT_RELEASED_ATTR) ?: return@on
+                        if (released.compareAndSet(false, true)) {
+                            services.releaseSearchSlot(principal.userId)
+                        }
+                    }
+                },
+            )
+
+            sse {
+                val principal = call.attributes[AUTH_PRINCIPAL_ATTR]
+                val released = call.attributes[SEARCH_SLOT_RELEASED_ATTR]
+                try {
+
+                val query = call.request.queryParameters["q"]?.trim().orEmpty()
+                if (query.isBlank() || query.length > 200) {
+                    send(
+                        ServerSentEvent(
+                            event = "error",
+                            data = apiJson.encodeToString(ErrorResponse("Missing or invalid query parameter q")),
+                        ),
+                    )
+                    return@sse
+                }
+
+                val enabledRows = dbQuery(db) {
+                    BookSourcesTable.selectAll()
+                        .where {
+                            (BookSourcesTable.enabled eq true) and (
+                                (BookSourcesTable.scope eq "PUBLIC") or
+                                    ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
+                                )
+                        }
+                        .toList()
+                }
 
             val targets = mutableListOf<SearchSourceTarget<SourceRecord>>()
             for (row in enabledRows) {
@@ -1083,12 +1178,18 @@ fun Route.registerApiRoutes(services: AppServices) {
                     }
                 }
             }
+                } finally {
+                    if (released.compareAndSet(false, true)) {
+                        services.releaseSearchSlot(principal.userId)
+                    }
+                }
+            }
         }
 
         route("/bookshelf") {
             get {
                 val principal = call.requireAuth()
-                val items = transaction(db) {
+                val items = dbQuery(db) {
                     (BookshelfItemsTable innerJoin BooksTable)
                         .selectAll()
                         .where { BookshelfItemsTable.userId eq principal.userId }
@@ -1123,7 +1224,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val now = System.currentTimeMillis()
                 val groupName = req.groupName.trim().ifEmpty { "default" }.take(128)
 
-                val item = transaction(db) {
+                val item = dbQuery(db) {
                     val bookRow: ResultRow = if (req.bookId != null) {
                         val existing = BooksTable.selectAll()
                             .where { BooksTable.id eq req.bookId }
@@ -1239,7 +1340,7 @@ fun Route.registerApiRoutes(services: AppServices) {
             delete("/{bookId}") {
                 val principal = call.requireAuth()
                 val bookId = call.parameters["bookId"]?.toLongOrNull() ?: throw AuthException(400, "Invalid bookId")
-                val deleted = transaction(db) {
+                val deleted = dbQuery(db) {
                     BookshelfItemsTable.deleteWhere {
                         (BookshelfItemsTable.userId eq principal.userId) and
                             (BookshelfItemsTable.bookId eq bookId)
@@ -1257,7 +1358,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val req = call.receive<UpdateProgressRequest>()
                 authorizeBookRow(req.bookId, principal)
                 val now = System.currentTimeMillis()
-                transaction(db) {
+                dbQuery(db) {
                     val updated = BookshelfItemsTable.update({
                         (BookshelfItemsTable.userId eq principal.userId) and
                             (BookshelfItemsTable.bookId eq req.bookId)
@@ -1292,7 +1393,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val type = row[BooksTable.type]
                 val chapterCount: Int? = when (type) {
                     "LOCAL_TXT" -> row[BooksTable.filePath]?.substringBefore('.')?.let { uuid ->
-                        runCatching { txtBookIndexService.loadIndexByBookId(uuid).chapters.size }.getOrNull()
+                        withContext(Dispatchers.IO) {
+                            runCatching { txtBookIndexService.loadIndexByBookId(uuid).chapters.size }.getOrNull()
+                        }
                     }
                     "ONLINE" -> runCatching {
                         val ctx = resolveOnlineBookContext(row, principal)
@@ -1402,6 +1505,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                         val toc = loadOrFetchOnlineToc(ctx, principal)
                         val entry = toc.chapters.getOrNull(idx)
                             ?: throw AuthException(404, "Chapter not found")
+                        if (entry.isVolume || entry.url.isBlank()) {
+                            throw AuthException(400, "Volume header entry has no readable chapter content")
+                        }
                         val cacheKey = buildChapterCacheKey(ctx, entry.url, principal.userId)
 
                         var servedFromCache = true
@@ -1423,22 +1529,33 @@ fun Route.registerApiRoutes(services: AppServices) {
                             }
                         }
 
-                        // Asynchronous background prefetch for N+1 / N+2 scoped to the same user/source cache key.
-                        services.chapterPrefetcher.prefetchNext(
-                            bookKey = "${ctx.cacheSourceKey}:${ctx.bookUrl}",
-                            currentChapterIndex = idx,
-                            totalChapters = toc.chapters.size,
-                            count = config.prefetchAhead,
-                            loader = { targetIdx ->
-                                val targetEntry = toc.chapters[targetIdx]
-                                val targetKey = buildChapterCacheKey(ctx, targetEntry.url, principal.userId)
-                                fetchAndCacheOnlineChapter(ctx, targetEntry, targetKey, principal.userId)
-                            },
-                            keyBuilder = { _, targetIdx ->
-                                val targetEntry = toc.chapters[targetIdx]
-                                buildChapterCacheKey(ctx, targetEntry.url, principal.userId)
-                            },
-                        )
+                        // Asynchronous background prefetch for next readable chapters (skipping volume/blank-URL headers, M-6).
+                        // persistResult = false avoids double L2 writes because fetchAndCacheOnlineChapter already writes cache (M-9/L-9).
+                        if (config.prefetchAhead > 0) {
+                            val prefetchIndices = toc.chapters
+                                .asSequence()
+                                .drop(idx + 1)
+                                .filter { !it.isVolume && it.url.isNotBlank() }
+                                .take(config.prefetchAhead)
+                                .map { it.index }
+                                .toList()
+                            if (prefetchIndices.isNotEmpty()) {
+                                services.chapterPrefetcher.prefetch(
+                                    bookKey = "${ctx.cacheSourceKey}:${ctx.bookUrl}",
+                                    chapterIndices = prefetchIndices,
+                                    loader = { targetIdx ->
+                                        val targetEntry = toc.chapters[targetIdx]
+                                        val targetKey = buildChapterCacheKey(ctx, targetEntry.url, principal.userId)
+                                        fetchAndCacheOnlineChapter(ctx, targetEntry, targetKey, principal.userId)
+                                    },
+                                    keyBuilder = { _, targetIdx ->
+                                        val targetEntry = toc.chapters[targetIdx]
+                                        buildChapterCacheKey(ctx, targetEntry.url, principal.userId)
+                                    },
+                                    persistResult = false,
+                                )
+                            }
+                        }
 
                         call.respond(
                             ChapterContentDto(
@@ -1460,7 +1577,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val principal = call.requireAuth()
                 val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
                 authorizeBookRow(bookId, principal)
-                val bookmarks = transaction(db) {
+                val bookmarks = dbQuery(db) {
                     UserBookmarksTable.selectAll()
                         .where {
                             (UserBookmarksTable.userId eq principal.userId) and
@@ -1496,7 +1613,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val note = req.note?.take(2_000)
                 val now = System.currentTimeMillis()
 
-                val id = transaction(db) {
+                val id = dbQuery(db) {
                     UserBookmarksTable.insert {
                         it[userId] = principal.userId
                         it[UserBookmarksTable.bookId] = bookId
@@ -1526,10 +1643,10 @@ fun Route.registerApiRoutes(services: AppServices) {
         delete("/bookmarks/{id}") {
             val principal = call.requireAuth()
             val bookmarkId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid bookmark id")
-            val deleted = transaction(db) {
+            val deleted = dbQuery(db) {
                 val existing = UserBookmarksTable.selectAll()
                     .where { UserBookmarksTable.id eq bookmarkId }
-                    .firstOrNull() ?: return@transaction -1
+                    .firstOrNull() ?: return@dbQuery -1
                 if (existing[UserBookmarksTable.userId] != principal.userId) {
                     throw AuthException(403, "Cannot delete another user's bookmark")
                 }
@@ -1545,7 +1662,7 @@ fun Route.registerApiRoutes(services: AppServices) {
         route("/local-books") {
             get {
                 val principal = call.requireAuth()
-                val list = transaction(db) {
+                val list = dbQuery(db) {
                     BooksTable.selectAll()
                         .where {
                             (BooksTable.ownerId eq principal.userId) and
@@ -1568,9 +1685,8 @@ fun Route.registerApiRoutes(services: AppServices) {
 
             post("/upload") {
                 val principal = call.requireAuth()
-                val multipart = call.receiveMultipart(formFieldLimit = config.maxUploadBytes)
 
-                val (quotaBytes, usedBytes) = transaction(db) {
+                val (quotaBytes, usedBytes) = dbQuery(db) {
                     val user = UsersTable.selectAll()
                         .where { UsersTable.id eq principal.userId }
                         .firstOrNull() ?: throw AuthException(401, "User not found")
@@ -1583,47 +1699,79 @@ fun Route.registerApiRoutes(services: AppServices) {
                     user[UsersTable.quotaBytes] to used
                 }
 
+                // Reject immediately before reading multipart or staging any file on disk (M-2).
+                if (usedBytes >= quotaBytes) {
+                    throw QuotaExceededException(usedBytes = usedBytes, incomingBytes = 1L, maxQuotaBytes = quotaBytes)
+                }
+                val remainingQuota = quotaBytes - usedBytes
+                val maxAllowedBytes = minOf(config.maxUploadBytes, remainingQuota)
+
+                val multipart = call.receiveMultipart(formFieldLimit = UPLOAD_FORM_FIELD_LIMIT_BYTES)
+
                 var originalName: String? = null
                 var titleOverride: String? = null
-                val tempFile = Files.createTempFile("online-reader-upload-", ".tmp")
+                var tempFile: Path? = null
                 var receivedFile = false
                 val bookUuid = bookStorage.allocateBookId()
 
                 try {
-                    multipart.forEachPart { part ->
-                        try {
-                            when (part) {
-                                is PartData.FormItem -> {
-                                    if (part.name == "title") titleOverride = part.value.trim().takeIf { it.isNotEmpty() }
-                                }
+                    try {
+                        multipart.forEachPart { part ->
+                            try {
+                                when (part) {
+                                    is PartData.FormItem -> {
+                                        if (part.name == "title") titleOverride = part.value.trim().takeIf { it.isNotEmpty() }
+                                    }
 
-                                is PartData.FileItem -> {
-                                    if (!receivedFile) {
-                                        originalName = part.originalFileName ?: "upload"
-                                        Files.newOutputStream(tempFile).use { out ->
-                                            val copied = part.provider().copyTo(out, limit = config.maxUploadBytes + 1)
-                                            if (copied > config.maxUploadBytes) {
-                                                throw BookValidationException(
-                                                    "File exceeds upload limit of ${config.maxUploadBytes} bytes",
+                                    is PartData.FileItem -> {
+                                        if (!receivedFile) {
+                                            originalName = part.originalFileName ?: "upload"
+                                            val staged = withContext(Dispatchers.IO) {
+                                                bookStorage.createStagingTempFile("upload-")
+                                            }
+                                            tempFile = staged
+                                            val copied = withContext(Dispatchers.IO) {
+                                                Files.newOutputStream(staged).use { out ->
+                                                    part.provider().copyTo(out, limit = maxAllowedBytes + 1L)
+                                                }
+                                            }
+                                            if (copied > maxAllowedBytes) {
+                                                if (copied > config.maxUploadBytes) {
+                                                    throw BookValidationException(
+                                                        "File exceeds upload limit of ${config.maxUploadBytes} bytes",
+                                                    )
+                                                }
+                                                throw QuotaExceededException(
+                                                    usedBytes = usedBytes,
+                                                    incomingBytes = copied,
+                                                    maxQuotaBytes = quotaBytes,
                                                 )
                                             }
+                                            receivedFile = true
                                         }
-                                        receivedFile = true
                                     }
-                                }
 
-                                else -> Unit
+                                    else -> Unit
+                                }
+                            } finally {
+                                part.release()
                             }
-                        } finally {
-                            part.release()
                         }
+                    } catch (ioe: java.io.IOException) {
+                        if (ioe.message?.contains("formFieldLimit", ignoreCase = true) == true) {
+                            throw BookValidationException(
+                                "Multipart form field exceeds limit of $UPLOAD_FORM_FIELD_LIMIT_BYTES bytes",
+                            )
+                        }
+                        throw ioe
                     }
 
                     val safeOriginal = originalName
-                    if (!receivedFile || safeOriginal == null) {
+                    val stagedFile = tempFile
+                    if (!receivedFile || safeOriginal == null || stagedFile == null) {
                         throw BookValidationException("No file uploaded")
                     }
-                    val uploadSize = Files.size(tempFile)
+                    val uploadSize = withContext(Dispatchers.IO) { Files.size(stagedFile) }
                     if (uploadSize <= 0L) {
                         throw BookValidationException("Uploaded file is empty")
                     }
@@ -1634,26 +1782,16 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                     val resultDto: LocalBookDto = when (ext) {
                         "txt" -> {
-                            val ingest = Files.newInputStream(tempFile).use { input ->
-                                txtBookIndexService.ingestTxt(
-                                    inputStream = input,
+                            val ingest = withContext(Dispatchers.IO) {
+                                txtBookIndexService.ingestTxtFromFile(
+                                    rawTempFile = stagedFile,
                                     originalFilename = safeOriginal,
                                     maxBytes = config.maxUploadBytes,
                                     bookId = bookUuid,
                                     usedBytes = usedBytes,
                                     maxQuotaBytes = quotaBytes,
+                                    deleteSourceOnFinish = true,
                                 )
-                            }
-                            if (ingest.fileSizeBytes != uploadSize) {
-                                try {
-                                    bookStorage.checkUserQuota(usedBytes, ingest.fileSizeBytes, quotaBytes)
-                                } catch (qe: QuotaExceededException) {
-                                    try {
-                                        bookStorage.deleteBookById(bookUuid)
-                                    } catch (_: Throwable) {
-                                    }
-                                    throw qe
-                                }
                             }
                             val displayName = (titleOverride ?: ingest.inferredTitle)
                                 .ifBlank { safeOriginal.substringBeforeLast('.') }
@@ -1662,7 +1800,23 @@ fun Route.registerApiRoutes(services: AppServices) {
                             val chapterLabel = "${ingest.chapterCount} 章"
 
                             try {
-                                val dbId = transaction(db) {
+                                val dbId = dbQuery(db) {
+                                    // Re-check quota inside the insert transaction to prevent concurrent upload bypass (M-2).
+                                    val latestUser = UsersTable.selectAll()
+                                        .where { UsersTable.id eq principal.userId }
+                                        .firstOrNull() ?: throw AuthException(401, "User not found")
+                                    val latestUsed = BooksTable.selectAll()
+                                        .where {
+                                            (BooksTable.ownerId eq principal.userId) and
+                                                ((BooksTable.type eq "LOCAL_TXT") or (BooksTable.type eq "LOCAL_EPUB"))
+                                        }
+                                        .sumOf { it[BooksTable.fileSize] }
+                                    bookStorage.checkUserQuota(
+                                        latestUsed,
+                                        ingest.fileSizeBytes,
+                                        latestUser[UsersTable.quotaBytes],
+                                    )
+
                                     val id = BooksTable.insert {
                                         it[type] = "LOCAL_TXT"
                                         it[ownerId] = principal.userId
@@ -1692,31 +1846,41 @@ fun Route.registerApiRoutes(services: AppServices) {
                                     coverUrl = null,
                                 )
                             } catch (t: Throwable) {
-                                try {
-                                    bookStorage.deleteBookById(bookUuid)
-                                } catch (_: Throwable) {
+                                withContext(Dispatchers.IO) {
+                                    try {
+                                        bookStorage.deleteBookById(bookUuid)
+                                    } catch (_: Throwable) {
+                                    }
                                 }
                                 throw t
                             }
                         }
 
                         "epub" -> {
-                            val inspection = epubMetadataExtractor.validateAndExtract(safeOriginal, tempFile)
+                            val inspection = withContext(Dispatchers.IO) {
+                                epubMetadataExtractor.validateAndExtract(safeOriginal, stagedFile)
+                            }
                             val meta = inspection.metadata
-                            val stored = bookStorage.storeValidatedTempFile(tempFile, "epub", bookUuid)
+                            val stored = withContext(Dispatchers.IO) {
+                                bookStorage.storeValidatedTempFile(stagedFile, "epub", bookUuid)
+                            }
                             val cover = meta.coverImage
                             if (cover != null) {
                                 try {
-                                    bookStorage.storeCoverBytes(
-                                        bookId = bookUuid,
-                                        extension = cover.extension,
-                                        bytes = cover.bytes,
-                                        maxCoverBytes = config.maxCoverBytes,
-                                    )
+                                    withContext(Dispatchers.IO) {
+                                        bookStorage.storeCoverBytes(
+                                            bookId = bookUuid,
+                                            extension = cover.extension,
+                                            bytes = cover.bytes,
+                                            maxCoverBytes = config.maxCoverBytes,
+                                        )
+                                    }
                                 } catch (t: Throwable) {
-                                    try {
-                                        bookStorage.deleteBookById(bookUuid)
-                                    } catch (_: Throwable) {
+                                    withContext(Dispatchers.IO) {
+                                        try {
+                                            bookStorage.deleteBookById(bookUuid)
+                                        } catch (_: Throwable) {
+                                        }
                                     }
                                     throw t
                                 }
@@ -1728,7 +1892,23 @@ fun Route.registerApiRoutes(services: AppServices) {
                             val chapterLabel = if (meta.chapterCount > 0) "${meta.chapterCount} 章" else null
 
                             try {
-                                val dbId = transaction(db) {
+                                val dbId = dbQuery(db) {
+                                    // Re-check quota inside the insert transaction to prevent concurrent upload bypass (M-2).
+                                    val latestUser = UsersTable.selectAll()
+                                        .where { UsersTable.id eq principal.userId }
+                                        .firstOrNull() ?: throw AuthException(401, "User not found")
+                                    val latestUsed = BooksTable.selectAll()
+                                        .where {
+                                            (BooksTable.ownerId eq principal.userId) and
+                                                ((BooksTable.type eq "LOCAL_TXT") or (BooksTable.type eq "LOCAL_EPUB"))
+                                        }
+                                        .sumOf { it[BooksTable.fileSize] }
+                                    bookStorage.checkUserQuota(
+                                        latestUsed,
+                                        stored.sizeBytes,
+                                        latestUser[UsersTable.quotaBytes],
+                                    )
+
                                     val id = BooksTable.insert {
                                         it[type] = "LOCAL_EPUB"
                                         it[ownerId] = principal.userId
@@ -1759,9 +1939,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                                     coverUrl = null,
                                 )
                             } catch (t: Throwable) {
-                                try {
-                                    bookStorage.deleteBookById(bookUuid)
-                                } catch (_: Throwable) {
+                                withContext(Dispatchers.IO) {
+                                    try {
+                                        bookStorage.deleteBookById(bookUuid)
+                                    } catch (_: Throwable) {
+                                    }
                                 }
                                 throw t
                             }
@@ -1772,7 +1954,11 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                     call.respond(HttpStatusCode.Created, resultDto)
                 } finally {
-                    Files.deleteIfExists(tempFile)
+                    tempFile?.let { staged ->
+                        withContext(Dispatchers.IO) {
+                            Files.deleteIfExists(staged)
+                        }
+                    }
                 }
             }
 
@@ -1781,7 +1967,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
 
-                val row = transaction(db) {
+                val row = dbQuery(db) {
                     BooksTable.selectAll()
                         .where {
                             (BooksTable.id eq id) and
@@ -1794,9 +1980,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
 
                 val storedToken = row[BooksTable.filePath] ?: throw AuthException(404, "Book file missing")
-                val filePath = bookStorage.resolveSafe(storedToken)
-                if (!Files.isRegularFile(filePath)) throw AuthException(404, "Stored file missing on disk")
-                val totalSize = Files.size(filePath)
+                val totalSize = withContext(Dispatchers.IO) {
+                    val filePath = bookStorage.resolveSafe(storedToken)
+                    if (!Files.isRegularFile(filePath)) throw AuthException(404, "Stored file missing on disk")
+                    Files.size(filePath)
+                }
                 val mime = if (row[BooksTable.type] == "LOCAL_EPUB") {
                     ContentType("application", "epub+zip")
                 } else {
@@ -1804,7 +1992,6 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
 
                 call.response.header(HttpHeaders.AcceptRanges, "bytes")
-                call.response.header("X-Content-Type-Options", "nosniff")
 
                 when (val rangeResult = HttpRangeParser.parseSingleRange(call.request.headers[HttpHeaders.Range], totalSize)) {
                     is RangeParseResult.Unsatisfiable -> {
@@ -1847,7 +2034,7 @@ fun Route.registerApiRoutes(services: AppServices) {
             get("/{id}/cover") {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
-                val row = transaction(db) {
+                val row = dbQuery(db) {
                     BooksTable.selectAll()
                         .where {
                             (BooksTable.id eq id) and
@@ -1861,22 +2048,22 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                 val storedToken = row[BooksTable.filePath] ?: throw AuthException(404, "Cover not found")
                 val bookUuid = storedToken.substringBefore('.')
-                val coverHit = coverExtensions.firstNotNullOfOrNull { ext ->
-                    val candidate = bookStorage.resolveSafe(bookStorage.coverFilename(bookUuid, ext))
-                    if (Files.isRegularFile(candidate)) ext to candidate else null
-                } ?: throw AuthException(404, "Cover not found")
-
-                val (ext, coverPath) = coverHit
+                val (ext, coverBytes) = withContext(Dispatchers.IO) {
+                    val coverHit = coverExtensions.firstNotNullOfOrNull { candidateExt ->
+                        val candidate = bookStorage.resolveSafe(bookStorage.coverFilename(bookUuid, candidateExt))
+                        if (Files.isRegularFile(candidate)) candidateExt to candidate else null
+                    } ?: throw AuthException(404, "Cover not found")
+                    coverHit.first to Files.readAllBytes(coverHit.second)
+                }
                 val mime = coverMimeType(ext)
-                call.response.header("X-Content-Type-Options", "nosniff")
                 call.response.header(HttpHeaders.CacheControl, "private, max-age=3600")
-                call.respondBytes(Files.readAllBytes(coverPath), contentType = mime)
+                call.respondBytes(coverBytes, contentType = mime)
             }
 
             get("/{id}/chapters") {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
-                val row = transaction(db) {
+                val row = dbQuery(db) {
                     BooksTable.selectAll()
                         .where {
                             (BooksTable.id eq id) and
@@ -1901,7 +2088,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
                 val idx = call.parameters["idx"]?.toIntOrNull() ?: throw AuthException(400, "Invalid chapter index")
-                val row = transaction(db) {
+                val row = dbQuery(db) {
                     BooksTable.selectAll()
                         .where {
                             (BooksTable.id eq id) and
@@ -1923,13 +2110,13 @@ fun Route.registerApiRoutes(services: AppServices) {
             delete("/{id}") {
                 val principal = call.requireAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
-                val storedToken = transaction(db) {
+                val storedToken = dbQuery(db) {
                     val row = BooksTable.selectAll()
                         .where {
                             (BooksTable.id eq id) and
                                 ((BooksTable.type eq "LOCAL_TXT") or (BooksTable.type eq "LOCAL_EPUB"))
                         }
-                        .firstOrNull() ?: return@transaction null
+                        .firstOrNull() ?: return@dbQuery null
                     if (row[BooksTable.ownerId] != principal.userId) {
                         throw AuthException(403, "Cannot delete another user's local book")
                     }
@@ -1943,7 +2130,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                 if (storedToken.isNotEmpty()) {
                     val bookUuid = storedToken.substringBefore('.')
                     if (bookStorage.isValidBookId(bookUuid)) {
-                        bookStorage.deleteBookById(bookUuid)
+                        withContext(Dispatchers.IO) {
+                            bookStorage.deleteBookById(bookUuid)
+                        }
                     }
                 }
                 call.respond(HttpStatusCode.NoContent)
@@ -1966,6 +2155,39 @@ fun Route.registerApiRoutes(services: AppServices) {
             }
         }
     }
+}
+
+private const val UPLOAD_FORM_FIELD_LIMIT_BYTES: Long = 16L * 1024L
+
+private suspend fun <T> dbQuery(db: Database, block: JdbcTransaction.() -> T): T =
+    withContext(Dispatchers.IO) {
+        transaction(db = db, statement = block)
+    }
+
+private fun extractBearerToken(header: String?): String? {
+    if (header.isNullOrBlank()) return null
+    if (!header.startsWith("Bearer ", ignoreCase = false)) return null
+    val token = header.substring("Bearer ".length).trim()
+    if (token.isEmpty() || token.any { it.isWhitespace() }) return null
+    return token
+}
+
+private suspend fun ApplicationCall.receiveTextBounded(maxBytes: Long): String {
+    val channel = receiveChannel()
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(8_192)
+    var total = 0L
+    while (true) {
+        val read = channel.readAvailable(buffer, 0, buffer.size)
+        if (read == -1) break
+        if (read == 0) continue
+        total += read
+        if (total > maxBytes) {
+            throw AuthException(400, "Request payload exceeds $maxBytes bytes")
+        }
+        out.write(buffer, 0, read)
+    }
+    return out.toString(Charsets.UTF_8)
 }
 
 private suspend fun streamFileRange(

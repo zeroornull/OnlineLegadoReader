@@ -89,7 +89,9 @@ class ApiSmokeTest {
                 val privOk = client.post("/api/sources") {
                     header(HttpHeaders.Authorization, "Bearer ${userAuth.token}")
                     contentType(ContentType.Application.Json)
-                    setBody("""{"scope":"PRIVATE","sourceUrl":"https://private.example","name":"My Private","rawJson":"{}"}""")
+                    setBody(
+                        """{"scope":"PRIVATE","sourceUrl":"https://private.example","name":"My Private","rawJson":"{\"bookSourceName\":\"My Private\",\"bookSourceUrl\":\"https://private.example\"}"}""",
+                    )
                 }
                 assertEquals(HttpStatusCode.Created, privOk.status)
 
