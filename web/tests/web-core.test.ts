@@ -9,10 +9,20 @@ import {
 } from '../src/services/chapterCache.ts'
 import { CoverBlobCache } from '../src/services/coverCache.ts'
 import {
+  exportAnnotationsToMarkdown,
+  exportAnnotationsToTxt,
+  HIGHLIGHT_COLORS,
+  isValidHighlightColor,
+  normalizeHighlightColor,
+  sanitizeExportFilename,
+} from '../src/utils/exportAnnotations.ts'
+import {
   buildSwitchedReaderQuery,
   clampDebugPage,
+  formatCharCount,
   formatHitRate,
   formatPct,
+  formatReadingDuration,
   formatSize,
   parseSourceImportJson,
   sanitizeImageUrl,
@@ -277,4 +287,154 @@ test('switch-source query builder, debug page clamping, and book prefix guard be
   await new Promise((r) => setTimeout(r, 10))
   assert.equal(await chapterCache.get(1, 'ONLINE:10', 1), null)
   await chapterCache.clear()
+})
+
+test('highlight color validation and normalization only accept the 5 palette values', () => {
+  assert.deepEqual([...HIGHLIGHT_COLORS], ['amber', 'green', 'blue', 'pink', 'purple'])
+  for (const color of HIGHLIGHT_COLORS) {
+    assert.equal(isValidHighlightColor(color), true)
+    assert.equal(normalizeHighlightColor(color, 'blue'), color)
+  }
+  for (const bad of ['red', 'yellow', 'AMBER', '', null, undefined, 42, 'amber;color:red']) {
+    assert.equal(isValidHighlightColor(bad), false)
+    assert.equal(normalizeHighlightColor(bad), 'amber')
+    assert.equal(normalizeHighlightColor(bad, 'purple'), 'purple')
+  }
+})
+
+test('sanitizeExportFilename strips path traversal, forbidden chars, control chars, and reserved names', () => {
+  assert.equal(sanitizeExportFilename('三体：地球往事', 'md'), '三体：地球往事.md')
+  assert.equal(sanitizeExportFilename('a/b\\c:d*e?f"g<h>i|j', 'txt'), 'a_b_c_d_e_f_g_h_i_j.txt')
+  assert.equal(sanitizeExportFilename('../../etc/passwd\u0000\r\n', 'md'), 'etc_passwd.md')
+  assert.equal(sanitizeExportFilename('CON', 'md'), '_CON.md')
+  assert.equal(sanitizeExportFilename('nul.txt', 'txt'), '_nul.txt.txt')
+  assert.equal(sanitizeExportFilename('   ...///   ', 'md'), 'book-annotations.md')
+  const longName = sanitizeExportFilename('书'.repeat(120), 'md')
+  assert.ok(longName.endsWith('.md'))
+  assert.ok(longName.length <= 83)
+})
+
+test('exportAnnotationsToMarkdown and exportAnnotationsToTxt format notes cleanly with zero generated HTML', () => {
+  const fixedNow = new Date(2026, 11, 26, 23, 30, 0).getTime()
+  const bookmarks = [
+    {
+      id: 11,
+      bookId: 7,
+      chapterIdx: 2,
+      locator: 'ch:2:p:0',
+      excerpt: '第三章书签摘录',
+      note: '回头细读',
+      createdAt: fixedNow - 60_000,
+    },
+    {
+      id: 12,
+      bookId: 7,
+      chapterIdx: 0,
+      locator: 'ch:0:p:1',
+      excerpt: '第一章开篇\u0000摘录',
+      note: null,
+      createdAt: fixedNow - 120_000,
+    },
+  ]
+  const highlights = [
+    {
+      id: 21,
+      bookId: 7,
+      chapterIdx: 0,
+      startLocator: 'ch:0:p:3',
+      endLocator: 'ch:0:p:3',
+      excerpt: '第一行高亮\r\n第二行高亮',
+      note: '第一行想法\n第二行想法',
+      color: 'green' as const,
+      createdAt: fixedNow - 30_000,
+      updatedAt: fixedNow - 30_000,
+    },
+    {
+      id: 22,
+      bookId: 7,
+      chapterIdx: 2,
+      startLocator: 'ch:2:p:4',
+      endLocator: null,
+      excerpt: '未知颜色回退测试',
+      note: '',
+      color: 'invalid' as 'amber',
+      createdAt: fixedNow - 10_000,
+      updatedAt: fixedNow - 10_000,
+    },
+  ]
+
+  const md = exportAnnotationsToMarkdown({
+    bookTitle: '测试书名',
+    author: '测试作者',
+    bookmarks,
+    highlights,
+    chapterTitles: { 0: '序幕 启程' },
+    exportedAt: fixedNow,
+  })
+  assert.ok(md.includes('# 测试书名 — 书签与高亮笔记'))
+  assert.ok(md.includes('- 作者：测试作者'))
+  assert.ok(md.includes('- 书签数：2 · 高亮数：2'))
+  assert.ok(md.includes('## 序幕 启程'))
+  assert.ok(md.includes('## 第 3 章'))
+  assert.ok(md.indexOf('## 序幕 启程') < md.indexOf('## 第 3 章'))
+  assert.ok(md.includes('第一章开篇摘录'))
+  assert.ok(!md.includes('\u0000'))
+  assert.ok(md.includes('- **[翠绿]**'))
+  assert.ok(md.includes('  > 第一行高亮\n  > 第二行高亮'))
+  assert.ok(md.includes('  - 笔记：第一行想法\n    第二行想法'))
+  assert.ok(md.includes('- **[琥珀]**'))
+  assert.ok(!/<\/?(?:div|span|mark|br|script|p|a)\b/i.test(md))
+
+  const txt = exportAnnotationsToTxt({
+    bookTitle: '测试书名',
+    author: '测试作者',
+    bookmarks,
+    highlights,
+    chapterTitles: { 0: '序幕 启程' },
+    exportedAt: fixedNow,
+  })
+  assert.ok(txt.includes('测试书名 — 书签与高亮笔记'))
+  assert.ok(txt.includes('作者：测试作者'))
+  assert.ok(txt.includes('[序幕 启程]'))
+  assert.ok(txt.includes('[第 3 章]'))
+  assert.ok(txt.includes('高亮 [翠绿]'))
+  assert.ok(txt.includes('高亮 [琥珀]'))
+  assert.ok(txt.includes('备注：回头细读'))
+  assert.ok(txt.includes('笔记：第一行想法'))
+  assert.ok(!/<\/?(?:div|span|mark|br|script|p|a)\b/i.test(txt))
+
+  const emptyMd = exportAnnotationsToMarkdown({
+    bookTitle: '',
+    bookmarks: [],
+    highlights: [],
+    exportedAt: fixedNow,
+  })
+  assert.ok(emptyMd.includes('# 未命名书籍 — 书签与高亮笔记'))
+  assert.ok(emptyMd.includes('暂无书签与高亮记录。'))
+
+  const emptyTxt = exportAnnotationsToTxt({
+    bookTitle: '',
+    bookmarks: [],
+    highlights: [],
+    exportedAt: fixedNow,
+  })
+  assert.ok(emptyTxt.includes('未命名书籍 — 书签与高亮笔记'))
+  assert.ok(emptyTxt.includes('暂无书签与高亮记录。'))
+})
+
+test('formatReadingDuration and formatCharCount format stats accurately', () => {
+  assert.equal(formatReadingDuration(0), '0 分钟')
+  assert.equal(formatReadingDuration(-15), '0 分钟')
+  assert.equal(formatReadingDuration(Number.NaN), '0 分钟')
+  assert.equal(formatReadingDuration(45), '45 秒')
+  assert.equal(formatReadingDuration(60), '1 分钟')
+  assert.equal(formatReadingDuration(125), '2 分钟')
+  assert.equal(formatReadingDuration(3600), '1 小时')
+  assert.equal(formatReadingDuration(5400), '1 小时 30 分钟')
+  assert.equal(formatReadingDuration(7265), '2 小时 1 分钟')
+
+  assert.equal(formatCharCount(0), '0 字')
+  assert.equal(formatCharCount(-5), '0 字')
+  assert.equal(formatCharCount(950), '950 字')
+  assert.equal(formatCharCount(12345), '1.2 万字')
 })

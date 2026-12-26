@@ -471,3 +471,66 @@ export interface AdminDiagnosticsResponse {
   sources: SourceHealthDto[]
   activeEnv: DiagnosticsActiveEnv
 }
+
+// ---------- Phase 3 Contracts ----------
+
+export type HighlightColor = 'amber' | 'green' | 'blue' | 'pink' | 'purple'
+
+export interface HighlightDto {
+  id: number
+  bookId: number
+  chapterIdx: number
+  startLocator: string
+  endLocator?: string | null
+  excerpt: string
+  note?: string | null
+  color: HighlightColor
+  createdAt: number
+  updatedAt: number
+}
+
+export interface CreateHighlightPayload {
+  chapterIdx: number
+  startLocator: string
+  endLocator?: string | null
+  excerpt: string
+  note?: string | null
+  color: HighlightColor
+}
+
+export interface UpdateHighlightPayload {
+  note?: string | null
+  color?: HighlightColor
+}
+
+export interface ReadingStatsHeartbeatPayload {
+  bookId: number
+  deltaSeconds: number
+  deltaChapters?: number
+  deltaChars?: number
+}
+
+export interface ReadingStatsDailyDto {
+  date: string
+  durationSeconds: number
+  chaptersRead: number
+  charsRead: number
+}
+
+export interface ReadingStatsTopBookDto {
+  bookId: number
+  title: string
+  author: string
+  durationSeconds: number
+  chaptersRead: number
+}
+
+export interface ReadingStatsSummaryDto {
+  totalSeconds: number
+  totalChapters: number
+  totalChars: number
+  streakDays: number
+  activeBooks: number
+  daily: ReadingStatsDailyDto[]
+  topBooks: ReadingStatsTopBookDto[]
+}

@@ -62,6 +62,7 @@ onBeforeUnmount(() => {
           <RouterLink to="/bookshelf">书架</RouterLink>
           <RouterLink to="/sources">搜索与书源</RouterLink>
           <RouterLink to="/local-upload">本地导入</RouterLink>
+          <RouterLink to="/settings">个人设置</RouterLink>
           <RouterLink v-if="auth.isAdmin" to="/admin">管理后台</RouterLink>
         </nav>
 
@@ -101,6 +102,9 @@ onBeforeUnmount(() => {
       </RouterLink>
       <RouterLink to="/local-upload" class="mobile-nav-item">
         <span>导入</span>
+      </RouterLink>
+      <RouterLink to="/settings" class="mobile-nav-item">
+        <span>设置</span>
       </RouterLink>
       <RouterLink v-if="auth.isAdmin" to="/admin" class="mobile-nav-item">
         <span>管理</span>
