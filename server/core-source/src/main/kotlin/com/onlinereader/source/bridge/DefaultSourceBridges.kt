@@ -5,6 +5,10 @@ import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.HttpResponseData
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.model.BookSource
+import com.onlinereader.source.rhino.RhinoExecutionException
+import com.onlinereader.source.rhino.RhinoExecutionState
+import com.onlinereader.source.rhino.SandboxAbortError
+import com.onlinereader.source.rhino.SandboxedRhinoEngine
 import com.onlinereader.source.rule.RuleEvaluator
 import com.onlinereader.source.url.UrlTemplateBuilder
 import java.net.URLDecoder
@@ -17,6 +21,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Collections
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Concrete Legado-compatible `java` bridge bound to a single [UserSourceContext] and [HttpFetcher].
@@ -35,8 +41,16 @@ class DefaultJavaBridge(
     private val maxLogs: Int = 100,
     private val maxLogEntryLength: Int = 2_000,
     private val jsEvaluator: ((script: String, vars: Map<String, Any?>) -> Any?)? = null,
+    private val maxHttpCallsPerScript: Int = SandboxedRhinoEngine.DEFAULT_MAX_HTTP_CALLS,
+    private val maxCodecInputLength: Int = DEFAULT_MAX_CODEC_INPUT_LENGTH,
 ) : JavaBridge {
 
+    init {
+        require(maxHttpCallsPerScript >= 0) { "maxHttpCallsPerScript must be >= 0" }
+        require(maxCodecInputLength >= 0) { "maxCodecInputLength must be >= 0" }
+    }
+
+    private val localHttpCallsUsed = AtomicInteger(0)
     private val logBuffer: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
     override fun ajax(url: String): String = connect(url).body()
@@ -49,9 +63,10 @@ class DefaultJavaBridge(
         if (!headerStr.isNullOrBlank()) {
             extraHeaders.putAll(UrlTemplateBuilder.parseHeaderString(headerStr, currentBaseUrl))
         }
-        val mergedHeaders = buildRequestHeaders(extraHeaders, UrlTemplateBuilder.resolveUrl(currentBaseUrl, parsed.urlTemplate))
+        val resolvedUrl = UrlTemplateBuilder.resolveUrl(currentBaseUrl, parsed.urlTemplate)
+        val mergedHeaders = buildRequestHeaders(extraHeaders, resolvedUrl)
         val request = HttpRequestSpec(
-            url = UrlTemplateBuilder.resolveUrl(currentBaseUrl, parsed.urlTemplate),
+            url = resolvedUrl,
             method = parsed.method,
             headers = mergedHeaders,
             body = parsed.bodyTemplate,
@@ -84,6 +99,7 @@ class DefaultJavaBridge(
     override fun base64Encode(value: String): String = base64Encode(value, 0)
 
     override fun base64Encode(value: String, flags: Int): String {
+        requireCodecInputWithinLimit("base64Encode", value)
         val bytes = value.toByteArray(StandardCharsets.UTF_8)
         // Android Base64.URL_SAFE == 8
         return if ((flags and 8) != 0) {
@@ -96,6 +112,7 @@ class DefaultJavaBridge(
     override fun base64Decode(value: String): String = base64Decode(value, 0)
 
     override fun base64Decode(value: String, flags: Int): String {
+        requireCodecInputWithinLimit("base64Decode", value)
         val cleaned = value.trim().replace("\r", "").replace("\n", "")
         if (cleaned.isEmpty()) return ""
         val decoded = if ((flags and 8) != 0 || cleaned.contains('-') || cleaned.contains('_')) {
@@ -107,6 +124,7 @@ class DefaultJavaBridge(
     }
 
     override fun base64Decode(value: String, charset: String): String {
+        requireCodecInputWithinLimit("base64Decode", value)
         val cleaned = value.trim().replace("\r", "").replace("\n", "")
         if (cleaned.isEmpty()) return ""
         val decoded = if (cleaned.contains('-') || cleaned.contains('_')) {
@@ -118,6 +136,7 @@ class DefaultJavaBridge(
     }
 
     override fun md5Encode(value: String): String {
+        requireCodecInputWithinLimit("md5Encode", value)
         val digest = MessageDigest.getInstance("MD5")
             .digest(value.toByteArray(StandardCharsets.UTF_8))
         return buildString(digest.size * 2) {
@@ -129,6 +148,7 @@ class DefaultJavaBridge(
     }
 
     override fun hexEncodeToString(value: String): String {
+        requireCodecInputWithinLimit("hexEncodeToString", value)
         val bytes = value.toByteArray(StandardCharsets.UTF_8)
         return buildString(bytes.size * 2) {
             for (b in bytes) {
@@ -139,6 +159,7 @@ class DefaultJavaBridge(
     }
 
     override fun hexDecodeToString(value: String): String {
+        requireCodecInputWithinLimit("hexDecodeToString", value)
         val cleaned = value.trim().replace(" ", "")
         if (cleaned.isEmpty()) return ""
         require(cleaned.length % 2 == 0) { "Hex string length must be even" }
@@ -153,13 +174,17 @@ class DefaultJavaBridge(
 
     override fun encodeURI(str: String): String = encodeURI(str, "UTF-8")
 
-    override fun encodeURI(str: String, enc: String): String =
-        URLEncoder.encode(str, resolveCharset(enc))
+    override fun encodeURI(str: String, enc: String): String {
+        requireCodecInputWithinLimit("encodeURI", str)
+        return URLEncoder.encode(str, resolveCharset(enc))
+    }
 
     override fun decodeURI(str: String): String = decodeURI(str, "UTF-8")
 
-    override fun decodeURI(str: String, enc: String): String =
-        URLDecoder.decode(str, resolveCharset(enc))
+    override fun decodeURI(str: String, enc: String): String {
+        requireCodecInputWithinLimit("decodeURI", str)
+        return URLDecoder.decode(str, resolveCharset(enc))
+    }
 
     override fun toURL(urlStr: String): BridgeUrl = toURL(urlStr, currentBaseUrl)
 
@@ -217,11 +242,11 @@ class DefaultJavaBridge(
 
     override fun getElements(ruleStr: String): ArrayList<BridgeElement> =
         evaluator().getElements(ruleStr, currentContent, currentBaseUrl)
-            .mapTo(ArrayList()) { BridgeElement(it.asRaw()) }
+            .mapTo(ArrayList()) { BridgeNodeRegistry.create(it.asRaw()) }
 
     override fun getElements(ruleStr: String, mContent: Any?): ArrayList<BridgeElement> =
         evaluator().getElements(ruleStr, unwrapBridgeNode(mContent), currentBaseUrl)
-            .mapTo(ArrayList()) { BridgeElement(it.asRaw()) }
+            .mapTo(ArrayList()) { BridgeNodeRegistry.create(it.asRaw()) }
 
     override fun t2s(text: String): String = userCtx.chineseConverter.t2s(text)
 
@@ -245,14 +270,17 @@ class DefaultJavaBridge(
     override fun webView(html: String?, url: String?, js: String?): String? {
         val webViewFetcher = userCtx.webViewFetcher ?: return null
         val targetUrl = url?.let { UrlTemplateBuilder.resolveUrl(currentBaseUrl, it) } ?: currentBaseUrl
-        val response = webViewFetcher.fetchWithWebView(
-            request = HttpRequestSpec(
+        val effectiveRequest = consumeHttpBudgetAndApplyDeadline(
+            HttpRequestSpec(
                 url = targetUrl,
                 method = "GET",
                 headers = buildRequestHeaders(emptyMap(), targetUrl),
                 body = html,
                 webView = true,
             ),
+        )
+        val response = webViewFetcher.fetchWithWebView(
+            request = effectiveRequest,
             webJs = js,
             sourceRegex = null,
         )
@@ -263,14 +291,17 @@ class DefaultJavaBridge(
     override fun webViewGetSource(html: String?, url: String?, js: String?, sourceRegex: String?): String? {
         val webViewFetcher = userCtx.webViewFetcher ?: return null
         val targetUrl = url?.let { UrlTemplateBuilder.resolveUrl(currentBaseUrl, it) } ?: currentBaseUrl
-        val response = webViewFetcher.fetchWithWebView(
-            request = HttpRequestSpec(
+        val effectiveRequest = consumeHttpBudgetAndApplyDeadline(
+            HttpRequestSpec(
                 url = targetUrl,
                 method = "GET",
                 headers = buildRequestHeaders(emptyMap(), targetUrl),
                 body = html,
                 webView = true,
             ),
+        )
+        val response = webViewFetcher.fetchWithWebView(
+            request = effectiveRequest,
             webJs = js,
             sourceRegex = sourceRegex,
         )
@@ -279,18 +310,48 @@ class DefaultJavaBridge(
     }
 
     private fun executeHttp(request: HttpRequestSpec): BridgeHttpResponse {
-        val response = if (request.webView && userCtx.webViewFetcher != null) {
-            userCtx.webViewFetcher.fetchWithWebView(request, null, null)
+        val effectiveRequest = consumeHttpBudgetAndApplyDeadline(request)
+        val response = if (effectiveRequest.webView && userCtx.webViewFetcher != null) {
+            userCtx.webViewFetcher.fetchWithWebView(effectiveRequest, null, null)
         } else {
-            fetcher.fetch(request)
+            fetcher.fetch(effectiveRequest)
         }
         persistCookies(response)
         return BridgeHttpResponse(
             finalUrl = response.finalUrl,
             statusCode = response.statusCode,
-            bodyText = response.decodedBody(request.charset),
+            bodyText = response.decodedBody(effectiveRequest.charset),
             headerMap = response.headers,
         )
+    }
+
+    private fun consumeHttpBudgetAndApplyDeadline(request: HttpRequestSpec): HttpRequestSpec {
+        val active = RhinoExecutionState.current()
+        val counter = active?.httpCallsUsed ?: localHttpCallsUsed
+        val limit = if (active != null) {
+            minOf(maxHttpCallsPerScript, active.maxHttpCalls)
+        } else {
+            maxHttpCallsPerScript
+        }
+        if (counter.get() >= limit || counter.incrementAndGet() > limit) {
+            throw RhinoExecutionException(
+                "Rhino HTTP call budget exceeded ($limit calls per script execution)",
+            )
+        }
+        if (active == null) return request
+        val remainingNanos = active.deadlineNanos - System.nanoTime()
+        if (remainingNanos <= 0L || Thread.currentThread().isInterrupted) {
+            throw SandboxAbortError("Rhino deadline expired before HTTP call to ${request.url}")
+        }
+        val remainingMs = TimeUnit.NANOSECONDS.toMillis(remainingNanos)
+        val effectiveTimeoutMs = minOf(request.timeoutMs ?: remainingMs, remainingMs).coerceAtLeast(100L)
+        return request.copy(timeoutMs = effectiveTimeoutMs)
+    }
+
+    private fun requireCodecInputWithinLimit(opName: String, value: String) {
+        require(value.length <= maxCodecInputLength) {
+            "$opName input exceeds maximum length ($maxCodecInputLength)"
+        }
     }
 
     private fun persistCookies(response: HttpResponseData) {
@@ -334,7 +395,7 @@ class DefaultJavaBridge(
     }
 
     private fun unwrapBridgeNode(value: Any?): Any? = when (value) {
-        is BridgeElement -> value.rawNode
+        is BridgeElement -> BridgeNodeRegistry.unwrap(value)
         else -> value
     }
 
@@ -361,9 +422,10 @@ class DefaultJavaBridge(
         else -> s
     }
 
-    private companion object {
-        const val HEX_DIGITS = "0123456789abcdef"
-        val DEFAULT_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm")
+    companion object {
+        const val DEFAULT_MAX_CODEC_INPUT_LENGTH: Int = 1_048_576
+        private const val HEX_DIGITS = "0123456789abcdef"
+        private val DEFAULT_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm")
             .withZone(ZoneOffset.ofHours(8))
     }
 }

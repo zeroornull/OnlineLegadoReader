@@ -187,4 +187,60 @@ class ChapterPrefetcherTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `avoids redundant L2 write when loader populates cache or persistResult is false`() = runBlocking {
+        val dir = Files.createTempDirectory("online-reader-prefetch-single-write")
+        try {
+            val l2PutCount = AtomicInteger(0)
+            val backingL2 = FileL2ChapterStore(dir)
+            val countingL2 = object : L2ChapterStore by backingL2 {
+                override fun put(cacheKey: String, compressedPayload: ByteArray) {
+                    l2PutCount.incrementAndGet()
+                    backingL2.put(cacheKey, compressedPayload)
+                }
+            }
+            val cache = TwoTierChapterCache(countingL2)
+            val prefetcher = ChapterPrefetcher(cache = cache, maxConcurrency = 1, queueCapacity = 8)
+
+            // Case 1: persistResult = true, loader already populates cache -> only 1 L2 write
+            prefetcher.prefetch(
+                bookKey = "bookS",
+                chapterIndices = listOf(1),
+                loader = { idx ->
+                    val ch = CachedChapter("bookS:$idx", "Ch $idx", "body-$idx", 1_000L)
+                    cache.put(ch)
+                    ch
+                },
+            )
+
+            // Case 2: persistResult = false, loader populates cache -> only 1 L2 write
+            prefetcher.prefetch(
+                bookKey = "bookS",
+                chapterIndices = listOf(2),
+                persistResult = false,
+                loader = { idx ->
+                    val ch = CachedChapter("bookS:$idx", "Ch $idx", "body-$idx", 1_000L)
+                    cache.put(ch)
+                    ch
+                },
+            )
+
+            // Case 3: persistResult = false, loader does NOT populate cache -> 0 L2 writes
+            prefetcher.prefetch(
+                bookKey = "bookS",
+                chapterIndices = listOf(3),
+                persistResult = false,
+                loader = { idx -> CachedChapter("bookS:$idx", "Ch $idx", "body-$idx", 1_000L) },
+            )
+
+            prefetcher.closeAndJoin()
+            assertEquals(2, l2PutCount.get(), "Expected exactly 2 L2 writes total across all three cases")
+            assertEquals("body-1", cache.get("bookS:1")?.content)
+            assertEquals("body-2", cache.get("bookS:2")?.content)
+            assertEquals(null, cache.get("bookS:3"))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }

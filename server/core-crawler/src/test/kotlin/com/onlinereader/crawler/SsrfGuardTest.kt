@@ -120,6 +120,9 @@ class SsrfGuardTest {
             "http:///no-host",
             "http://example.com/\r\nX-Injected: 1",
             "http://example.com/\u0000evil",
+            "http://user:pass@example.com/book",
+            "http://evil.example@127.0.0.1/secret",
+            "http://@example.com/book",
         )
         for (u in badSyntaxUrls) {
             assertFailsWith<SsrfBlockedException>("Expected URL syntax to be blocked: $u") {

@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -69,6 +70,41 @@ class RateLimitAndSchedulerTest {
         assertTrue(maxObservedGlobal.get() <= 3, "global concurrency exceeded: ${maxObservedGlobal.get()}")
         assertTrue(maxObservedHostA.get() <= 2, "per-host concurrency exceeded: ${maxObservedHostA.get()}")
         assertEquals(3, concurrencyLimiter.availableGlobalPermits())
+    }
+
+    @Test
+    fun `HostRateLimiter withPermit rejects requests while host circuit is open and recovers after cooldown`() = runBlocking {
+        val clock = AtomicLong(5_000L)
+        val limiter = HostRateLimiter(
+            minIntervalMs = 0L,
+            failThreshold = 2,
+            cooldownMs = 10_000L,
+            clockMs = { clock.get() },
+        )
+
+        limiter.recordFailure("Flaky.Example.")
+        limiter.recordFailure("flaky.example")
+
+        var executed = false
+        val ex = assertFailsWith<HostCircuitOpenException> {
+            limiter.withPermit("flaky.example") {
+                executed = true
+                "should-not-run"
+            }
+        }
+        assertFalse(executed)
+        assertEquals("flaky.example", ex.host)
+        assertEquals(15_000L, ex.openUntilMs)
+
+        assertFailsWith<HostCircuitOpenException> {
+            limiter.ensureCircuitClosed("FLAKY.EXAMPLE")
+        }
+
+        clock.set(15_000L)
+        val recovered = limiter.withPermit("flaky.example") { "ok" }
+        assertEquals("ok", recovered)
+        limiter.recordSuccess("flaky.example")
+        assertEquals(0, limiter.snapshot("flaky.example").failStreak)
     }
 
     @Test

@@ -61,6 +61,9 @@ class SafeHttpClientTest {
         val portB = serverB.address.port
         val seenAuthOnB = AtomicReference<String?>("UNSET")
         val seenCookieOnB = AtomicReference<String?>("UNSET")
+        val seenApiKeyOnB = AtomicReference<String?>("UNSET")
+        val seenRefererOnB = AtomicReference<String?>("UNSET")
+        val hitCountB = java.util.concurrent.atomic.AtomicInteger(0)
 
         serverA.createContext("/hop1") { ex ->
             ex.responseHeaders.add("Location", "http://127.0.0.1:$portB/final")
@@ -77,8 +80,11 @@ class SafeHttpClientTest {
             ex.close()
         }
         serverB.createContext("/final") { ex ->
+            hitCountB.incrementAndGet()
             seenAuthOnB.set(ex.requestHeaders.getFirst("Authorization"))
             seenCookieOnB.set(ex.requestHeaders.getFirst("Cookie"))
+            seenApiKeyOnB.set(ex.requestHeaders.getFirst("X-Api-Key"))
+            seenRefererOnB.set(ex.requestHeaders.getFirst("Referer"))
             val body = "抵达终点".toByteArray(Charsets.UTF_8)
             ex.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
             ex.sendResponseHeaders(200, body.size.toLong())
@@ -95,6 +101,8 @@ class SafeHttpClientTest {
                     headers = mapOf(
                         "Authorization" to "Bearer secret",
                         "Cookie" to "sid=123",
+                        "X-Api-Key" to "api-secret",
+                        "Referer" to "http://127.0.0.1:$portA/private-page",
                     ),
                 )
                 assertEquals(200, result.statusCode)
@@ -102,6 +110,38 @@ class SafeHttpClientTest {
                 assertEquals("抵达终点", result.bodyAsString())
                 assertNull(seenAuthOnB.get())
                 assertNull(seenCookieOnB.get())
+                assertNull(seenApiKeyOnB.get())
+                assertNull(seenRefererOnB.get())
+
+                // Redirect hostGuard / perHopPermit run before connecting to the hop destination
+                val hitsBefore = hitCountB.get()
+                val guardedHosts = mutableListOf<String>()
+                assertFailsWith<HostCircuitOpenException> {
+                    http.fetch(
+                        url = "http://127.0.0.1:$portA/hop1",
+                        hostGuard = { h ->
+                            guardedHosts.add(h)
+                            throw HostCircuitOpenException(h, 99_999L)
+                        },
+                    )
+                }
+                assertEquals(listOf("127.0.0.1"), guardedHosts)
+                assertEquals(hitsBefore, hitCountB.get())
+
+                val permittedHosts = mutableListOf<String>()
+                assertFailsWith<HostCircuitOpenException> {
+                    runBlocking {
+                        http.fetchAsync(
+                            url = "http://127.0.0.1:$portA/hop1",
+                            perHopPermit = { h ->
+                                permittedHosts.add(h)
+                                throw HostCircuitOpenException(h, 99_999L)
+                            },
+                        )
+                    }
+                }
+                assertEquals(listOf("127.0.0.1"), permittedHosts)
+                assertEquals(hitsBefore, hitCountB.get())
 
                 val notModified = http.fetch("http://127.0.0.1:$portA/not-modified")
                 assertEquals(304, notModified.statusCode)

@@ -12,12 +12,20 @@ import com.onlinereader.source.model.BookSourceParser
 import com.onlinereader.source.model.ContentRule
 import com.onlinereader.source.model.SearchRule
 import com.onlinereader.source.model.TocRule
+import com.onlinereader.source.rhino.RhinoExecutionException
+import com.onlinereader.source.rhino.RhinoTimeoutException
+import com.onlinereader.source.rhino.SandboxedRhinoEngine
 import java.nio.charset.Charset
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class BookSourceRunnerTest {
@@ -421,6 +429,172 @@ class BookSourceRunnerTest {
             val result = runner.getChapterContent(badRegexSource, "https://synthetic.test/c", UserSourceContext(1L), fetcher)
             assertEquals("正文保留", result.content)
             assertTrue(result.warnings.any { it.contains("Invalid regex") })
+        }
+    }
+
+    @Test
+    fun `nested java getString js calls run inline without deadlocking and enforce maxNestingDepth`() {
+        val nestedSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    div.seed@text
+                    <js>
+                        var open = "<" + "js>";
+                        var close = "</" + "js>";
+                        java.put("step", open + "var n = Number(result) + 1; n < 4 ? java.getString(java.get('step'), n) : 'done:' + n;" + close);
+                        java.getString(java.get("step"), 0);
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+        val fetcher = HttpFetcher { req ->
+            HttpResponseData(req.url, 200, body = "<div class='seed'>0</div>")
+        }
+
+        BookSourceRunner(
+            rhinoEngineFactory = { SandboxedRhinoEngine(workerThreads = 4, maxNestingDepth = 4, defaultTimeoutMs = 2_000L) },
+        ).use { runner ->
+            val pool = Executors.newFixedThreadPool(8)
+            try {
+                val futures = (1..8).map { idx ->
+                    pool.submit<String> {
+                        runner.getChapterContent(
+                            nestedSource,
+                            "https://synthetic.test/nested/$idx",
+                            UserSourceContext(idx.toLong()),
+                            fetcher,
+                        ).content
+                    }
+                }
+                for (f in futures) {
+                    assertEquals("done:4", f.get(5, TimeUnit.SECONDS))
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            // Nesting 5 levels deep exceeds maxNestingDepth = 4
+            val tooDeepSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>
+                            var open = "<" + "js>";
+                            var close = "</" + "js>";
+                            java.put("deep", open + "var n = Number(result) + 1; n < 5 ? java.getString(java.get('deep'), n) : 'done:' + n;" + close);
+                            java.getString(java.get("deep"), 0);
+                        </js>
+                    """.trimIndent(),
+                ),
+            )
+            val err = assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(tooDeepSource, "https://synthetic.test/too-deep", UserSourceContext(99L), fetcher)
+            }
+            assertTrue(err.message.orEmpty().contains("depth"), "Expected depth limit error, got: ${err.message}")
+        }
+    }
+
+    @Test
+    fun `enforces per-script HTTP budget across nested JS, propagates remaining deadline, and caps codec inputs`() {
+        val ajaxCalls = AtomicInteger(0)
+        val seenTimeouts = mutableListOf<Long?>()
+        val fetcher = HttpFetcher { req ->
+            if (req.url.endsWith("/page")) {
+                HttpResponseData(req.url, 200, body = "<div class='seed'>start</div>")
+            } else {
+                ajaxCalls.incrementAndGet()
+                synchronized(seenTimeouts) { seenTimeouts.add(req.timeoutMs) }
+                HttpResponseData(req.url, 200, body = "resp")
+            }
+        }
+
+        // 4 calls in outer script + 3 calls in nested JS = 7 > default cap of 6
+        val fanoutSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    div.seed@text
+                    <js>
+                        for (var i = 0; i < 4; i++) { java.ajax("https://synthetic.test/api/" + i); }
+                        var open = "<" + "js>";
+                        var close = "</" + "js>";
+                        java.getString(open + "for (var j = 0; j < 3; j++) { java.ajax('https://synthetic.test/nested-api/' + j); } 'done';" + close, result);
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+
+        BookSourceRunner(
+            rhinoEngineFactory = { SandboxedRhinoEngine(defaultTimeoutMs = 2_000L, maxHttpCallsPerScript = 6) },
+        ).use { runner ->
+            val err = assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(fanoutSource, "https://synthetic.test/page", UserSourceContext(1L), fetcher)
+            }
+            assertEquals(6, ajaxCalls.get())
+            assertTrue(err.message.orEmpty().contains("HTTP call budget"), "Unexpected error: ${err.message}")
+            assertEquals(6, seenTimeouts.size)
+            for (t in seenTimeouts) {
+                assertNotNull(t)
+                assertTrue(t in 100L..2_000L, "Expected clamped remaining deadline timeoutMs, got $t")
+            }
+
+            // Expired deadline aborts before calling fetcher
+            val lateCalls = AtomicInteger(0)
+            val slowSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>
+                            java.ajax("https://synthetic.test/slow-hop");
+                            java.ajax("https://synthetic.test/never-called");
+                        </js>
+                    """.trimIndent(),
+                ),
+            )
+            val slowFetcher = HttpFetcher { req ->
+                if (req.url.endsWith("/page")) {
+                    HttpResponseData(req.url, 200, body = "<div class='seed'>s</div>")
+                } else {
+                    lateCalls.incrementAndGet()
+                    Thread.sleep(300L)
+                    HttpResponseData(req.url, 200, body = "ok")
+                }
+            }
+            BookSourceRunner(
+                rhinoEngineFactory = { SandboxedRhinoEngine(defaultTimeoutMs = 200L) },
+            ).use { shortRunner ->
+                assertFailsWith<RhinoTimeoutException> {
+                    shortRunner.getChapterContent(slowSource, "https://synthetic.test/page", UserSourceContext(2L), slowFetcher)
+                }
+                assertEquals(1, lateCalls.get(), "Second HTTP call must abort before hitting fetcher after deadline expired")
+            }
+
+            // Oversized base64Decode / hexDecodeToString inputs are rejected
+            val base64CodecSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>
+                            java.base64Decode("A".repeat(1048577));
+                        </js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(base64CodecSource, "https://synthetic.test/page", UserSourceContext(3L), fetcher)
+            }
+            val hexCodecSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>
+                            java.hexDecodeToString("aa".repeat(524289));
+                        </js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(hexCodecSource, "https://synthetic.test/page", UserSourceContext(4L), fetcher)
+            }
         }
     }
 }

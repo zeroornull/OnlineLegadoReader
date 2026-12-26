@@ -4,6 +4,7 @@ import com.onlinereader.source.bridge.RuleCompilerCache
 import com.onlinereader.source.http.UserSourceContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -234,5 +235,55 @@ class RuleEvaluatorTest {
         assertFalse(sanitized.contains("onclick"))
         assertFalse(sanitized.contains("<script"))
         assertTrue(sanitized.contains("<p>Hi</p>"))
+    }
+
+    @Test
+    fun `aborts catastrophic backtracking regexes and enforces length caps`() {
+        val cache = RuleCompilerCache(defaultRegexTimeoutMs = 120L)
+        val eval = RuleEvaluator(
+            sourceHash = "redos-hash",
+            userCtx = UserSourceContext(userId = 1L),
+            compilerCache = cache,
+        )
+        // Nested quantifier with a later literal 'b' bypasses JDK fast-reject and triggers
+        // catastrophic backtracking, verifying InterruptibleCharSequence aborts promptly.
+        val evilPattern = "((a+)+)+b"
+        val evilInput = "a".repeat(40) + "1b2"
+
+        val startNanos = System.nanoTime()
+        assertFailsWith<RegexTimeoutException> {
+            eval.applyReplaceRegex(evilInput, "##$evilPattern##x")
+        }
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+        assertTrue(elapsedMs < 2_000L, "Expected ReDoS abort quickly, took ${elapsedMs}ms")
+
+        assertFailsWith<RegexTimeoutException> {
+            eval.getString(":$evilPattern", evilInput)
+        }
+
+        // Pattern length cap (> 2,048) and input length cap (> 4 MB)
+        val oversizedPattern = "a".repeat(RuleCompilerCache.DEFAULT_MAX_PATTERN_LENGTH + 1)
+        assertFailsWith<IllegalArgumentException> {
+            cache.compileRegex("cap-hash", oversizedPattern)
+        }
+        val oversizedInput = "a".repeat(RuleCompilerCache.DEFAULT_MAX_INPUT_LENGTH + 1)
+        assertFailsWith<IllegalArgumentException> {
+            cache.matcher("cap-hash", "a+", oversizedInput)
+        }
+        val warnings = mutableListOf<String>()
+        assertEquals("keep", eval.applyReplaceRegex("keep", "##$oversizedPattern##x", warnings))
+        assertTrue(warnings.any { it.contains("maximum length") })
+        assertEquals("", eval.getString(":a+", oversizedInput))
+
+        // Thread interrupt aborts InterruptibleCharSequence immediately
+        val seq = InterruptibleCharSequence("abcdef", System.nanoTime() + 60_000_000_000L)
+        Thread.currentThread().interrupt()
+        try {
+            assertFailsWith<RegexTimeoutException> {
+                seq[0]
+            }
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

@@ -254,6 +254,7 @@ class SafeHttpClient(
         method: String = "GET",
         requestBody: ByteArray? = null,
         requestContentType: String? = null,
+        hostGuard: ((host: String) -> Unit)? = null,
     ): FetchResult {
         require(maxBodyBytes > 0) { "maxBodyBytes must be positive" }
         var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts)
@@ -264,6 +265,7 @@ class SafeHttpClient(
 
         while (true) {
             val request = buildRequest(currentUri, currentMethod, currentHeaders, currentBody, requestContentType)
+            var nextRedirect: RedirectState? = null
             client.newCall(request).execute().use { response ->
                 val redirect = nextRedirectState(
                     originalUrl = url,
@@ -275,15 +277,19 @@ class SafeHttpClient(
                     response = response,
                 )
                 if (redirect != null) {
-                    currentUri = redirect.nextUri
-                    currentMethod = redirect.nextMethod
-                    currentHeaders = redirect.nextHeaders
-                    currentBody = redirect.nextBody
-                    hops = redirect.nextHops
-                    return@use
+                    nextRedirect = redirect
+                } else {
+                    return readFetchResult(currentUri, response, maxBodyBytes)
                 }
-                return readFetchResult(currentUri, response, maxBodyBytes)
             }
+            val redirect = nextRedirect!!
+            // Run redirect host guard after closing the previous response so no connection is held.
+            hostGuard?.invoke(redirect.nextUri.host.lowercase())
+            currentUri = redirect.nextUri
+            currentMethod = redirect.nextMethod
+            currentHeaders = redirect.nextHeaders
+            currentBody = redirect.nextBody
+            hops = redirect.nextHops
         }
     }
 
@@ -294,6 +300,7 @@ class SafeHttpClient(
         method: String = "GET",
         requestBody: ByteArray? = null,
         requestContentType: String? = null,
+        perHopPermit: (suspend (host: String) -> Unit)? = null,
     ): FetchResult {
         require(maxBodyBytes > 0) { "maxBodyBytes must be positive" }
         var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts)
@@ -306,6 +313,7 @@ class SafeHttpClient(
             val request = buildRequest(currentUri, currentMethod, currentHeaders, currentBody, requestContentType)
             val call = client.newCall(request)
             val response = call.awaitResponse()
+            var nextRedirect: RedirectState? = null
             val result = try {
                 response.use { resp ->
                     val redirect = nextRedirectState(
@@ -318,11 +326,7 @@ class SafeHttpClient(
                         response = resp,
                     )
                     if (redirect != null) {
-                        currentUri = redirect.nextUri
-                        currentMethod = redirect.nextMethod
-                        currentHeaders = redirect.nextHeaders
-                        currentBody = redirect.nextBody
-                        hops = redirect.nextHops
+                        nextRedirect = redirect
                         null
                     } else {
                         withContext(Dispatchers.IO) {
@@ -339,6 +343,14 @@ class SafeHttpClient(
             if (result != null) {
                 return result
             }
+            val redirect = nextRedirect!!
+            // Run per-hop permit/guard after closing the previous response so no connection is held.
+            perHopPermit?.invoke(redirect.nextUri.host.lowercase())
+            currentUri = redirect.nextUri
+            currentMethod = redirect.nextMethod
+            currentHeaders = redirect.nextHeaders
+            currentBody = redirect.nextBody
+            hops = redirect.nextHops
         }
     }
 
@@ -410,7 +422,9 @@ class SafeHttpClient(
                 key.equals("Authorization", ignoreCase = true) ||
                     key.equals("Proxy-Authorization", ignoreCase = true) ||
                     key.equals("Cookie", ignoreCase = true) ||
-                    key.equals("Host", ignoreCase = true)
+                    key.equals("Host", ignoreCase = true) ||
+                    key.equals("X-Api-Key", ignoreCase = true) ||
+                    key.equals("Referer", ignoreCase = true)
                 )
             val dropBodyHeader = !preserveMethod && nextMethod == "GET" && (
                 key.equals("Content-Type", ignoreCase = true) ||

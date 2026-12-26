@@ -35,6 +35,9 @@ object SsrfGuard {
         if (scheme == null || scheme !in allowedSchemes) {
             throw SsrfBlockedException("Blocked URL scheme: ${uri.scheme}")
         }
+        if (uri.rawUserInfo != null) {
+            throw SsrfBlockedException("URL userinfo is not allowed: $rawUrl")
+        }
         val host = uri.host
         if (host.isNullOrBlank()) {
             throw SsrfBlockedException("Missing host in URL: $rawUrl")
@@ -55,6 +58,9 @@ object SsrfGuard {
         val uri = validateUrlSyntax(rawUrl)
         val okUrl = uri.toString().toHttpUrlOrNull()
             ?: throw SsrfBlockedException("Malformed URL: $rawUrl")
+        if (okUrl.username.isNotEmpty() || okUrl.password.isNotEmpty()) {
+            throw SsrfBlockedException("URL userinfo is not allowed: $rawUrl")
+        }
         if (!allowPrivateHosts) {
             validateHostIfIpLiteral(okUrl.host)
             validateHostIfIpLiteral(uri.host)

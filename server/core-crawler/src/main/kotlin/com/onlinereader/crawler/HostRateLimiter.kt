@@ -6,10 +6,16 @@ import com.github.benmanes.caffeine.cache.Ticker
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.io.IOException
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
+
+class HostCircuitOpenException(
+    val host: String,
+    val openUntilMs: Long,
+) : IOException("Circuit breaker is open for host '$host' until $openUntilMs")
 
 data class HostHealthSnapshot(
     val host: String,
@@ -106,14 +112,36 @@ class HostRateLimiter(
     }
 
     /**
+     * Throws [HostCircuitOpenException] if the circuit breaker for [host] is currently open.
+     */
+    fun ensureCircuitClosed(host: String) {
+        val normalized = normalizeHost(host)
+        val state = states.getIfPresent(normalized) ?: return
+        ensureCircuitClosed(normalized, state)
+    }
+
+    private fun ensureCircuitClosed(normalizedHost: String, state: HostState) {
+        val openUntil = state.openUntil.get()
+        if (clockMs() < openUntil) {
+            throw HostCircuitOpenException(normalizedHost, openUntil)
+        }
+    }
+
+    /**
      * Acquires a per-host rate-limit token, then executes [block] bounded by both
      * the global concurrency [Semaphore] and the per-host concurrency [Semaphore].
+     * Rejects immediately with [HostCircuitOpenException] when the host circuit is open.
      */
     suspend fun <T> withPermit(host: String, block: suspend () -> T): T {
-        val state = getOrCreateState(host)
+        val normalized = normalizeHost(host)
+        val state = getOrCreateState(normalized)
+        ensureCircuitClosed(normalized, state)
         acquireToken(state)
+        // Re-check after awaiting a token and concurrency permits in case the circuit opened meanwhile.
+        ensureCircuitClosed(normalized, state)
         return globalSemaphore.withPermit {
             state.concurrencySemaphore.withPermit {
+                ensureCircuitClosed(normalized, state)
                 block()
             }
         }

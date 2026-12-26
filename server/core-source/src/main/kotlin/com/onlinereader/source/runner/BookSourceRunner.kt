@@ -551,6 +551,7 @@ class BookSourceRunner(
                     currentBaseUrl = (nestedVars["baseUrl"] as? String) ?: effectiveBaseUrl,
                     book = book,
                     jsEvaluator = selfJsEvaluator,
+                    maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
                 ),
                 source = DefaultSourceBridge(source, userCtx),
                 cookie = DefaultCookieBridge(userCtx),
@@ -575,6 +576,7 @@ class BookSourceRunner(
             currentBaseUrl = effectiveBaseUrl,
             book = book,
             jsEvaluator = selfJsEvaluator,
+            maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
         )
         val execCtx = SourceExecutionContext(
             java = javaBridge,
