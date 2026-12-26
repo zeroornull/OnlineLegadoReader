@@ -168,6 +168,123 @@ class ApiKeyRepositoryTest {
     }
 
     @Test
+    fun `debounces last_used_at updates within touchMinIntervalMs`() {
+        createFixture().use { fx ->
+            var now = 1_700_000_000_000L
+            val repo = ApiKeyRepository(fx.handle.database, clock = { now })
+            val created = repo.createKey(
+                userId = fx.userA,
+                name = "Debounced Key",
+                scopes = listOf("read"),
+            )
+
+            // Install an AFTER UPDATE trigger to prove verifyKey skips the SQL UPDATE entirely inside the window.
+            fx.handle.dataSource.connection.use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TABLE update_audit (cnt INTEGER NOT NULL)")
+                    stmt.execute("INSERT INTO update_audit (cnt) VALUES (0)")
+                    stmt.execute(
+                        "CREATE TRIGGER trg_api_keys_update AFTER UPDATE ON api_keys " +
+                            "BEGIN UPDATE update_audit SET cnt = cnt + 1; END",
+                    )
+                }
+                conn.commit()
+            }
+
+            fun readUpdateCount(): Int =
+                fx.handle.dataSource.connection.use { conn ->
+                    conn.createStatement().use { stmt ->
+                        stmt.executeQuery("SELECT cnt FROM update_audit").use { rs ->
+                            assertTrue(rs.next())
+                            rs.getInt(1)
+                        }
+                    }
+                }
+
+            // touchLastUsed = false leaves lastUsedAt null and performs no UPDATE.
+            assertNull(repo.verifyKey(created.plaintextKey, touchLastUsed = false)?.lastUsedAt)
+            assertEquals(0, readUpdateCount())
+
+            // First verification when last_used_at is null performs UPDATE.
+            val firstTime = now
+            val first = repo.verifyKey(created.plaintextKey)
+            assertNotNull(first)
+            assertEquals(firstTime, first.lastUsedAt)
+            assertEquals(1, readUpdateCount())
+
+            // Inside default 60_000 ms window: skips UPDATE and returns existing timestamp.
+            now = firstTime + ApiKeyRepository.DEFAULT_TOUCH_MIN_INTERVAL_MS - 1L
+            val withinWindow = repo.verifyKey(created.plaintextKey)
+            assertNotNull(withinWindow)
+            assertEquals(firstTime, withinWindow.lastUsedAt)
+            assertEquals(1, readUpdateCount())
+            assertEquals(firstTime, repo.listKeys(fx.userA).single().lastUsedAt)
+
+            // Once default window has elapsed: executes UPDATE and persists new timestamp.
+            val secondTime = firstTime + ApiKeyRepository.DEFAULT_TOUCH_MIN_INTERVAL_MS
+            now = secondTime
+            val afterWindow = repo.verifyKey(created.plaintextKey)
+            assertNotNull(afterWindow)
+            assertEquals(secondTime, afterWindow.lastUsedAt)
+            assertEquals(2, readUpdateCount())
+            assertEquals(secondTime, repo.listKeys(fx.userA).single().lastUsedAt)
+
+            // Custom interval respected.
+            now = secondTime + 5_000L
+            assertEquals(secondTime, repo.verifyKey(created.plaintextKey, touchMinIntervalMs = 10_000L)?.lastUsedAt)
+            assertEquals(2, readUpdateCount())
+
+            now = secondTime + 10_000L
+            val customTime = now
+            assertEquals(customTime, repo.verifyKey(created.plaintextKey, touchMinIntervalMs = 10_000L)?.lastUsedAt)
+            assertEquals(3, readUpdateCount())
+
+            // touchMinIntervalMs = 0 always updates when clock has not moved backwards.
+            assertEquals(customTime, repo.verifyKey(created.plaintextKey, touchMinIntervalMs = 0L)?.lastUsedAt)
+            assertEquals(4, readUpdateCount())
+
+            // Backward clock jump does not overwrite newer lastUsedAt.
+            now = customTime - 5_000L
+            assertEquals(customTime, repo.verifyKey(created.plaintextKey, touchMinIntervalMs = 0L)?.lastUsedAt)
+            assertEquals(4, readUpdateCount())
+
+            // Negative touchMinIntervalMs is rejected.
+            assertFailsWith<IllegalArgumentException> {
+                repo.verifyKey(created.plaintextKey, touchMinIntervalMs = -1L)
+            }
+        }
+    }
+
+    @Test
+    fun `revokeAllKeysForUser revokes only the targeted users active keys`() {
+        createFixture().use { fx ->
+            val now = 1_700_000_000_000L
+            val repo = ApiKeyRepository(fx.handle.database, clock = { now })
+
+            val alice1 = repo.createKey(fx.userA, "Alice 1", listOf("read"))
+            val alice2 = repo.createKey(fx.userA, "Alice 2", listOf("search"))
+            val aliceAlreadyRevoked = repo.createKey(fx.userA, "Alice Old", listOf("read"))
+            assertTrue(repo.revokeKey(fx.userA, aliceAlreadyRevoked.key.id))
+
+            val bob1 = repo.createKey(fx.userB, "Bob 1", listOf("read"))
+            val bob2 = repo.createKey(fx.userB, "Bob 2", listOf("bookshelf:read"))
+
+            assertEquals(2, repo.revokeAllKeysForUser(fx.userA))
+            // Second bulk revoke is a no-op.
+            assertEquals(0, repo.revokeAllKeysForUser(fx.userA))
+
+            assertNull(repo.verifyKey(alice1.plaintextKey))
+            assertNull(repo.verifyKey(alice2.plaintextKey))
+            assertNull(repo.verifyKey(aliceAlreadyRevoked.plaintextKey))
+            assertTrue(repo.listKeys(fx.userA).all { it.revoked })
+
+            assertNotNull(repo.verifyKey(bob1.plaintextKey))
+            assertNotNull(repo.verifyKey(bob2.plaintextKey))
+            assertTrue(repo.listKeys(fx.userB).none { it.revoked })
+        }
+    }
+
+    @Test
     fun `rejects invalid key creation arguments`() {
         createFixture().use { fx ->
             val now = 1_700_000_000_000L

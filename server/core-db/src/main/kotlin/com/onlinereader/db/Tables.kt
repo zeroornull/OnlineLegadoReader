@@ -45,6 +45,10 @@ object BookSourcesTable : Table("book_sources") {
     init {
         index(isUnique = false, scope, ownerId)
         index(isUnique = false, sourceUrl)
+        // Partial unique indexes (idx_book_sources_public_url on (source_url) WHERE scope = 'PUBLIC'
+        // and idx_book_sources_private_owner_url on (owner_id, source_url) WHERE scope = 'PRIVATE')
+        // are created in DatabaseFactory.ensureMigrations() so SQLite/PostgreSQL DDL stays identical
+        // and legacy duplicate rows are checked safely before index creation.
     }
 }
 
@@ -96,6 +100,7 @@ object BookshelfItemsTable : Table("bookshelf_items") {
     val progressTextPos = integer("progress_text_pos").default(0)
     val lastReadAt = long("last_read_at")
     val hasUpdate = bool("has_update").default(false)
+    val lastSeenChapterCount = integer("last_seen_chapter_count").nullable()
 
     override val primaryKey = PrimaryKey(userId, bookId)
 }

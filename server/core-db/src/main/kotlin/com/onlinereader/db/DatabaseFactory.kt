@@ -7,6 +7,7 @@ import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.SchemaUtils
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.slf4j.LoggerFactory
 import java.io.Closeable
 import java.nio.file.Files
 import java.nio.file.Path
@@ -42,6 +43,40 @@ internal const val POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL: String =
 internal const val SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL: String =
     "ALTER TABLE \"books\" ADD COLUMN \"latest_chapter_count\" INTEGER"
 
+internal const val POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL: String =
+    "ALTER TABLE bookshelf_items ADD COLUMN IF NOT EXISTS last_seen_chapter_count INTEGER"
+internal const val SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL: String =
+    "ALTER TABLE \"bookshelf_items\" ADD COLUMN \"last_seen_chapter_count\" INTEGER"
+
+internal const val BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME: String =
+    "idx_book_sources_public_url"
+internal const val BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME: String =
+    "idx_book_sources_private_owner_url"
+
+internal const val CREATE_BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_SQL: String =
+    "CREATE UNIQUE INDEX IF NOT EXISTS $BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME " +
+        "ON book_sources (source_url) WHERE scope = 'PUBLIC'"
+internal const val CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL: String =
+    "CREATE UNIQUE INDEX IF NOT EXISTS $BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME " +
+        "ON book_sources (owner_id, source_url) WHERE scope = 'PRIVATE'"
+
+private const val COUNT_DUPLICATE_PUBLIC_BOOK_SOURCES_SQL: String =
+    "SELECT COUNT(*) FROM (" +
+        "SELECT source_url FROM book_sources " +
+        "WHERE scope = 'PUBLIC' " +
+        "GROUP BY source_url " +
+        "HAVING COUNT(*) > 1" +
+        ") dup"
+private const val COUNT_DUPLICATE_PRIVATE_BOOK_SOURCES_SQL: String =
+    "SELECT COUNT(*) FROM (" +
+        "SELECT owner_id, source_url FROM book_sources " +
+        "WHERE scope = 'PRIVATE' AND owner_id IS NOT NULL " +
+        "GROUP BY owner_id, source_url " +
+        "HAVING COUNT(*) > 1" +
+        ") dup"
+
+private val logger = LoggerFactory.getLogger(DatabaseFactory::class.java)
+
 class DatabaseHandle(
     val database: Database,
     val dataSource: HikariDataSource,
@@ -71,8 +106,10 @@ object DatabaseFactory {
 
     /**
      * Runs idempotent additive migrations for existing databases created before newer
-     * tables or columns (such as `users.token_version`, `user_source_state.variables_enc`,
-     * `books` update-check columns, `source_subscriptions`, and `api_keys`) were introduced.
+     * tables, columns, or indexes (such as `users.token_version`, `user_source_state.variables_enc`,
+     * `books` update-check columns, `bookshelf_items.last_seen_chapter_count`,
+     * `book_sources` partial unique indexes, `source_subscriptions`, and `api_keys`)
+     * were introduced.
      */
     fun ensureMigrations(database: Database, dbType: DbType) {
         transaction(database) {
@@ -95,6 +132,13 @@ object DatabaseFactory {
                         "latest_chapter_count",
                         SQLITE_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL,
                     )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "bookshelf_items",
+                        "last_seen_chapter_count",
+                        SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
+                    )
+                    ensureBookSourcesUniqueIndexes(conn, dbType)
                 }
                 DbType.POSTGRES -> {
                     addColumnIfMissingPostgres(conn, "users", "token_version", POSTGRES_ADD_TOKEN_VERSION_SQL)
@@ -122,8 +166,81 @@ object DatabaseFactory {
                         "latest_chapter_count",
                         POSTGRES_ADD_BOOKS_LATEST_CHAPTER_COUNT_SQL,
                     )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "bookshelf_items",
+                        "last_seen_chapter_count",
+                        POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
+                    )
+                    ensureBookSourcesUniqueIndexes(conn, dbType)
                 }
             }
+        }
+    }
+
+    /**
+     * Creates partial unique indexes on `book_sources` once the table exists.
+     * Pre-checks for legacy duplicate groups so PostgreSQL transactions are never aborted
+     * and existing foreign-key-referenced rows are never silently deleted.
+     */
+    private fun ensureBookSourcesUniqueIndexes(conn: Connection, dbType: DbType) {
+        val tableExists = when (dbType) {
+            DbType.SQLITE -> sqliteTableExists(conn, "book_sources")
+            DbType.POSTGRES -> postgresTableExists(conn, "book_sources")
+        }
+        if (!tableExists) return
+
+        createPartialUniqueIndexIfClean(
+            conn = conn,
+            dbType = dbType,
+            indexName = BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME,
+            duplicateCountSql = COUNT_DUPLICATE_PUBLIC_BOOK_SOURCES_SQL,
+            createIndexSql = CREATE_BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_SQL,
+            scopeDescription = "(scope='PUBLIC', source_url)",
+        )
+        createPartialUniqueIndexIfClean(
+            conn = conn,
+            dbType = dbType,
+            indexName = BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME,
+            duplicateCountSql = COUNT_DUPLICATE_PRIVATE_BOOK_SOURCES_SQL,
+            createIndexSql = CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL,
+            scopeDescription = "(scope='PRIVATE', owner_id, source_url)",
+        )
+    }
+
+    private fun createPartialUniqueIndexIfClean(
+        conn: Connection,
+        dbType: DbType,
+        indexName: String,
+        duplicateCountSql: String,
+        createIndexSql: String,
+        scopeDescription: String,
+    ) {
+        val indexExists = when (dbType) {
+            DbType.SQLITE -> sqliteIndexExists(conn, indexName)
+            DbType.POSTGRES -> postgresIndexExists(conn, indexName)
+        }
+        if (indexExists) return
+
+        val duplicateGroups = conn.createStatement().use { stmt ->
+            stmt.executeQuery(duplicateCountSql).use { rs ->
+                if (rs.next()) rs.getLong(1) else 0L
+            }
+        }
+        if (duplicateGroups > 0L) {
+            logger.warn(
+                "Skipping unique index {} because {} duplicate book_sources group(s) exist for {}. " +
+                    "Deduplicate legacy rows while preserving rows referenced by books/user_source_state, " +
+                    "then restart to create the index.",
+                indexName,
+                duplicateGroups,
+                scopeDescription,
+            )
+            return
+        }
+
+        conn.createStatement().use { stmt ->
+            stmt.execute(createIndexSql)
         }
     }
 
@@ -171,6 +288,33 @@ object DatabaseFactory {
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?)",
         ).use { ps ->
             ps.setString(1, tableName)
+            ps.executeQuery().use { rs ->
+                return rs.next()
+            }
+        }
+    }
+
+    private fun sqliteIndexExists(conn: Connection, indexName: String): Boolean {
+        conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND lower(name) = lower(?)",
+        ).use { ps ->
+            ps.setString(1, indexName)
+            ps.executeQuery().use { rs ->
+                return rs.next()
+            }
+        }
+    }
+
+    private fun postgresIndexExists(conn: Connection, indexName: String): Boolean {
+        conn.prepareStatement(
+            """
+            SELECT 1
+            FROM pg_indexes
+            WHERE schemaname = current_schema()
+              AND lower(indexname) = lower(?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, indexName)
             ps.executeQuery().use { rs ->
                 return rs.next()
             }
