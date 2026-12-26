@@ -14,12 +14,11 @@ import com.onlinereader.source.http.WebViewFetcher
 import com.onlinereader.source.model.BookInfoResult
 import com.onlinereader.source.model.BookSource
 import com.onlinereader.source.model.ChapterContentResult
-import com.onlinereader.source.model.ChapterItem
-import com.onlinereader.source.model.SearchBookResult
 import com.onlinereader.source.rhino.SandboxedRhinoEngine
 import com.onlinereader.source.runner.BookSourceRunner
 import kotlinx.serialization.Serializable
 import java.net.URI
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -501,9 +500,9 @@ class BookSourceDebugger(
             samples: (T) -> List<String>,
         ): Boolean {
             val primaryFetch = result.fetches.firstOrNull()
-            val ok = result.error == null && result.value != null
+            val value = result.value
+            val ok = result.error == null && value != null
             val step = if (ok) {
-                val value = result.value!!
                 val boundedSamples = samples(value)
                     .take(limits.maxSampleItems)
                     .map { truncateChars(redactInlineSecrets(it), limits.maxSampleItemLength) }
@@ -751,6 +750,12 @@ class BookSourceDebugger(
             "passwd",
             "api-key",
             "apikey",
+            "api_key",
+            "x-access-key",
+            "x-sig",
+            "signature",
+            "proxy-auth",
+            "app-key",
             "session",
             "csrf",
             "x-auth",
@@ -763,6 +768,12 @@ class BookSourceDebugger(
             "id_token",
             "api_key",
             "apikey",
+            "key",
+            "access_key",
+            "appkey",
+            "app_key",
+            "jwt",
+            "auth_token",
             "auth",
             "authorization",
             "secret",
@@ -770,8 +781,11 @@ class BookSourceDebugger(
             "password",
             "passwd",
             "pwd",
+            "pass",
             "session",
             "sessionid",
+            "jsessionid",
+            "phpsessid",
             "sid",
             "cookie",
             "sig",
@@ -780,7 +794,15 @@ class BookSourceDebugger(
             "csrf_token",
         )
 
-        private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[^\s,;]+""")
+        private val BEARER_REGEX = Regex("""(?i)\bbearer\s+[^\s,;'"<>]+""")
+        private val BASIC_REGEX = Regex("""(?i)\bbasic\s+([A-Za-z0-9+/=_-]{4,})""")
+        private val OR_LIVE_TOKEN_REGEX = Regex("""\bor_live_[A-Za-z0-9_-]+""")
+        private val COOKIE_HEADER_REGEX = Regex("""(?i)\b(set-cookie|cookie)\s*:\s*[^\r\n"'<>{}]+""")
+        private val JSON_SECRET_REGEX = Regex(
+            """(?i)"(token|password|passwd|secret|client_secret|apiKey|api_key|access_token|refresh_token|id_token|cookie|authorization|auth_token|x-api-key|x-access-key)"\s*:\s*"(?:[^"\\]|\\.)*"""",
+        )
+        private val MATRIX_PARAM_REGEX = Regex(""";([A-Za-z0-9_.%-]+)=([^;/?#]+)""")
+        private val ENCODED_PARAM_PREFIX_REGEX = Regex("""(?i)(%3[Ff]|%26)([A-Za-z0-9_.%-]+?)%3[Dd]""")
         private val USERINFO_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*://)([^/@?#]+)@""")
 
         internal fun redactHeaders(headers: Map<String, String>): Map<String, String> {
@@ -798,28 +820,120 @@ class BookSourceDebugger(
         internal fun redactUrl(rawUrl: String): String {
             if (rawUrl.isEmpty()) return ""
             var redacted = USERINFO_REGEX.replace(rawUrl) { match -> "${match.groupValues[1]}$REDACTED@" }
-            val qIdx = redacted.indexOf('?')
-            if (qIdx >= 0) {
-                val hashIdx = redacted.indexOf('#', qIdx)
-                val base = redacted.substring(0, qIdx)
-                val query = if (hashIdx >= 0) redacted.substring(qIdx + 1, hashIdx) else redacted.substring(qIdx + 1)
-                val fragment = if (hashIdx >= 0) redacted.substring(hashIdx) else ""
-                val sanitizedQuery = query.split('&').joinToString("&") { part ->
-                    val eq = part.indexOf('=')
-                    if (eq <= 0) {
-                        part
-                    } else {
-                        val name = part.substring(0, eq)
-                        if (name.lowercase() in SENSITIVE_QUERY_PARAMS) "$name=$REDACTED" else part
-                    }
-                }
-                redacted = "$base?$sanitizedQuery$fragment"
+            redacted = OR_LIVE_TOKEN_REGEX.replace(redacted, "or_live_$REDACTED")
+
+            val hashIdx = redacted.indexOf('#')
+            val beforeFragment = if (hashIdx >= 0) redacted.substring(0, hashIdx) else redacted
+            val fragment = if (hashIdx >= 0) redacted.substring(hashIdx + 1) else null
+
+            val qIdx = beforeFragment.indexOf('?')
+            val rawPath = if (qIdx >= 0) beforeFragment.substring(0, qIdx) else beforeFragment
+            val rawQuery = if (qIdx >= 0) beforeFragment.substring(qIdx + 1) else null
+
+            val sanitizedPath = redactMatrixParams(rawPath)
+            val sanitizedQuery = rawQuery?.let(::redactQuerySegment)
+            val sanitizedFragment = fragment?.let { frag ->
+                if ('=' in frag) redactQuerySegment(frag) else redactMatrixParams(frag)
             }
+
+            redacted = buildString(rawUrl.length + 32) {
+                append(sanitizedPath)
+                if (sanitizedQuery != null) {
+                    append('?').append(sanitizedQuery)
+                }
+                if (sanitizedFragment != null) {
+                    append('#').append(sanitizedFragment)
+                }
+            }
+            redacted = redactEncodedQueryParams(redacted)
             return truncateChars(redacted, MAX_URL_LENGTH)
         }
 
-        private fun redactInlineSecrets(text: String): String =
-            BEARER_REGEX.replace(text, "Bearer $REDACTED")
+        private fun redactMatrixParams(segment: String): String =
+            MATRIX_PARAM_REGEX.replace(segment) { match ->
+                val rawName = match.groupValues[1]
+                if (isSensitiveParamName(rawName)) ";$rawName=$REDACTED" else match.value
+            }
+
+        private fun redactQuerySegment(query: String): String =
+            query.split('&').joinToString("&") { part ->
+                val eq = part.indexOf('=')
+                if (eq <= 0) {
+                    part
+                } else {
+                    val name = part.substring(0, eq)
+                    if (isSensitiveParamName(name)) "$name=$REDACTED" else part
+                }
+            }
+
+        private fun redactEncodedQueryParams(url: String): String {
+            var cursor = 0
+            val out = StringBuilder(url.length)
+            while (cursor < url.length) {
+                val match = ENCODED_PARAM_PREFIX_REGEX.find(url, cursor) ?: run {
+                    out.append(url, cursor, url.length)
+                    break
+                }
+                out.append(url, cursor, match.range.first)
+                val name = match.groupValues[2]
+                if (!isSensitiveParamName(name)) {
+                    out.append(match.value)
+                    cursor = match.range.last + 1
+                } else {
+                    out.append(match.value).append(REDACTED)
+                    var end = match.range.last + 1
+                    while (end < url.length) {
+                        val ch = url[end]
+                        if (ch == '&' || ch == '#' || ch == ';') break
+                        if (ch == '%' && end + 2 < url.length) {
+                            val hex = url.substring(end + 1, end + 3).lowercase()
+                            if (hex == "26" || hex == "23" || hex == "3b") break
+                        }
+                        end++
+                    }
+                    cursor = end
+                }
+            }
+            return out.toString()
+        }
+
+        private fun isSensitiveParamName(rawName: String): Boolean {
+            val lowerRaw = rawName.lowercase()
+            if (lowerRaw in SENSITIVE_QUERY_PARAMS) return true
+            val decoded = try {
+                URLDecoder.decode(rawName, StandardCharsets.UTF_8).lowercase()
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            return decoded in SENSITIVE_QUERY_PARAMS
+        }
+
+        internal fun redactInlineSecrets(text: String): String {
+            if (text.isEmpty()) return ""
+            var out = BEARER_REGEX.replace(text, "Bearer $REDACTED")
+            out = BASIC_REGEX.replace(out) { match ->
+                val token = match.groupValues[1]
+                if (looksLikeBasicCredential(token)) "Basic $REDACTED" else match.value
+            }
+            out = OR_LIVE_TOKEN_REGEX.replace(out, "or_live_$REDACTED")
+            out = COOKIE_HEADER_REGEX.replace(out) { match -> "${match.groupValues[1]}: $REDACTED" }
+            out = JSON_SECRET_REGEX.replace(out) { match -> "\"${match.groupValues[1]}\":\"$REDACTED\"" }
+            return out
+        }
+
+        private fun looksLikeBasicCredential(token: String): Boolean {
+            var hasUpper = false
+            var hasLower = false
+            var hasDigitOrBase64Symbol = false
+            for (ch in token) {
+                when {
+                    ch in 'A'..'Z' -> hasUpper = true
+                    ch in 'a'..'z' -> hasLower = true
+                    ch in '0'..'9' || ch == '+' || ch == '/' || ch == '=' -> hasDigitOrBase64Symbol = true
+                }
+            }
+            return hasDigitOrBase64Symbol || (hasUpper && hasLower) || (hasUpper && token.length >= 6)
+        }
 
         private fun extractPreview(
             response: HttpResponseData,
@@ -837,7 +951,9 @@ class BookSourceDebugger(
             }
             return if (response.body.isNotEmpty() || response.bodyBytes == null) {
                 val charset = CharsetDecoderUtil.resolveCharset(preferredCharset)?.name() ?: StandardCharsets.UTF_8.name()
-                charset to truncateUtf8(response.body, maxPreviewBytes)
+                val rawSliceLen = minOf(response.body.length, maxPreviewBytes * 4 + 256)
+                val rawSlice = if (rawSliceLen == response.body.length) response.body else response.body.substring(0, rawSliceLen)
+                charset to truncateUtf8(redactInlineSecrets(rawSlice), maxPreviewBytes)
             } else {
                 val bytes = response.bodyBytes
                 val charset = CharsetDecoderUtil.resolveEffectiveCharset(bytes, preferredCharset, contentType)
@@ -848,7 +964,7 @@ class BookSourceDebugger(
                         if (sliceLen < bytes.size && s.endsWith('\uFFFD')) s.dropLast(1) else s
                     }
                 }
-                charset.name() to truncateUtf8(decodedSlice, maxPreviewBytes)
+                charset.name() to truncateUtf8(redactInlineSecrets(decodedSlice), maxPreviewBytes)
             }
         }
 

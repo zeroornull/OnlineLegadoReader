@@ -310,4 +310,91 @@ class BookSourceDebuggerTest {
         assertEquals("toc:fetch-2", tocTrace.steps[1].stepName)
         assertEquals(2, tocTrace.steps[0].matchedCount)
     }
+
+    @Test
+    fun `redacts basic or_live api_key cookies matrix jsessionid json secrets and rawPreview echoes`() {
+        val headers = BookSourceDebugger.redactHeaders(
+            mapOf(
+                "X-Custom-Api_Key" to "k-secret-1",
+                "X-Access-Key" to "ak-secret-2",
+                "X-Sig" to "sig-secret-3",
+                "X-Request-Signature" to "sig-secret-4",
+                "Proxy-Authorization" to "Basic dXNlcjpwYXNz",
+                "X-App-Key" to "app-secret-5",
+                "Accept" to "application/json",
+            ),
+        )
+        assertEquals("<REDACTED>", headers["X-Custom-Api_Key"])
+        assertEquals("<REDACTED>", headers["X-Access-Key"])
+        assertEquals("<REDACTED>", headers["X-Sig"])
+        assertEquals("<REDACTED>", headers["X-Request-Signature"])
+        assertEquals("<REDACTED>", headers["Proxy-Authorization"])
+        assertEquals("<REDACTED>", headers["X-App-Key"])
+        assertEquals("application/json", headers["Accept"])
+
+        val redactedUrl = BookSourceDebugger.redactUrl(
+            "https://debug.synthetic.test/api;jsessionid=JSESS123/items" +
+                "?key=k1&access_key=ak2&appkey=ap3&jwt=jwt4&auth_token=at5&pass=pw6&sig=s7" +
+                "&api%5Fkey=enc8&redirect=https%3A%2F%2Fx.test%2Fcb%3Ftoken%3DencTok9%26ok%3D1" +
+                "#access_token=fragTok10",
+        )
+        for (secret in listOf("JSESS123", "k1", "ak2", "ap3", "jwt4", "at5", "pw6", "s7", "enc8", "encTok9", "fragTok10")) {
+            assertFalse(redactedUrl.contains(secret), "URL leaked secret '$secret': $redactedUrl")
+        }
+        assertTrue(redactedUrl.contains(";jsessionid=<REDACTED>"))
+        assertTrue(redactedUrl.contains("key=<REDACTED>"))
+        assertTrue(redactedUrl.contains("api%5Fkey=<REDACTED>"))
+        assertTrue(redactedUrl.contains("%3Ftoken%3D<REDACTED>"))
+        assertTrue(redactedUrl.contains("#access_token=<REDACTED>"))
+
+        val redactedInline = BookSourceDebugger.redactInlineSecrets(
+            "Authorization=Basic dXNlcjpwYXNz or_live_abc123XYZ_99\nCookie: sid=rawCookie1; other=rawCookie1b\nSet-Cookie: s=rawSetCookie2; HttpOnly\n" +
+                """{"token":"jt1","password":"jp2","secret":"js3","apiKey":"ja4","access_token":"jat5"} basic concepts""",
+        )
+        for (secret in listOf("dXNlcjpwYXNz", "abc123XYZ_99", "rawCookie1", "rawCookie1b", "rawSetCookie2", "jt1", "jp2", "js3", "ja4", "jat5")) {
+            assertFalse(redactedInline.contains(secret), "Inline text leaked secret '$secret': $redactedInline")
+        }
+        assertTrue(redactedInline.contains("Basic <REDACTED>"))
+        assertTrue(redactedInline.contains("or_live_<REDACTED>"))
+        assertTrue(redactedInline.contains("Cookie: <REDACTED>"))
+        assertTrue(redactedInline.contains("Set-Cookie: <REDACTED>"))
+        assertTrue(redactedInline.contains(""""token":"<REDACTED>""""))
+        assertTrue(redactedInline.contains(""""password":"<REDACTED>""""))
+        assertTrue(redactedInline.contains(""""secret":"<REDACTED>""""))
+        assertTrue(redactedInline.contains(""""apiKey":"<REDACTED>""""))
+        assertTrue(redactedInline.contains(""""access_token":"<REDACTED>""""))
+        assertTrue(redactedInline.contains("basic concepts"))
+
+        val rawEchoSource = chainSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    div.body@text
+                    <js>
+                        java.log("Basic dXNlcjpwYXNz or_live_logSecret42");
+                        result;
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+        val echoFetcher = HttpFetcher { req ->
+            HttpResponseData(
+                finalUrl = req.url,
+                statusCode = 200,
+                body = """<div class="body">{"token":"sampleTok99"}</div><pre>Cookie: sid=previewCookie88; Path=/ or_live_prev77 Basic YWRtaW46c2VjcmV0</pre>""",
+            )
+        }
+        val trace = BookSourceDebugger().debugChapterContent(
+            source = rawEchoSource,
+            chapterUrl = "https://debug.synthetic.test/echo;jsessionid=ECHO_SESS",
+            userCtx = UserSourceContext(userId = 7L),
+            fetcher = echoFetcher,
+        )
+        val step = trace.steps.single()
+        for (secret in listOf("ECHO_SESS", "logSecret42", "dXNlcjpwYXNz", "sampleTok99", "previewCookie88", "or_live_prev77", "YWRtaW46c2VjcmV0")) {
+            assertFalse(step.requestUrl.orEmpty().contains(secret), "requestUrl leaked '$secret'")
+            assertFalse(step.rawPreview.contains(secret), "rawPreview leaked '$secret': ${step.rawPreview}")
+            assertFalse(step.sampleItems.any { secret in it }, "sampleItems leaked '$secret': ${step.sampleItems}")
+            assertFalse(step.jsLogs.any { secret in it }, "jsLogs leaked '$secret': ${step.jsLogs}")
+        }
+    }
 }
