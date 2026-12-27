@@ -17,9 +17,12 @@ import {
   sanitizeExportFilename,
 } from '../src/utils/exportAnnotations.ts'
 import {
+  buildLocalBookDownloadName,
   buildSwitchedReaderQuery,
   clampDebugPage,
+  formatArchiveSummary,
   formatCharCount,
+  formatFallbackBadge,
   formatHitRate,
   formatNextSyncLabel,
   formatPct,
@@ -569,4 +572,67 @@ test('formatNextSyncLabel handles disabled, manual, never-synced, overdue, and f
   assert.equal(formatNextSyncLabel(now - 60 * min, 180, true, now), '约 2 小时后')
   assert.equal(formatNextSyncLabel(now - 10 * min, 24 * 60, true, now), '约 1 天后')
   assert.equal(formatNextSyncLabel(now - 2 * hour, 74 * 60, true, now), '约 3 天后')
+})
+
+test('formatFallbackBadge returns concise label only when fallbackUsed is true', () => {
+  assert.equal(formatFallbackBadge(null), null)
+  assert.equal(formatFallbackBadge(undefined), null)
+  assert.equal(formatFallbackBadge({ fallbackUsed: false, fallbackSourceName: '备用源A' }), null)
+  assert.equal(formatFallbackBadge({ fallbackSourceName: '备用源A' }), null)
+  assert.equal(
+    formatFallbackBadge({ fallbackUsed: true, fallbackSourceName: '备用源A' }),
+    '已自动补章 · 来自 备用源A',
+  )
+  assert.equal(
+    formatFallbackBadge({ fallbackUsed: true, fallbackSourceName: '  备用源B\u0000\n  ' }),
+    '已自动补章 · 来自 备用源B',
+  )
+  assert.equal(formatFallbackBadge({ fallbackUsed: true, fallbackSourceName: '' }), '已自动补章')
+  assert.equal(formatFallbackBadge({ fallbackUsed: true, fallbackSourceName: null }), '已自动补章')
+})
+
+test('formatArchiveSummary formats chapter counts in stable order and guards invalid values', () => {
+  assert.equal(
+    formatArchiveSummary({
+      archivedChapters: 180,
+      fallbackChapters: 12,
+      skippedChapters: 5,
+      failedChapters: 3,
+    }),
+    '已归档 180 章 · 补章 12 · 跳过 5 · 失败 3',
+  )
+  assert.equal(
+    formatArchiveSummary({
+      archivedChapters: 0,
+      fallbackChapters: 0,
+      skippedChapters: 0,
+      failedChapters: 0,
+    }),
+    '已归档 0 章 · 补章 0 · 跳过 0 · 失败 0',
+  )
+  assert.equal(
+    formatArchiveSummary({
+      archivedChapters: 42.9,
+      fallbackChapters: -3,
+      skippedChapters: Number.NaN,
+      failedChapters: Number.POSITIVE_INFINITY,
+    }),
+    '已归档 42 章 · 补章 0 · 跳过 0 · 失败 0',
+  )
+})
+
+test('buildLocalBookDownloadName sanitizes illegal chars, traversal, reserved names, and duplicate extensions', () => {
+  assert.equal(buildLocalBookDownloadName('三体：地球往事', 'LOCAL_EPUB'), '三体：地球往事.epub')
+  assert.equal(buildLocalBookDownloadName('雪中悍刀行', 'LOCAL_TXT'), '雪中悍刀行.txt')
+  assert.equal(buildLocalBookDownloadName('示例书籍.epub', 'EPUB'), '示例书籍.epub')
+  assert.equal(buildLocalBookDownloadName('示例书籍.TXT', 'LOCAL_TXT'), '示例书籍.txt')
+  assert.equal(buildLocalBookDownloadName('三体.epub', 'LOCAL_TXT'), '三体.epub.txt')
+  assert.equal(buildLocalBookDownloadName('../../etc/passwd\u0000\r\n', 'LOCAL_EPUB'), 'etc_passwd.epub')
+  assert.equal(buildLocalBookDownloadName('a/b\\c:d*e?f"g<h>i|j', 'LOCAL_TXT'), 'a_b_c_d_e_f_g_h_i_j.txt')
+  assert.equal(buildLocalBookDownloadName('CON', 'LOCAL_EPUB'), '_CON.epub')
+  assert.equal(buildLocalBookDownloadName('   .epub   ', 'LOCAL_EPUB'), 'book.epub')
+  assert.equal(buildLocalBookDownloadName('', 'LOCAL_TXT'), 'book.txt')
+  const longName = buildLocalBookDownloadName('书'.repeat(120), 'LOCAL_EPUB')
+  assert.ok(longName.endsWith('.epub'))
+  assert.ok(longName.length <= 85)
 })

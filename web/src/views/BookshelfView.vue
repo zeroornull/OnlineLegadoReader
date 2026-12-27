@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import type { BookshelfItemDto } from '../api/client'
+import { api, type BookshelfItemDto } from '../api/client'
+import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import BookCoverCard from '../components/BookCoverCard.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import { useBookshelfStore, type BookshelfFilter, type BookshelfSort } from '../stores/bookshelf'
@@ -9,8 +10,34 @@ import { formatPct, formatRelativeTime } from '../utils/format'
 
 const bookshelf = useBookshelfStore()
 const confirmBook = ref<BookshelfItemDto | null>(null)
+const archiveTarget = ref<BookshelfItemDto | null>(null)
 const deleting = ref(false)
 const checkingUpdates = ref(false)
+const downloadingBookId = ref<number | null>(null)
+const actionError = ref('')
+const actionNotice = ref('')
+
+async function downloadBook(item: BookshelfItemDto) {
+  if (downloadingBookId.value !== null) return
+  downloadingBookId.value = item.bookId
+  actionError.value = ''
+  actionNotice.value = ''
+  try {
+    const filename = await api.downloadLocalBookBlob(item.bookId, {
+      title: item.name,
+      type: item.type,
+    })
+    actionNotice.value = `已开始下载：${filename}`
+  } catch (e) {
+    actionError.value = e instanceof Error ? e.message : `下载《${item.name}》失败`
+  } finally {
+    downloadingBookId.value = null
+  }
+}
+
+function handleArchived() {
+  void bookshelf.load(true)
+}
 
 async function runCheckUpdates() {
   if (checkingUpdates.value) return
@@ -143,6 +170,20 @@ onMounted(() => {
       dismissible
       @dismiss="bookshelf.notice = ''"
     />
+    <StatusBanner
+      v-if="actionError"
+      kind="error"
+      :message="actionError"
+      dismissible
+      @dismiss="actionError = ''"
+    />
+    <StatusBanner
+      v-if="actionNotice"
+      kind="info"
+      :message="actionNotice"
+      dismissible
+      @dismiss="actionNotice = ''"
+    />
 
     <!-- Loading skeleton -->
     <div v-if="bookshelf.loading" class="shelf-grid">
@@ -193,11 +234,28 @@ onMounted(() => {
           <div class="progress-bar" :aria-label="`阅读进度 ${formatPct(item.progressPct)}`">
             <div class="progress-fill" :style="{ width: `${Math.max(0, Math.min(100, item.progressPct))}%` }" />
           </div>
-          <div class="row" style="justify-content: space-between; gap: 6px; margin-top: 2px">
-            <span class="muted" style="font-size: 0.78rem">
-              <template v-if="item.type === 'LOCAL_EPUB'">{{ formatPct(item.progressPct) }}</template>
-              <template v-else>第 {{ item.progressChapterIdx + 1 }} 章 · {{ formatPct(item.progressPct) }}</template>
-            </span>
+          <span class="muted" style="font-size: 0.78rem">
+            <template v-if="item.type === 'LOCAL_EPUB'">{{ formatPct(item.progressPct) }}</template>
+            <template v-else>第 {{ item.progressChapterIdx + 1 }} 章 · {{ formatPct(item.progressPct) }}</template>
+          </span>
+          <div class="shelf-card-actions">
+            <button
+              v-if="item.type === 'ONLINE'"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="archiveTarget = item"
+            >
+              归档
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="downloadingBookId === item.bookId"
+              @click="downloadBook(item)"
+            >
+              {{ downloadingBookId === item.bookId ? '下载中...' : '下载' }}
+            </button>
             <button
               type="button"
               class="btn-ghost btn-xs"
@@ -241,10 +299,27 @@ onMounted(() => {
             <div class="progress-fill" :style="{ width: `${Math.max(0, Math.min(100, item.progressPct))}%` }" />
           </div>
         </div>
-        <div class="row" style="gap: 6px; flex-wrap: nowrap">
+        <div class="row" style="gap: 6px; flex-wrap: wrap; justify-content: flex-end">
           <RouterLink :to="readerLink(item)">
             <button type="button" class="btn-sm">阅读</button>
           </RouterLink>
+          <button
+            v-if="item.type === 'ONLINE'"
+            type="button"
+            class="btn-ghost btn-sm"
+            @click="archiveTarget = item"
+          >
+            归档
+          </button>
+          <button
+            v-else
+            type="button"
+            class="btn-ghost btn-sm"
+            :disabled="downloadingBookId === item.bookId"
+            @click="downloadBook(item)"
+          >
+            {{ downloadingBookId === item.bookId ? '下载中...' : '下载' }}
+          </button>
           <button
             type="button"
             class="btn-ghost btn-sm"
@@ -256,6 +331,15 @@ onMounted(() => {
         </div>
       </article>
     </div>
+
+    <!-- Archive online book modal -->
+    <ArchiveBookModal
+      :open="Boolean(archiveTarget)"
+      :book-id="archiveTarget?.bookId ?? 0"
+      :book-title="archiveTarget?.name ?? ''"
+      @close="archiveTarget = null"
+      @archived="handleArchived"
+    />
 
     <!-- Delete confirmation modal -->
     <Teleport to="body">

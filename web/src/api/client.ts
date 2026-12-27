@@ -4,12 +4,15 @@ import {
   type AddBookshelfPayload,
   type AdminDiagnosticsResponse,
   type ApiKeyDto,
+  type ArchiveBookPayload,
+  type ArchiveBookResponse,
   type AuthResponse,
   type BookDetailDto,
   type BookmarkDto,
   type BookshelfItemDto,
   type BookSourceDetailDto,
   type BookSourceDto,
+  type BookType,
   type ChapterContentDto,
   type ChapterMetaDto,
   type CheckUpdatesResult,
@@ -53,7 +56,7 @@ import {
   type UserProfile,
   type UserSourceStateDto,
 } from './types'
-import { parseSourceImportJson } from '../utils/format'
+import { buildLocalBookDownloadName, parseSourceImportJson } from '../utils/format'
 
 export * from './types'
 
@@ -366,8 +369,22 @@ export const api = {
   listBookChapters: (bookId: number) => request<ChapterMetaDto[]>(`/books/${bookId}/chapters`),
 
   /** Optional contract: GET /api/books/{id}/chapters/{idx} */
-  getBookChapter: (bookId: number, idx: number) =>
-    request<ChapterContentDto>(`/books/${bookId}/chapters/${idx}`),
+  getBookChapter: (bookId: number, idx: number, options?: { fallback?: boolean }) => {
+    const query = options?.fallback === false ? '?fallback=false' : ''
+    return request<ChapterContentDto>(`/books/${bookId}/chapters/${idx}${query}`)
+  },
+
+  /** Optional contract: POST /api/books/{id}/archive */
+  archiveBook: (bookId: number, payload: ArchiveBookPayload) => {
+    const body: ArchiveBookPayload = { format: payload.format }
+    if (typeof payload.maxChapters === 'number' && Number.isFinite(payload.maxChapters)) {
+      body.maxChapters = Math.min(1000, Math.max(1, Math.trunc(payload.maxChapters)))
+    }
+    return request<ArchiveBookResponse>(`/books/${bookId}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
 
   // ---------- Bookshelf ----------
   listBookshelf: () => request<BookshelfItemDto[]>('/bookshelf'),
@@ -499,6 +516,42 @@ export const api = {
     })
     if (!res.ok) throw await parseErrorResponse(res)
     return await res.blob()
+  },
+
+  /** Fetches a local book file with Bearer auth and triggers a safe Blob download. */
+  downloadLocalBookBlob: async (
+    bookId: number,
+    options?: { title?: string; type?: BookType; signal?: AbortSignal },
+  ): Promise<string> => {
+    const res = await fetch(`${API_BASE}/local-books/${bookId}/file`, {
+      headers: buildAuthHeaders(),
+      signal: options?.signal,
+    })
+    if (!res.ok) throw await parseErrorResponse(res)
+    const blob = await res.blob()
+    const contentType = res.headers.get('Content-Type')?.toLowerCase() ?? ''
+    const contentDisposition = res.headers.get('Content-Disposition')?.toLowerCase() ?? ''
+    const inferredType: 'LOCAL_EPUB' | 'LOCAL_TXT' =
+      options?.type === 'LOCAL_EPUB'
+        ? 'LOCAL_EPUB'
+        : options?.type === 'LOCAL_TXT'
+          ? 'LOCAL_TXT'
+          : contentType.includes('epub') || contentDisposition.includes('.epub')
+            ? 'LOCAL_EPUB'
+            : 'LOCAL_TXT'
+    const filename = buildLocalBookDownloadName(options?.title || `book-${bookId}`, inferredType)
+    if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+      const objectUrl = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = objectUrl
+      link.download = filename
+      link.rel = 'noopener'
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+    }
+    return filename
   },
 
   /** Optional contract: GET /api/local-books/{id}/cover */

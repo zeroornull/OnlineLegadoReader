@@ -1,3 +1,5 @@
+import { sanitizeExportFilename } from './exportAnnotations.ts'
+
 export function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   if (bytes < 1024) return `${bytes} B`
@@ -392,4 +394,58 @@ export function formatNextSyncLabel(
   if (remainingHours < 24) return `约 ${Math.max(1, remainingHours)} 小时后`
   const remainingDays = Math.round(remainingMs / 86_400_000)
   return `约 ${Math.max(1, remainingDays)} 天后`
+}
+
+export interface FallbackBadgeInput {
+  fallbackUsed?: boolean
+  fallbackSourceName?: string | null
+  fallbackReason?: string | null
+  originalSourceName?: string | null
+}
+
+/**
+ * Formats a concise pill label when a chapter was served via silent fallback.
+ * Returns null when fallback was not used.
+ */
+export function formatFallbackBadge(chapter: FallbackBadgeInput | null | undefined): string | null {
+  if (!chapter || !chapter.fallbackUsed) return null
+  const source = (chapter.fallbackSourceName ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  if (source) return `已自动补章 · 来自 ${source}`
+  return '已自动补章'
+}
+
+export interface ArchiveSummaryInput {
+  archivedChapters: number
+  skippedChapters: number
+  failedChapters: number
+  fallbackChapters: number
+}
+
+function nonNegInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0
+}
+
+/**
+ * Formats a concise Chinese summary line for a completed online-book archive job.
+ */
+export function formatArchiveSummary(res: ArchiveSummaryInput): string {
+  const archived = nonNegInt(res.archivedChapters)
+  const fallback = nonNegInt(res.fallbackChapters)
+  const skipped = nonNegInt(res.skippedChapters)
+  const failed = nonNegInt(res.failedChapters)
+  return `已归档 ${archived} 章 · 补章 ${fallback} · 跳过 ${skipped} · 失败 ${failed}`
+}
+
+/**
+ * Builds a sanitized .epub or .txt filename for downloading a local book blob.
+ */
+export function buildLocalBookDownloadName(
+  title: string,
+  type: 'LOCAL_EPUB' | 'LOCAL_TXT' | 'EPUB' | 'TXT',
+): string {
+  const ext: 'epub' | 'txt' = type === 'LOCAL_EPUB' || type === 'EPUB' ? 'epub' : 'txt'
+  const raw = (title ?? '').trim()
+  const suffixRe = new RegExp(`\\.${ext}$`, 'i')
+  const base = raw.replace(suffixRe, '')
+  return sanitizeExportFilename(base, ext, 'book')
 }

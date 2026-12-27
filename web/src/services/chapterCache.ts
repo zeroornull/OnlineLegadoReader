@@ -1,6 +1,13 @@
 import { splitParagraphs } from '../utils/format.ts'
 
-export interface CachedChapterEntry {
+export interface ChapterFallbackMeta {
+  fallbackUsed?: boolean
+  fallbackSourceName?: string | null
+  fallbackReason?: string | null
+  originalSourceName?: string | null
+}
+
+export interface CachedChapterEntry extends ChapterFallbackMeta {
   cacheKey: string
   bookKey: string
   chapterIdx: number
@@ -162,6 +169,7 @@ class ChapterCacheService {
     chapterIdx: number,
     title: string,
     contentOrParagraphs: string | string[],
+    fallbackMeta?: ChapterFallbackMeta,
   ): Promise<CachedChapterEntry> {
     const scopedBookKey = buildScopedBookKey(userId, bookKey)
     const paragraphs = Array.isArray(contentOrParagraphs)
@@ -175,6 +183,14 @@ class ChapterCacheService {
       paragraphs,
       updatedAt: Date.now(),
       byteEstimate: estimateChapterBytes(title, paragraphs),
+      ...(fallbackMeta?.fallbackUsed
+        ? {
+            fallbackUsed: true,
+            fallbackSourceName: fallbackMeta.fallbackSourceName ?? null,
+            fallbackReason: fallbackMeta.fallbackReason ?? null,
+            originalSourceName: fallbackMeta.originalSourceName ?? null,
+          }
+        : {}),
     }
 
     if (this.useMemoryFallback) {
@@ -298,7 +314,9 @@ class ChapterCacheService {
     bookKey: string,
     currentIdx: number,
     totalChapters: number,
-    fetcher: (idx: number) => Promise<{ title: string; content: string; paragraphs?: string[] } | null>,
+    fetcher: (idx: number) => Promise<(
+      { title: string; content: string; paragraphs?: string[] } & ChapterFallbackMeta
+    ) | null>,
     offsets: readonly number[] = [1, 2],
   ): void {
     const gen = this.generation
@@ -320,7 +338,12 @@ class ChapterCacheService {
           const body = fetched.paragraphs && fetched.paragraphs.length > 0
             ? fetched.paragraphs
             : fetched.content
-          await this.put(userId, bookKey, targetIdx, fetched.title, body)
+          await this.put(userId, bookKey, targetIdx, fetched.title, body, {
+            fallbackUsed: fetched.fallbackUsed,
+            fallbackSourceName: fetched.fallbackSourceName,
+            fallbackReason: fetched.fallbackReason,
+            originalSourceName: fetched.originalSourceName,
+          })
         } catch {
           // Prefetch is best-effort for weak networks
         } finally {

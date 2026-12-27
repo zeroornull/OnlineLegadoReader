@@ -1225,7 +1225,19 @@ button:disabled {
   overflow: hidden;
   padding: calc(20px + var(--safe-top)) calc(16px + var(--safe-right)) calc(34px + var(--safe-bottom)) calc(16px + var(--safe-left));
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.reader-paged-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
   justify-content: center;
+  overflow: hidden;
 }
 
 .reader-paged-columns {
@@ -2311,4 +2323,170 @@ button:disabled {
 .sub-edit-field-sm {
   width: 185px;
   max-width: 100%;
+}
+
+/* ---------- Phase 5: Silent Fallback & Offline Archive ---------- */
+.reader-fallback-wrap {
+  margin: -0.65em 0 1.15em;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
+}
+
+.reader-fallback-paged {
+  margin: 0;
+  width: 100%;
+  max-width: var(--r-page-width, 760px);
+  z-index: 15;
+  flex-shrink: 0;
+}
+
+.reader-fallback-badge {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 500;
+  line-height: 1.4;
+  background: color-mix(in srgb, var(--r-accent) 12%, transparent);
+  color: var(--r-accent);
+  border: 1px solid color-mix(in srgb, var(--r-accent) 28%, transparent);
+}
+
+.reader-fallback-badge:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--r-accent) 20%, transparent);
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0 2px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  cursor: pointer;
+}
+
+.switch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.switch-hint {
+  font-size: 0.76rem;
+  line-height: 1.4;
+  opacity: 0.72;
+}
+
+.switch-control {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.switch-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch-track {
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.45);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  transition: background-color 0.18s ease;
+}
+
+.switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+  transition: transform 0.18s ease;
+}
+
+.switch-input:checked + .switch-track {
+  background: var(--primary);
+}
+
+.switch-input:checked + .switch-track .switch-thumb {
+  transform: translateX(18px);
+}
+
+.switch-input:focus-visible + .switch-track {
+  outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.archive-format-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 480px) {
+  .archive-format-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.archive-format-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1.5px solid var(--border);
+  text-align: left;
+}
+
+.archive-format-card:hover:not(:disabled) {
+  background: var(--surface-alt);
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+}
+
+.archive-format-card.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.archive-format-title {
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.archive-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.shelf-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 2px;
 }
