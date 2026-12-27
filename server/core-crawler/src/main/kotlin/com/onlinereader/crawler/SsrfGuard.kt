@@ -6,6 +6,9 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
 
 class SsrfBlockedException(message: String) : SecurityException(message)
 
@@ -20,6 +23,43 @@ class SsrfBlockedException(message: String) : SecurityException(message)
  */
 object SsrfGuard {
     private val allowedSchemes = setOf("http", "https")
+    private const val MAX_UNWRAP_DEPTH = 32
+    private const val MAX_UNWRAP_VISITED = 64
+
+    /**
+     * Walks [throwable]'s cause and suppressed chains (depth-bounded and cycle-safe)
+     * to extract an underlying [SsrfBlockedException] wrapped by libraries such as OkHttp
+     * (e.g. `IOException("canceled due to ...SsrfBlockedException: ...")`).
+     */
+    fun unwrapSsrfException(throwable: Throwable?): SsrfBlockedException? {
+        if (throwable == null) return null
+        if (throwable is SsrfBlockedException) return throwable
+
+        val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+        val queue = ArrayDeque<Pair<Throwable, Int>>()
+        visited.add(throwable)
+        queue.addLast(throwable to 0)
+
+        while (queue.isNotEmpty() && visited.size <= MAX_UNWRAP_VISITED) {
+            val (current, depth) = queue.removeFirst()
+            if (current is SsrfBlockedException) return current
+            if (depth >= MAX_UNWRAP_DEPTH) continue
+
+            val nextDepth = depth + 1
+            current.cause?.let { cause ->
+                if (visited.size < MAX_UNWRAP_VISITED && visited.add(cause)) {
+                    queue.addLast(cause to nextDepth)
+                }
+            }
+            for (suppressed in current.suppressed) {
+                if (visited.size >= MAX_UNWRAP_VISITED) break
+                if (visited.add(suppressed)) {
+                    queue.addLast(suppressed to nextDepth)
+                }
+            }
+        }
+        return null
+    }
 
     fun validateUrlSyntax(rawUrl: String): URI {
         val trimmed = rawUrl.trim()
@@ -53,8 +93,17 @@ object SsrfGuard {
      * [allowPrivateHosts] is true, canonicalizes via OkHttp [okhttp3.HttpUrl] and
      * immediately rejects non-public IP literals (including hex/octal/short IPv4
      * and bracketed/scoped IPv6) before any connection or interceptor runs.
+     *
+     * When [allowBenchmarkFakeIp] is true, ONLY the RFC 2544 (`198.18.0.0/15`) and
+     * RFC 5180 (`2001:2::/48`) benchmark/Fake-IP ranges are additionally permitted;
+     * all real private, loopback, link-local, CGNAT, ULA, metadata, and IPv4-mapped
+     * non-public ranges remain blocked.
      */
-    fun validateUrl(rawUrl: String, allowPrivateHosts: Boolean = false): URI {
+    fun validateUrl(
+        rawUrl: String,
+        allowPrivateHosts: Boolean = false,
+        allowBenchmarkFakeIp: Boolean = false,
+    ): URI {
         val uri = validateUrlSyntax(rawUrl)
         val okUrl = uri.toString().toHttpUrlOrNull()
             ?: throw SsrfBlockedException("Malformed URL: $rawUrl")
@@ -62,20 +111,20 @@ object SsrfGuard {
             throw SsrfBlockedException("URL userinfo is not allowed: $rawUrl")
         }
         if (!allowPrivateHosts) {
-            validateHostIfIpLiteral(okUrl.host)
-            validateHostIfIpLiteral(uri.host)
+            validateHostIfIpLiteral(okUrl.host, allowBenchmarkFakeIp)
+            validateHostIfIpLiteral(uri.host, allowBenchmarkFakeIp)
         }
         return uri
     }
 
-    private fun validateHostIfIpLiteral(rawHost: String) {
+    private fun validateHostIfIpLiteral(rawHost: String, allowBenchmarkFakeIp: Boolean) {
         val unbracketed = rawHost.removePrefix("[").removeSuffix("]").trimEnd('.')
         if (unbracketed.isEmpty()) return
         val zoneIdx = unbracketed.indexOf('%')
         val candidate = if (zoneIdx >= 0) unbracketed.substring(0, zoneIdx) else unbracketed
         val ipv4Bytes = parsePosixIpv4OrNull(candidate)
         if (ipv4Bytes != null) {
-            if (!isPublicRawAddress(ipv4Bytes)) {
+            if (!isPublicRawAddress(ipv4Bytes, allowBenchmarkFakeIp)) {
                 throw SsrfBlockedException("Blocked non-public IPv4 literal host $rawHost")
             }
             return
@@ -88,7 +137,7 @@ object SsrfGuard {
         if (zoneIdx >= 0) {
             throw SsrfBlockedException("Blocked scoped IPv6 literal host: $rawHost")
         }
-        if (!isPublicAddress(literal)) {
+        if (!isPublicAddress(literal, allowBenchmarkFakeIp)) {
             throw SsrfBlockedException("Blocked non-public literal host $rawHost")
         }
     }
@@ -145,7 +194,7 @@ object SsrfGuard {
         )
     }
 
-    fun isPublicAddress(address: InetAddress): Boolean {
+    fun isPublicAddress(address: InetAddress, allowBenchmarkFakeIp: Boolean = false): Boolean {
         if (address.isAnyLocalAddress ||
             address.isLoopbackAddress ||
             address.isLinkLocalAddress ||
@@ -157,8 +206,8 @@ object SsrfGuard {
 
         val raw = address.address
         return when (address) {
-            is Inet4Address -> isPublicIpv4(raw)
-            is Inet6Address -> isPublicIpv6(raw)
+            is Inet4Address -> isPublicIpv4(raw, allowBenchmarkFakeIp)
+            is Inet6Address -> isPublicIpv6(raw, allowBenchmarkFakeIp)
             else -> false
         }
     }
@@ -167,24 +216,28 @@ object SsrfGuard {
      * Validates a raw IPv4 (4-byte) or IPv6 (16-byte) address directly, avoiding JVM
      * canonicalization nuances when inspecting raw IPv4-mapped IPv6 byte arrays.
      */
-    fun isPublicRawAddress(rawBytes: ByteArray): Boolean = when (rawBytes.size) {
-        4 -> isPublicIpv4(rawBytes)
-        16 -> isPublicIpv6(rawBytes)
+    fun isPublicRawAddress(rawBytes: ByteArray, allowBenchmarkFakeIp: Boolean = false): Boolean = when (rawBytes.size) {
+        4 -> isPublicIpv4(rawBytes, allowBenchmarkFakeIp)
+        16 -> isPublicIpv6(rawBytes, allowBenchmarkFakeIp)
         else -> false
     }
 
-    fun validateAddresses(host: String, addresses: List<InetAddress>) {
+    fun validateAddresses(
+        host: String,
+        addresses: List<InetAddress>,
+        allowBenchmarkFakeIp: Boolean = false,
+    ) {
         if (addresses.isEmpty()) {
             throw SsrfBlockedException("DNS returned no addresses for host: $host")
         }
         for (addr in addresses) {
-            if (!isPublicAddress(addr)) {
+            if (!isPublicAddress(addr, allowBenchmarkFakeIp)) {
                 throw SsrfBlockedException("Blocked non-public address ${addr.hostAddress} for host $host")
             }
         }
     }
 
-    private fun isPublicIpv4(bytes: ByteArray): Boolean {
+    private fun isPublicIpv4(bytes: ByteArray, allowBenchmarkFakeIp: Boolean = false): Boolean {
         if (bytes.size != 4) return false
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
@@ -201,7 +254,7 @@ object SsrfGuard {
             b0 == 192 && b1 == 0 && b2 == 2 -> false           // 192.0.2.0/24 TEST-NET-1
             b0 == 192 && b1 == 88 && b2 == 99 -> false         // 192.88.99.0/24 deprecated 6to4 relay
             b0 == 192 && b1 == 168 -> false                    // 192.168.0.0/16 RFC1918
-            b0 == 198 && b1 in 18..19 -> false                 // 198.18.0.0/15 benchmark
+            b0 == 198 && b1 in 18..19 -> allowBenchmarkFakeIp  // 198.18.0.0/15 RFC 2544 benchmark / Fake-IP
             b0 == 198 && b1 == 51 && b2 == 100 -> false        // 198.51.100.0/24 TEST-NET-2
             b0 == 203 && b1 == 0 && b2 == 113 -> false         // 203.0.113.0/24 TEST-NET-3
             b0 >= 224 -> false                                 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + broadcast
@@ -209,7 +262,7 @@ object SsrfGuard {
         }
     }
 
-    private fun isPublicIpv6(bytes: ByteArray): Boolean {
+    private fun isPublicIpv6(bytes: ByteArray, allowBenchmarkFakeIp: Boolean = false): Boolean {
         if (bytes.size != 16) return false
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
@@ -238,15 +291,17 @@ object SsrfGuard {
         if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return false
         // Teredo 2001:0000::/32 (can tunnel arbitrary IPv4)
         if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return false
-        // Benchmarking 2001:2::/48
-        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return false
+        // Benchmarking 2001:2::/48 (RFC 5180 / Fake-IP pool)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) {
+            return allowBenchmarkFakeIp
+        }
 
-        // IPv4-mapped IPv6 ::ffff:0:0/96
+        // IPv4-mapped IPv6 ::ffff:0:0/96 (keep embedded benchmark IPv4 blocked even with Fake-IP enabled)
         val isIpv4Mapped = (0 until 10).all { bytes[it].toInt() == 0 } &&
             (bytes[10].toInt() and 0xFF) == 0xFF &&
             (bytes[11].toInt() and 0xFF) == 0xFF
         if (isIpv4Mapped) {
-            return isPublicIpv4(bytes.copyOfRange(12, 16))
+            return isPublicIpv4(bytes.copyOfRange(12, 16), allowBenchmarkFakeIp = false)
         }
 
         // IPv4-translated ::ffff:0:0:0/96
@@ -256,18 +311,18 @@ object SsrfGuard {
             bytes[10].toInt() == 0 &&
             bytes[11].toInt() == 0
         if (isIpv4Translated) {
-            return isPublicIpv4(bytes.copyOfRange(12, 16))
+            return isPublicIpv4(bytes.copyOfRange(12, 16), allowBenchmarkFakeIp = false)
         }
 
         // IPv4-compatible IPv6 ::/96
         val isIpv4Compat = (0 until 12).all { bytes[it].toInt() == 0 }
         if (isIpv4Compat) {
-            return isPublicIpv4(bytes.copyOfRange(12, 16))
+            return isPublicIpv4(bytes.copyOfRange(12, 16), allowBenchmarkFakeIp = false)
         }
 
         // NAT64 Well-Known Prefix 64:ff9b::/96 -> embeds IPv4 in bytes 12..15
         if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && (4 until 12).all { bytes[it].toInt() == 0 }) {
-            return isPublicIpv4(bytes.copyOfRange(12, 16))
+            return isPublicIpv4(bytes.copyOfRange(12, 16), allowBenchmarkFakeIp = false)
         }
 
         // NAT64 Local-Use Prefix 64:ff9b:1::/48
@@ -277,7 +332,7 @@ object SsrfGuard {
 
         // 6to4 2002::/16 embeds IPv4 in bytes 2..5
         if (b0 == 0x20 && b1 == 0x02) {
-            return isPublicIpv4(bytes.copyOfRange(2, 6))
+            return isPublicIpv4(bytes.copyOfRange(2, 6), allowBenchmarkFakeIp = false)
         }
 
         return true
@@ -287,14 +342,22 @@ object SsrfGuard {
 class SafeDns(
     private val delegate: Dns = Dns.SYSTEM,
     val allowPrivateHosts: Boolean = false,
+    val allowBenchmarkFakeIp: Boolean = false,
+    bypassHosts: Set<String> = emptySet(),
 ) : Dns {
+    private val normalizedBypassHosts: Set<String> = bypassHosts
+        .map { it.trim().trimEnd('.').lowercase() }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
     override fun lookup(hostname: String): List<InetAddress> {
         val resolved = delegate.lookup(hostname)
         if (resolved.isEmpty()) {
             throw SsrfBlockedException("DNS returned no addresses for host: $hostname")
         }
-        if (!allowPrivateHosts) {
-            SsrfGuard.validateAddresses(hostname, resolved)
+        val normalized = hostname.trim().trimEnd('.').lowercase()
+        if (!allowPrivateHosts && normalized !in normalizedBypassHosts) {
+            SsrfGuard.validateAddresses(hostname, resolved, allowBenchmarkFakeIp = allowBenchmarkFakeIp)
         }
         return resolved
     }

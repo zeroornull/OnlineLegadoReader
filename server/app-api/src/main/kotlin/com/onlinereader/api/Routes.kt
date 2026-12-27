@@ -346,6 +346,7 @@ fun Route.registerApiRoutes(services: AppServices) {
             } catch (se: SsrfBlockedException) {
                 throw se
             } catch (e: Exception) {
+                SsrfGuard.unwrapSsrfException(e)?.let { throw it }
                 val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
                 services.sourceHealthTracker.recordFailure(sourceIdLong.toString(), latency)
                 persistSourceHealth(sourceIdLong)
@@ -402,6 +403,7 @@ fun Route.registerApiRoutes(services: AppServices) {
         } catch (se: SsrfBlockedException) {
             throw se
         } catch (e: Exception) {
+            SsrfGuard.unwrapSsrfException(e)?.let { throw it }
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
             services.sourceHealthTracker.recordFailure(sourceIdLong.toString(), latency)
             persistSourceHealth(sourceIdLong)
@@ -1616,6 +1618,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                             } catch (se: SsrfBlockedException) {
                                 throw se
                             } catch (e: Exception) {
+                                SsrfGuard.unwrapSsrfException(e)?.let { throw it }
                                 val hideDetail = ctx.cacheScope == CacheScope.PUBLIC && !principal.isAdmin
                                 throw AuthException(502, sanitizeUpstreamError(e, hideDetail, "Failed to fetch chapter"))
                             }

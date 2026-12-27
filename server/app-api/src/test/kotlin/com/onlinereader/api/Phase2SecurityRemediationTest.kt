@@ -1,6 +1,7 @@
 package com.onlinereader.api
 
 import com.onlinereader.crawler.ResponseBodyTooLargeException
+import com.onlinereader.crawler.SsrfBlockedException
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.BooksTable
 import com.onlinereader.db.BookshelfItemsTable
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -1088,6 +1090,129 @@ class Phase2SecurityRemediationTest {
             assertEquals(2, defaultCfg.webviewMaxConcurrentTabs)
             AppServices(defaultCfg).use { services ->
                 assertNotNull(services.webViewFetcher)
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Item 60 AppConfig parses opt-in Fake-IP and proxy settings and keeps allowPrivateHosts false`() {
+        val tempDir = Files.createTempDirectory("or-item60-cfg")
+        try {
+            val baseEnv = mapOf(
+                "DATA_DIR" to tempDir.toString(),
+                "AUTH_SECRET" to authSecret,
+                "ALLOW_PRIVATE_HOSTS" to "true",
+            )
+            val defaults = AppConfig.fromEnv(baseEnv)
+            assertFalse(defaults.ssrfAllowFakeIp)
+            assertNull(defaults.outboundProxyUrl)
+            assertFalse(defaults.allowPrivateHosts)
+
+            val configured = AppConfig.fromEnv(
+                baseEnv + mapOf(
+                    "SSRF_ALLOW_FAKE_IP" to "true",
+                    "OUTBOUND_PROXY_URL" to "http://127.0.0.1:7890",
+                ),
+            )
+            assertTrue(configured.ssrfAllowFakeIp)
+            assertEquals("http://127.0.0.1:7890", configured.outboundProxyUrl)
+            assertFalse(configured.allowPrivateHosts)
+
+            val blankProxy = AppConfig.fromEnv(baseEnv + ("OUTBOUND_PROXY_URL" to "   "))
+            assertNull(blankProxy.outboundProxyUrl)
+
+            for (badProxy in listOf("https://127.0.0.1:7890", "http://127.0.0.1", "socks5://127.0.0.1:1080")) {
+                assertFailsWith<IllegalArgumentException>("Expected rejection for OUTBOUND_PROXY_URL=$badProxy") {
+                    AppConfig.fromEnv(baseEnv + ("OUTBOUND_PROXY_URL" to badProxy))
+                }
+            }
+
+            AppServices(configured).use { services ->
+                assertTrue(services.httpClient.allowBenchmarkFakeIp)
+                assertEquals("http://127.0.0.1:7890", services.httpClient.outboundProxyUrl)
+                assertFalse(services.httpClient.allowPrivateHosts)
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `Item 60 unwraps OkHttp-wrapped SsrfBlockedException to clean 403 on subscription sync`() {
+        val tempDir = Files.createTempDirectory("or-item60-unwrap")
+        val ssrfMessage = "Blocked non-public address 2001:2::208 for host legado.aoaostar.com"
+        val wrappedFetcher = HttpFetcher {
+            val cause = SsrfBlockedException(ssrfMessage)
+            throw IOException("canceled due to $cause").apply { initCause(cause) }
+        }
+        try {
+            val config = testConfig(tempDir)
+            val services = AppServices(config = config, httpFetcherOverride = wrappedFetcher)
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+
+                val admin = json.decodeFromString<AuthResponse>(
+                    client.post("/api/auth/register") {
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"username":"i60admin","password":"Password123!"}""")
+                    }.bodyAsText(),
+                )
+                val invite = json.decodeFromString<InviteCodeDto>(
+                    client.post("/api/admin/invites") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"maxUses":1,"ttlHours":24}""")
+                    }.bodyAsText(),
+                )
+                val user = json.decodeFromString<AuthResponse>(
+                    client.post("/api/auth/register") {
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"username":"i60user","password":"Password123!","inviteCode":"${invite.code}"}""")
+                    }.bodyAsText(),
+                )
+
+                val privSub = json.decodeFromString<SubscriptionDto>(
+                    client.post("/api/subscriptions") {
+                        header(HttpHeaders.Authorization, "Bearer ${user.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(CreateSubscriptionRequest("PRIVATE", "FakeIP", "https://legado.aoaostar.com/sub.json")))
+                    }.also { assertEquals(HttpStatusCode.Created, it.status) }.bodyAsText(),
+                )
+                val syncResp = client.post("/api/subscriptions/${privSub.id}/sync") {
+                    header(HttpHeaders.Authorization, "Bearer ${user.token}")
+                }
+                assertEquals(HttpStatusCode.Forbidden, syncResp.status)
+                val errBody = json.decodeFromString<ErrorResponse>(syncResp.bodyAsText())
+                assertEquals(ssrfMessage, errBody.error)
+                assertFalse(errBody.error.contains("canceled due to"))
+                assertFalse(errBody.error.contains("SsrfBlockedException"))
+
+                val userSubs = json.decodeFromString<List<SubscriptionDto>>(
+                    client.get("/api/subscriptions") { header(HttpHeaders.Authorization, "Bearer ${user.token}") }.bodyAsText(),
+                )
+                val updatedSub = userSubs.single { it.id == privSub.id }
+                assertEquals("BLOCKED", updatedSub.lastStatus)
+                assertEquals(ssrfMessage, updatedSub.lastError)
+
+                // PUBLIC subscription keeps lastError masked for non-admins.
+                val pubSub = json.decodeFromString<SubscriptionDto>(
+                    client.post("/api/subscriptions") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(CreateSubscriptionRequest("PUBLIC", "Global", "https://legado.aoaostar.com/pub.json")))
+                    }.also { assertEquals(HttpStatusCode.Created, it.status) }.bodyAsText(),
+                )
+                val pubSync = client.post("/api/subscriptions/${pubSub.id}/sync") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                }
+                assertEquals(HttpStatusCode.Forbidden, pubSync.status)
+                val pubForUser = json.decodeFromString<List<SubscriptionDto>>(
+                    client.get("/api/subscriptions") { header(HttpHeaders.Authorization, "Bearer ${user.token}") }.bodyAsText(),
+                ).single { it.id == pubSub.id }
+                assertEquals("BLOCKED", pubForUser.lastStatus)
+                assertEquals("Sync failed", pubForUser.lastError)
             }
         } finally {
             tempDir.toFile().deleteRecursively()

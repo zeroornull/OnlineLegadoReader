@@ -67,7 +67,11 @@ class CrawlerHttpFetcher(
             null
         }
 
-        val validatedUri = SsrfGuard.validateUrl(request.url, allowPrivateHosts = httpClient.allowPrivateHosts)
+        val validatedUri = SsrfGuard.validateUrl(
+            request.url,
+            allowPrivateHosts = httpClient.allowPrivateHosts,
+            allowBenchmarkFakeIp = httpClient.allowBenchmarkFakeIp,
+        )
         val host = validatedUri.host?.lowercase()
             ?: throw SsrfBlockedException("Missing host in URL: ${request.url}")
 
@@ -106,6 +110,7 @@ class CrawlerHttpFetcher(
                     } catch (hce: HostCircuitOpenException) {
                         throw hce
                     } catch (e: Exception) {
+                        SsrfGuard.unwrapSsrfException(e)?.let { throw it }
                         rateLimiter.recordFailure(host)
                         throw e
                     }

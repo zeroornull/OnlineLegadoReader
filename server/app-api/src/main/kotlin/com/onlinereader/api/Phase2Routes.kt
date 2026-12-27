@@ -186,6 +186,7 @@ internal fun Route.registerPhase2Routes(
 
             val baseUrl = sourceRow[BookSourcesTable.sourceUrl]
             val allowPrivateHosts = services.httpClient.allowPrivateHosts
+            val allowBenchmarkFakeIp = services.httpClient.allowBenchmarkFakeIp
             val trace = withSearchSlot(services, principal.userId, call) {
                 when (stage) {
                     "FULL" -> {
@@ -227,6 +228,7 @@ internal fun Route.registerPhase2Routes(
                             page = page,
                             stage = stage,
                             allowPrivateHosts = allowPrivateHosts,
+                            allowBenchmarkFakeIp = allowBenchmarkFakeIp,
                             allowedExploreTemplates = allowedExploreTemplates,
                         )
                         runInterruptible(Dispatchers.IO) {
@@ -244,6 +246,7 @@ internal fun Route.registerPhase2Routes(
                             page = page,
                             stage = stage,
                             allowPrivateHosts = allowPrivateHosts,
+                            allowBenchmarkFakeIp = allowBenchmarkFakeIp,
                         )
                         runInterruptible(Dispatchers.IO) {
                             val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
@@ -260,6 +263,7 @@ internal fun Route.registerPhase2Routes(
                             page = page,
                             stage = stage,
                             allowPrivateHosts = allowPrivateHosts,
+                            allowBenchmarkFakeIp = allowBenchmarkFakeIp,
                         )
                         runInterruptible(Dispatchers.IO) {
                             val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
@@ -276,6 +280,7 @@ internal fun Route.registerPhase2Routes(
                             page = page,
                             stage = stage,
                             allowPrivateHosts = allowPrivateHosts,
+                            allowBenchmarkFakeIp = allowBenchmarkFakeIp,
                         )
                         runInterruptible(Dispatchers.IO) {
                             val userCtx = services.newUserSourceContext(principal.userId, sourceId, baseUrl)
@@ -374,7 +379,11 @@ internal fun Route.registerPhase2Routes(
             val sourceBaseUrl = sourceRow[BookSourcesTable.sourceUrl]
             val parsedTemplate = UrlTemplateBuilder.parse(rawUrl)
             val candidateUrl = resolvePlainUrl(parsedTemplate.urlTemplate, sourceBaseUrl, page)
-            SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = services.httpClient.allowPrivateHosts)
+            SsrfGuard.validateUrl(
+                candidateUrl,
+                allowPrivateHosts = services.httpClient.allowPrivateHosts,
+                allowBenchmarkFakeIp = services.httpClient.allowBenchmarkFakeIp,
+            )
 
             val results = withSearchSlot(services, principal.userId, call) {
                 val started = System.currentTimeMillis()
@@ -392,6 +401,7 @@ internal fun Route.registerPhase2Routes(
                 } catch (se: SsrfBlockedException) {
                     throw se
                 } catch (e: Exception) {
+                    SsrfGuard.unwrapSsrfException(e)?.let { throw it }
                     val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
                     services.sourceHealthTracker.recordFailure(sourceId.toString(), latency)
                     persistSourceHealth(sourceId)
@@ -586,7 +596,11 @@ internal fun Route.registerPhase2Routes(
                 throw AuthException(400, "subscriptionUrl must be 1..1024 characters")
             }
             validateSourceUrlSyntax(cleanUrl)
-            SsrfGuard.validateUrl(cleanUrl, allowPrivateHosts = services.httpClient.allowPrivateHosts)
+            SsrfGuard.validateUrl(
+                cleanUrl,
+                allowPrivateHosts = services.httpClient.allowPrivateHosts,
+                allowBenchmarkFakeIp = services.httpClient.allowBenchmarkFakeIp,
+            )
 
             val interval = req.syncIntervalMinutes.coerceIn(15, 10_080)
             val ownerId = if (scope == "PUBLIC") null else principal.userId
@@ -645,7 +659,11 @@ internal fun Route.registerPhase2Routes(
                     throw AuthException(400, "subscriptionUrl must be 1..1024 characters")
                 }
                 validateSourceUrlSyntax(trimmed)
-                SsrfGuard.validateUrl(trimmed, allowPrivateHosts = services.httpClient.allowPrivateHosts)
+                SsrfGuard.validateUrl(
+                    trimmed,
+                    allowPrivateHosts = services.httpClient.allowPrivateHosts,
+                    allowBenchmarkFakeIp = services.httpClient.allowBenchmarkFakeIp,
+                )
                 trimmed
             }
             val nextInterval = req.syncIntervalMinutes?.coerceIn(15, 10_080)
@@ -724,11 +742,12 @@ internal fun Route.registerPhase2Routes(
                             services.httpFetcher.fetch(HttpRequestSpec(url = subUrl, method = "GET"))
                         }
                     } catch (se: SsrfBlockedException) {
+                        val cleanMsg = formatSsrfErrorMessage(se)
                         dbQuery(db) {
                             SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
                                 it[lastSyncedAt] = now
                                 it[lastStatus] = "BLOCKED"
-                                it[lastError] = "Target URL blocked by SSRF guard"
+                                it[lastError] = if (hidePersistedDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
                                 it[updatedAt] = now
                             }
                         }
@@ -745,6 +764,19 @@ internal fun Route.registerPhase2Routes(
                         }
                         throw AuthException(400, errMsg)
                     } catch (e: Exception) {
+                        val ssrf = SsrfGuard.unwrapSsrfException(e)
+                        if (ssrf != null) {
+                            val cleanMsg = formatSsrfErrorMessage(ssrf)
+                            dbQuery(db) {
+                                SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
+                                    it[lastSyncedAt] = now
+                                    it[lastStatus] = "BLOCKED"
+                                    it[lastError] = if (hidePersistedDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
+                                    it[updatedAt] = now
+                                }
+                            }
+                            throw ssrf
+                        }
                         val storedErr = sanitizeUpstreamError(e, hideDetail = hidePersistedDetail, fallback = "Failed to fetch subscription")
                         val clientErr = sanitizeUpstreamError(e, hideDetail = (hidePersistedDetail && !principal.isAdmin), fallback = "Failed to fetch subscription")
                         dbQuery(db) {
@@ -1818,6 +1850,7 @@ private fun validateDebugUrlStrict(
     page: Int,
     stage: String,
     allowPrivateHosts: Boolean,
+    allowBenchmarkFakeIp: Boolean = false,
     allowedExploreTemplates: Set<String> = emptySet(),
 ) {
     val trimmed = rawUrl.trim()
@@ -1830,7 +1863,11 @@ private fun validateDebugUrlStrict(
     if (stage == "EXPLORE" && trimmed in allowedExploreTemplates) {
         val parsed = UrlTemplateBuilder.parse(trimmed)
         val candidateUrl = resolvePlainUrl(parsed.urlTemplate, sourceBaseUrl, page)
-        SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = allowPrivateHosts)
+        SsrfGuard.validateUrl(
+            candidateUrl,
+            allowPrivateHosts = allowPrivateHosts,
+            allowBenchmarkFakeIp = allowBenchmarkFakeIp,
+        )
         return
     }
     if (trimmed.contains("@js:", ignoreCase = true) || trimmed.contains("<js>", ignoreCase = true)) {
@@ -1846,7 +1883,11 @@ private fun validateDebugUrlStrict(
         }
     }
     val candidateUrl = resolvePlainUrl(trimmed, sourceBaseUrl, page)
-    SsrfGuard.validateUrl(candidateUrl, allowPrivateHosts = allowPrivateHosts)
+    SsrfGuard.validateUrl(
+        candidateUrl,
+        allowPrivateHosts = allowPrivateHosts,
+        allowBenchmarkFakeIp = allowBenchmarkFakeIp,
+    )
 }
 
 private fun sha256Hex(text: String): String =

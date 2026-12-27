@@ -7,12 +7,15 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.Dns
+import java.io.IOException
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class SsrfGuardTest {
@@ -173,6 +176,118 @@ class SsrfGuardTest {
 
         val emptyDns = SafeDns(delegate = Dns { emptyList() }, allowPrivateHosts = true)
         assertFailsWith<SsrfBlockedException> { emptyDns.lookup("missing.example") }
+    }
+
+    @Test
+    fun `allowBenchmarkFakeIp allows only RFC 2544 and RFC 5180 pools while keeping real non-public ranges blocked`() {
+        val fakeIps = listOf("198.18.0.1", "198.19.255.254", "2001:2::208")
+        for (ip in fakeIps) {
+            val addr = InetAddress.getByName(ip)
+            assertFalse(SsrfGuard.isPublicAddress(addr), "Default must block $ip")
+            assertFalse(SsrfGuard.isPublicRawAddress(addr.address), "Default raw check must block $ip")
+            assertFailsWith<SsrfBlockedException>("Default validateAddresses must block $ip") {
+                SsrfGuard.validateAddresses(ip, listOf(addr))
+            }
+
+            assertTrue(
+                SsrfGuard.isPublicAddress(addr, allowBenchmarkFakeIp = true),
+                "Expected $ip to be allowed with allowBenchmarkFakeIp=true",
+            )
+            assertTrue(
+                SsrfGuard.isPublicRawAddress(addr.address, allowBenchmarkFakeIp = true),
+                "Expected raw $ip to be allowed with allowBenchmarkFakeIp=true",
+            )
+            SsrfGuard.validateAddresses(ip, listOf(addr), allowBenchmarkFakeIp = true)
+        }
+
+        // URL literal validation respects allowBenchmarkFakeIp
+        assertFailsWith<SsrfBlockedException> {
+            SsrfGuard.validateUrl("http://198.18.0.1/", allowPrivateHosts = false, allowBenchmarkFakeIp = false)
+        }
+        assertFailsWith<SsrfBlockedException> {
+            SsrfGuard.validateUrl("http://[2001:2::208]/", allowPrivateHosts = false, allowBenchmarkFakeIp = false)
+        }
+        assertEquals(
+            "198.18.0.1",
+            SsrfGuard.validateUrl("http://198.18.0.1/", allowPrivateHosts = false, allowBenchmarkFakeIp = true).host,
+        )
+        assertEquals(
+            "[2001:2::208]",
+            SsrfGuard.validateUrl("http://[2001:2::208]/", allowPrivateHosts = false, allowBenchmarkFakeIp = true).host,
+        )
+
+        // 28.0.2.10 is outside all non-public/reserved ranges and passes by default.
+        val addr28 = InetAddress.getByName("28.0.2.10")
+        assertTrue(SsrfGuard.isPublicRawAddress(addr28.address))
+        assertTrue(SsrfGuard.isPublicAddress(addr28))
+
+        // Real non-public ranges and IPv4-mapped benchmark IPv6 MUST remain strictly blocked.
+        val stillBlocked = listOf(
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "fd00:ec2::254",
+            "::ffff:127.0.0.1",
+        )
+        for (ip in stillBlocked) {
+            val addr = InetAddress.getByName(ip)
+            assertFalse(
+                SsrfGuard.isPublicAddress(addr, allowBenchmarkFakeIp = true),
+                "Expected $ip to stay blocked with allowBenchmarkFakeIp=true",
+            )
+            assertFailsWith<SsrfBlockedException>("Expected validateAddresses to stay blocked for $ip") {
+                SsrfGuard.validateAddresses(ip, listOf(addr), allowBenchmarkFakeIp = true)
+            }
+        }
+        val mappedFakeIp = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(), 198.toByte(), 18, 0, 1,
+        )
+        assertFalse(SsrfGuard.isPublicRawAddress(mappedFakeIp, allowBenchmarkFakeIp = true))
+
+        // SafeDns bypassHosts only exempts the configured proxy host.
+        val loopbackDns = Dns { listOf(InetAddress.getByName("127.0.0.1")) }
+        val proxyAwareDns = SafeDns(
+            delegate = loopbackDns,
+            allowPrivateHosts = false,
+            allowBenchmarkFakeIp = false,
+            bypassHosts = setOf("mihomo.local"),
+        )
+        assertEquals(listOf(InetAddress.getByName("127.0.0.1")), proxyAwareDns.lookup("MIHOMO.LOCAL."))
+        assertFailsWith<SsrfBlockedException> { proxyAwareDns.lookup("evil.example") }
+    }
+
+    @Test
+    fun `unwrapSsrfException extracts nested and suppressed exceptions safely including cycles`() {
+        assertNull(SsrfGuard.unwrapSsrfException(null))
+        assertNull(SsrfGuard.unwrapSsrfException(IOException("plain network error")))
+
+        val direct = SsrfBlockedException("Blocked non-public address 2001:2::208 for host legado.aoaostar.com")
+        assertSame(direct, SsrfGuard.unwrapSsrfException(direct))
+
+        val okhttpWrapped = IOException("canceled due to $direct").apply { initCause(direct) }
+        val outer = IllegalStateException("outer", okhttpWrapped)
+        assertSame(direct, SsrfGuard.unwrapSsrfException(outer))
+
+        val suppressedHolder = IOException("suppressed wrapper").apply { addSuppressed(direct) }
+        assertSame(direct, SsrfGuard.unwrapSsrfException(suppressedHolder))
+
+        // Cyclic cause chain terminates cleanly and returns null when no SsrfBlockedException is present.
+        val cycleA = RuntimeException("cycle A")
+        val cycleB = RuntimeException("cycle B", cycleA)
+        cycleA.initCause(cycleB)
+        assertNull(SsrfGuard.unwrapSsrfException(cycleA))
+
+        // Deep chain exceeding max depth stops cleanly without stack overflow.
+        var tail: Throwable = IOException("root")
+        repeat(80) { i -> tail = RuntimeException("lvl-$i", tail) }
+        assertNull(SsrfGuard.unwrapSsrfException(tail))
     }
 
     @Test

@@ -249,6 +249,8 @@ class AppServices(
     private val ownsHttpClient: Boolean = httpClientOverride == null
     val httpClient: SafeHttpClient = httpClientOverride ?: SafeHttpClient(
         allowPrivateHosts = config.allowPrivateHosts,
+        allowBenchmarkFakeIp = config.ssrfAllowFakeIp,
+        outboundProxyUrl = config.outboundProxyUrl,
     )
 
     val rateLimiter: HostRateLimiter = rateLimiterOverride ?: HostRateLimiter()
@@ -289,8 +291,20 @@ class AppServices(
             ?.let { endpoint ->
                 CdpWebViewFetcher(
                     cdpEndpoint = endpoint,
-                    urlValidator = { url -> SsrfGuard.validateUrl(url, allowPrivateHosts = false) },
-                    addressValidator = { host, addrs -> SsrfGuard.validateAddresses(host, addrs) },
+                    urlValidator = { url ->
+                        SsrfGuard.validateUrl(
+                            url,
+                            allowPrivateHosts = false,
+                            allowBenchmarkFakeIp = config.ssrfAllowFakeIp,
+                        )
+                    },
+                    addressValidator = { host, addrs ->
+                        SsrfGuard.validateAddresses(
+                            host,
+                            addrs,
+                            allowBenchmarkFakeIp = config.ssrfAllowFakeIp,
+                        )
+                    },
                     maxConcurrentTabs = config.webviewMaxConcurrentTabs,
                 )
             }

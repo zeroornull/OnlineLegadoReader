@@ -2,18 +2,22 @@ package com.onlinereader.crawler
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
+import okhttp3.Credentials
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.charset.Charset
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -269,6 +273,127 @@ class SafeHttpClientTest {
             assertFailsWith<SsrfBlockedException> {
                 runBlocking { http.fetchAsync("http://[fd00:ec2::254]/latest/meta-data/") }
             }
+        }
+    }
+
+    @Test
+    fun `unwraps SsrfBlockedException for Fake-IP DNS and honors allowBenchmarkFakeIp`() {
+        val fakeIp = InetAddress.getByName("2001:2::208")
+        val fakeIpDns = Dns { listOf(fakeIp) }
+
+        SafeHttpClient(dns = fakeIpDns, allowPrivateHosts = false, allowBenchmarkFakeIp = false).use { strict ->
+            val syncErr = assertFailsWith<SsrfBlockedException> {
+                strict.fetch("http://legado.aoaostar.com/test")
+            }
+            assertTrue(syncErr.message.orEmpty().contains(fakeIp.hostAddress))
+            assertFalse(syncErr.message.orEmpty().contains("canceled due to"))
+
+            val asyncErr = assertFailsWith<SsrfBlockedException> {
+                runBlocking { strict.fetchAsync("http://legado.aoaostar.com/test") }
+            }
+            assertTrue(asyncErr.message.orEmpty().contains(fakeIp.hostAddress))
+            assertFalse(asyncErr.message.orEmpty().contains("canceled due to"))
+        }
+
+        val safeFakeDns = SafeDns(delegate = fakeIpDns, allowPrivateHosts = false, allowBenchmarkFakeIp = true)
+        assertEquals(listOf(fakeIp), safeFakeDns.lookup("legado.aoaostar.com"))
+
+        // SafeHttpClient passes DNS check with allowBenchmarkFakeIp = true (fails later only at socket/interceptor).
+        val shortCircuitInterceptor = Interceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body("ok".toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+        SafeHttpClient(
+            dns = fakeIpDns,
+            allowPrivateHosts = false,
+            allowBenchmarkFakeIp = true,
+            interceptors = listOf(shortCircuitInterceptor),
+        ).use { fakeIpClient ->
+            val res = fakeIpClient.fetch("http://[2001:2::208]/ok")
+            assertEquals(200, res.statusCode)
+        }
+    }
+
+    @Test
+    fun `validates outboundProxyUrl, routes public URLs through HTTP proxy, and still blocks loopback targets`() {
+        val invalidUrls = listOf(
+            "https://127.0.0.1:7890",
+            "socks5://127.0.0.1:1080",
+            "ftp://127.0.0.1:7890",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://:7890",
+            "http://127.0.0.1:7890/subpath",
+            "http://127.0.0.1:7890?a=1",
+            "http://@127.0.0.1:7890",
+            "http://user:s3cr3t%ZZ@127.0.0.1:7890",
+        )
+        for (bad in invalidUrls) {
+            val err = assertFailsWith<IllegalArgumentException>("Expected rejection for $bad") {
+                SafeHttpClient(outboundProxyUrl = bad)
+            }
+            assertFalse(err.message.orEmpty().contains("s3cr3t"), "Error message must not leak proxy credentials")
+        }
+
+        val parsed = SafeHttpClient.parseOutboundProxy("http://alice:p%2Bass:word@127.0.0.1:7890/")
+        assertEquals("127.0.0.1", parsed.host)
+        assertEquals(7890, parsed.port)
+        assertEquals(Credentials.basic("alice", "p+ass:word", Charsets.UTF_8), parsed.proxyAuthHeader)
+        assertFalse(parsed.toString().contains("p+ass:word"))
+        assertFalse(parsed.toString().contains(parsed.proxyAuthHeader!!))
+
+        // Constructing with localhost proxy succeeds while literal loopback targets stay blocked.
+        SafeHttpClient(outboundProxyUrl = "http://127.0.0.1:7890").use { http ->
+            assertFailsWith<SsrfBlockedException> {
+                http.fetch("http://127.0.0.1:8080/api/health")
+            }
+            assertFailsWith<SsrfBlockedException> {
+                runBlocking { http.fetchAsync("http://169.254.169.254/latest/meta-data/") }
+            }
+        }
+
+        // Real local HTTP proxy handles public target URL and 407 Basic Proxy-Auth challenge cleanly.
+        val seenTarget = AtomicReference<String?>(null)
+        val seenProxyAuth = AtomicReference<String?>(null)
+        val proxyServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val proxyPort = proxyServer.address.port
+        proxyServer.createContext("/") { ex ->
+            val auth = ex.requestHeaders.getFirst("Proxy-Authorization")
+            if (auth == null) {
+                ex.responseHeaders.add("Proxy-Authenticate", """Basic realm="test"""")
+                ex.sendResponseHeaders(407, -1)
+                ex.close()
+                return@createContext
+            }
+            seenProxyAuth.set(auth)
+            seenTarget.set(ex.requestURI.toString())
+            val bytes = "via-proxy".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "text/plain; charset=utf-8")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+            ex.close()
+        }
+        proxyServer.start()
+        try {
+            val expectedAuth = Credentials.basic("alice", "p+ass:word", Charsets.UTF_8)
+            SafeHttpClient(outboundProxyUrl = "http://alice:p%2Bass:word@127.0.0.1:$proxyPort").use { proxied ->
+                val res = proxied.fetch("http://public.example/hello")
+                assertEquals(200, res.statusCode)
+                assertEquals("via-proxy", res.bodyAsString())
+                assertEquals("http://public.example/hello", seenTarget.get())
+                assertEquals(expectedAuth, seenProxyAuth.get())
+                assertFailsWith<SsrfBlockedException> {
+                    proxied.fetch("http://127.0.0.1:$proxyPort/api/health")
+                }
+            }
+        } finally {
+            proxyServer.stop(0)
         }
     }
 }

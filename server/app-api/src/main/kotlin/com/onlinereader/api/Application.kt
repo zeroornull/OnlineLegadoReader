@@ -2,6 +2,7 @@ package com.onlinereader.api
 
 import com.onlinereader.crawler.ResponseBodyTooLargeException
 import com.onlinereader.crawler.SsrfBlockedException
+import com.onlinereader.crawler.SsrfGuard
 import com.onlinereader.db.SecretDecryptionException
 import com.onlinereader.db.SecretKeyConfigurationException
 import com.onlinereader.localbook.BookValidationException
@@ -134,8 +135,8 @@ fun Application.onlineReaderModule(
         exception<BookValidationException> { call, cause ->
             call.respond(HttpStatusCode.BadRequest, ErrorResponse(cause.message ?: "Invalid book upload"))
         }
-        exception<SsrfBlockedException> { call, _ ->
-            call.respond(HttpStatusCode.Forbidden, ErrorResponse("Target URL blocked by SSRF guard"))
+        exception<SsrfBlockedException> { call, cause ->
+            call.respond(HttpStatusCode.Forbidden, ErrorResponse(formatSsrfErrorMessage(cause)))
         }
         exception<SecretKeyConfigurationException> { call, _ ->
             call.respond(
@@ -157,7 +158,10 @@ fun Application.onlineReaderModule(
             call.respond(HttpStatusCode.BadRequest, ErrorResponse(cause.message ?: "Bad request"))
         }
         exception<java.io.IOException> { call, cause ->
-            if (cause.message?.contains("formFieldLimit", ignoreCase = true) == true) {
+            val ssrf = SsrfGuard.unwrapSsrfException(cause)
+            if (ssrf != null) {
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse(formatSsrfErrorMessage(ssrf)))
+            } else if (cause.message?.contains("formFieldLimit", ignoreCase = true) == true) {
                 call.respond(
                     HttpStatusCode.BadRequest,
                     ErrorResponse("Multipart form field exceeds allowed size limit"),
@@ -168,8 +172,13 @@ fun Application.onlineReaderModule(
             }
         }
         exception<Throwable> { call, cause ->
-            call.application.environment.log.error("Unhandled exception", cause)
-            call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Internal server error"))
+            val ssrf = SsrfGuard.unwrapSsrfException(cause)
+            if (ssrf != null) {
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse(formatSsrfErrorMessage(ssrf)))
+            } else {
+                call.application.environment.log.error("Unhandled exception", cause)
+                call.respond(HttpStatusCode.InternalServerError, ErrorResponse("Internal server error"))
+            }
         }
     }
 
@@ -177,3 +186,6 @@ fun Application.onlineReaderModule(
         registerApiRoutes(services = services)
     }
 }
+
+internal fun formatSsrfErrorMessage(cause: SsrfBlockedException): String =
+    cause.message?.trim()?.takeIf { it.isNotEmpty() } ?: "Target URL blocked by SSRF guard"

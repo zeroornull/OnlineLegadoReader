@@ -1,5 +1,6 @@
 package com.onlinereader.api
 
+import com.onlinereader.crawler.SafeHttpClient
 import com.onlinereader.db.DatabaseConfig
 import com.onlinereader.db.DbType
 import com.onlinereader.db.SecretCipher
@@ -40,6 +41,16 @@ data class AppConfig(
     val webviewMaxConcurrentTabs: Int = 2,
     val sourceHealthEvictMaxIdleMinutes: Long = 24L * 60L,
     /**
+     * Explicit opt-in for RFC 2544 (`198.18.0.0/15`) and RFC 5180 (`2001:2::/48`) Fake-IP/benchmark
+     * pools used by local TUN proxies (e.g. Clash/Mihomo/Sing-box). Keep false on public servers.
+     */
+    val ssrfAllowFakeIp: Boolean = false,
+    /**
+     * Optional explicit outbound HTTP proxy (`http://host:port`, optional Basic auth userinfo).
+     * Target URLs still undergo SSRF syntax and IP-literal checks on every redirect hop.
+     */
+    val outboundProxyUrl: String? = null,
+    /**
      * MUST remain false in production. Only tests constructing AppConfig directly may opt into
      * loopback fixtures via an injected SafeHttpClient/HttpFetcher.
      */
@@ -61,6 +72,10 @@ data class AppConfig(
             require((scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()) {
                 "WEBVIEW_CDP_URL must be an http/https URL with a host."
             }
+        }
+        val proxy = outboundProxyUrl?.trim().orEmpty()
+        if (proxy.isNotEmpty()) {
+            SafeHttpClient.parseOutboundProxy(proxy)
         }
     }
 
@@ -211,6 +226,10 @@ data class AppConfig(
                     ?.toLongOrNull()
                     ?.coerceAtLeast(1L)
                     ?: (24L * 60L),
+                ssrfAllowFakeIp = env["SSRF_ALLOW_FAKE_IP"]
+                    ?.trim()
+                    ?.equals("true", ignoreCase = true) == true,
+                outboundProxyUrl = env["OUTBOUND_PROXY_URL"]?.trim()?.takeIf { it.isNotEmpty() },
                 // Always enforce SSRF protection in production configuration.
                 allowPrivateHosts = false,
             )

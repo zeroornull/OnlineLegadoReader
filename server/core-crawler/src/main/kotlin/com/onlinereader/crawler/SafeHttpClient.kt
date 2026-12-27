@@ -9,6 +9,7 @@ import kotlin.coroutines.coroutineContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Credentials
 import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -20,6 +21,8 @@ import okhttp3.Response
 import org.mozilla.universalchardet.UniversalDetector
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -204,11 +207,35 @@ data class FetchResult(
 }
 
 /**
+ * Parsed outbound HTTP proxy configuration for [SafeHttpClient].
+ * OkHttp's [Proxy.Type.HTTP] connects via plaintext HTTP (and uses CONNECT tunneling for HTTPS
+ * targets), so only `http://host:port` (with optional Basic Proxy-Auth userinfo) is accepted.
+ */
+data class OutboundProxyConfig(
+    val host: String,
+    val port: Int,
+    internal val proxyAuthHeader: String? = null,
+) {
+    override fun toString(): String =
+        "OutboundProxyConfig(host=$host, port=$port, hasAuth=${proxyAuthHeader != null})"
+}
+
+/**
  * Shared HTTP client factory with DNS-level SSRF guard, per-hop redirect validation,
  * bounded HTTP/2 Keep-Alive connection pool, response byte cap, and charset-aware decoding.
  *
  * [allowPrivateHosts] defaults to `false` and should ONLY be enabled in deterministic
  * localhost unit tests.
+ *
+ * [allowBenchmarkFakeIp] defaults to `false`. When `true`, ONLY RFC 2544 (`198.18.0.0/15`)
+ * and RFC 5180 (`2001:2::/48`) Fake-IP/benchmark ranges are additionally permitted.
+ *
+ * When [outboundProxyUrl] is configured (plaintext `http://host:port`, optional Basic auth),
+ * target URLs still undergo [SsrfGuard.validateUrl] (scheme, userinfo, non-public IP literals)
+ * on every redirect hop, while the proxy host itself is exempted from [SafeDns] so local/LAN
+ * proxies (e.g. `http://127.0.0.1:7890` or `http://mihomo:7890`) can connect. DNS resolution of
+ * target hostnames happens on the proxy side, so ensure the proxy cannot reach internal services
+ * if serving untrusted users.
  */
 class SafeHttpClient(
     private val maxRedirects: Int = 5,
@@ -223,7 +250,14 @@ class SafeHttpClient(
     dns: Dns = Dns.SYSTEM,
     val allowPrivateHosts: Boolean = false,
     interceptors: List<Interceptor> = emptyList(),
+    val allowBenchmarkFakeIp: Boolean = false,
+    val outboundProxyUrl: String? = null,
 ) : AutoCloseable {
+
+    private val proxyConfig: OutboundProxyConfig? = outboundProxyUrl
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let(::parseOutboundProxy)
 
     init {
         require(maxRedirects >= 0) { "maxRedirects must be >= 0" }
@@ -233,7 +267,14 @@ class SafeHttpClient(
     }
 
     val client: OkHttpClient = OkHttpClient.Builder()
-        .dns(SafeDns(delegate = dns, allowPrivateHosts = allowPrivateHosts))
+        .dns(
+            SafeDns(
+                delegate = dns,
+                allowPrivateHosts = allowPrivateHosts,
+                allowBenchmarkFakeIp = allowBenchmarkFakeIp,
+                bypassHosts = if (proxyConfig != null) setOf(proxyConfig.host) else emptySet(),
+            ),
+        )
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .followRedirects(false)
         .followSslRedirects(false)
@@ -243,6 +284,23 @@ class SafeHttpClient(
         .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
         .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
         .apply {
+            if (proxyConfig != null) {
+                // Use createUnresolved so construction never blocks on DNS; OkHttp resolves
+                // hostnames via SafeDns (with proxyConfig.host exempted) and handles IP literals directly.
+                proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress.createUnresolved(proxyConfig.host, proxyConfig.port)))
+                val authHeader = proxyConfig.proxyAuthHeader
+                if (authHeader != null) {
+                    proxyAuthenticator { _, response ->
+                        if (response.request.header("Proxy-Authorization") != null) {
+                            null
+                        } else {
+                            response.request.newBuilder()
+                                .header("Proxy-Authorization", authHeader)
+                                .build()
+                        }
+                    }
+                }
+            }
             interceptors.forEach { addInterceptor(it) }
         }
         .build()
@@ -257,7 +315,7 @@ class SafeHttpClient(
         hostGuard: ((host: String) -> Unit)? = null,
     ): FetchResult {
         require(maxBodyBytes > 0) { "maxBodyBytes must be positive" }
-        var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts)
+        var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts, allowBenchmarkFakeIp)
         var currentMethod = method.uppercase()
         var currentBody = requestBody
         var currentHeaders = headers
@@ -266,7 +324,13 @@ class SafeHttpClient(
         while (true) {
             val request = buildRequest(currentUri, currentMethod, currentHeaders, currentBody, requestContentType)
             var nextRedirect: RedirectState? = null
-            client.newCall(request).execute().use { response ->
+            val response = try {
+                client.newCall(request).execute()
+            } catch (e: IOException) {
+                SsrfGuard.unwrapSsrfException(e)?.let { throw it }
+                throw e
+            }
+            response.use { resp ->
                 val redirect = nextRedirectState(
                     originalUrl = url,
                     currentUri = currentUri,
@@ -274,12 +338,12 @@ class SafeHttpClient(
                     currentHeaders = currentHeaders,
                     currentBody = currentBody,
                     hops = hops,
-                    response = response,
+                    response = resp,
                 )
                 if (redirect != null) {
                     nextRedirect = redirect
                 } else {
-                    return readFetchResult(currentUri, response, maxBodyBytes)
+                    return readFetchResult(currentUri, resp, maxBodyBytes)
                 }
             }
             val redirect = nextRedirect!!
@@ -303,7 +367,7 @@ class SafeHttpClient(
         perHopPermit: (suspend (host: String) -> Unit)? = null,
     ): FetchResult {
         require(maxBodyBytes > 0) { "maxBodyBytes must be positive" }
-        var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts)
+        var currentUri = SsrfGuard.validateUrl(url, allowPrivateHosts, allowBenchmarkFakeIp)
         var currentMethod = method.uppercase()
         var currentBody = requestBody
         var currentHeaders = headers
@@ -408,7 +472,7 @@ class SafeHttpClient(
         } catch (e: Exception) {
             throw SsrfBlockedException("Malformed redirect Location '$location' from $currentUri")
         }
-        val validatedNext = SsrfGuard.validateUrl(resolved.toString(), allowPrivateHosts)
+        val validatedNext = SsrfGuard.validateUrl(resolved.toString(), allowPrivateHosts, allowBenchmarkFakeIp)
 
         val sameOrigin = currentUri.scheme.equals(validatedNext.scheme, ignoreCase = true) &&
             currentUri.host.equals(validatedNext.host, ignoreCase = true) &&
@@ -491,6 +555,86 @@ class SafeHttpClient(
 
     companion object {
         private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+
+        /**
+         * Parses and strictly validates `OUTBOUND_PROXY_URL`.
+         * Accepts only plaintext `http://host:port` (optional `/` trailing slash and optional
+         * `user:pass@` Basic Proxy-Auth). Rejects `https://` cleanly because OkHttp's
+         * `java.net.Proxy(Proxy.Type.HTTP, ...)` does not support TLS-to-proxy natively.
+         * Error messages never echo credentials.
+         */
+        fun parseOutboundProxy(rawUrl: String): OutboundProxyConfig {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.code in 0..0x1F || it.code == 0x7F }) {
+                throw IllegalArgumentException("OUTBOUND_PROXY_URL must be non-blank and free of control characters")
+            }
+            val uri = try {
+                URI(trimmed)
+            } catch (_: Exception) {
+                throw IllegalArgumentException("Invalid OUTBOUND_PROXY_URL syntax")
+            }
+            val scheme = uri.scheme?.lowercase()
+            when (scheme) {
+                "http" -> Unit
+                "https" -> throw IllegalArgumentException(
+                    "Unsupported OUTBOUND_PROXY_URL scheme 'https'; OkHttp Proxy.Type.HTTP supports only http:// proxies",
+                )
+                else -> throw IllegalArgumentException(
+                    "Unsupported OUTBOUND_PROXY_URL scheme '${scheme.orEmpty()}'; expected http://host:port",
+                )
+            }
+            val path = uri.rawPath.orEmpty()
+            require(path.isEmpty() || path == "/") {
+                "OUTBOUND_PROXY_URL must not contain a path"
+            }
+            require(uri.rawQuery == null && uri.rawFragment == null) {
+                "OUTBOUND_PROXY_URL must not contain a query string or fragment"
+            }
+            val host = uri.host?.trim()?.removePrefix("[")?.removeSuffix("]")
+            require(!host.isNullOrBlank()) {
+                "OUTBOUND_PROXY_URL must include a non-blank host"
+            }
+            require(uri.port in 1..65535) {
+                "OUTBOUND_PROXY_URL must specify an explicit port in 1..65535"
+            }
+            val authHeader = uri.rawUserInfo?.let { rawUserInfo ->
+                val sep = rawUserInfo.indexOf(':')
+                val rawUser = if (sep >= 0) rawUserInfo.substring(0, sep) else rawUserInfo
+                val rawPass = if (sep >= 0) rawUserInfo.substring(sep + 1) else ""
+                val user = percentDecodeUtf8(rawUser)
+                val pass = percentDecodeUtf8(rawPass)
+                require(user.isNotEmpty() || pass.isNotEmpty()) {
+                    "OUTBOUND_PROXY_URL userinfo must not be empty"
+                }
+                Credentials.basic(user, pass, Charsets.UTF_8)
+            }
+            return OutboundProxyConfig(host = host, port = uri.port, proxyAuthHeader = authHeader)
+        }
+
+        private fun percentDecodeUtf8(encoded: String): String {
+            if ('%' !in encoded) return encoded
+            val out = ByteArrayOutputStream(encoded.length)
+            var i = 0
+            while (i < encoded.length) {
+                val ch = encoded[i]
+                if (ch == '%') {
+                    require(i + 2 < encoded.length) {
+                        "Invalid percent-encoding in OUTBOUND_PROXY_URL credentials"
+                    }
+                    val hi = encoded[i + 1].digitToIntOrNull(16)
+                    val lo = encoded[i + 2].digitToIntOrNull(16)
+                    require(hi != null && lo != null) {
+                        "Invalid percent-encoding in OUTBOUND_PROXY_URL credentials"
+                    }
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                } else {
+                    out.write(ch.toString().toByteArray(Charsets.UTF_8))
+                    i++
+                }
+            }
+            return out.toString(Charsets.UTF_8)
+        }
     }
 
     private fun effectivePort(uri: URI): Int = when {
@@ -506,7 +650,8 @@ class SafeHttpClient(
         enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (cont.isActive) {
-                    cont.resumeWithException(e)
+                    val unwrapped = SsrfGuard.unwrapSsrfException(e)
+                    cont.resumeWithException(unwrapped ?: e)
                 }
             }
 

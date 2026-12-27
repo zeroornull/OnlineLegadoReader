@@ -49,6 +49,8 @@ cp .env.example .env
 # Edit .env and set a strong AUTH_SECRET before exposing to any network.
 ```
 
+> **Local TUN / Fake-IP Proxy (optional):** If self-hosting behind Clash/Mihomo/Sing-box in Fake-IP mode, you may opt in via `SSRF_ALLOW_FAKE_IP=true` (allows only RFC 2544 `198.18.0.0/15` and RFC 5180 `2001:2::/48`; real private, loopback, and metadata ranges stay blocked) and/or configure `OUTBOUND_PROXY_URL=http://127.0.0.1:7890` (plaintext `http://host:port` with optional Basic auth). Leave `SSRF_ALLOW_FAKE_IP=false` on public cloud servers.
+
 ### 2. Local Development
 
 **Backend (JDK 25+):**
