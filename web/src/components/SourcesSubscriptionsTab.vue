@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   api,
   isOptionalEndpointError,
@@ -10,7 +10,7 @@ import {
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import { useSourcesStore } from '../stores/sources'
-import { formatDateTime } from '../utils/format'
+import { formatDateTime, formatNextSyncLabel } from '../utils/format'
 import StatusBanner from './StatusBanner.vue'
 
 const auth = useAuthStore()
@@ -29,6 +29,14 @@ const creating = ref(false)
 
 const syncingId = ref<number | null>(null)
 const lastSyncMap = ref<Record<number, SubscriptionSyncResult>>({})
+
+// Inline edit state
+const editingId = ref<number | null>(null)
+const editName = ref('')
+const editUrl = ref('')
+const editInterval = ref(0)
+const editError = ref('')
+const savingEdit = ref(false)
 
 async function loadSubscriptions() {
   loading.value = true
@@ -86,6 +94,63 @@ async function addSubscription() {
   }
 }
 
+function startEdit(sub: SourceSubscriptionDto) {
+  editingId.value = sub.id
+  editName.value = sub.name
+  editUrl.value = sub.subscriptionUrl
+  editInterval.value = sub.syncIntervalMinutes ?? 0
+  editError.value = ''
+}
+
+function cancelEdit() {
+  editingId.value = null
+  editError.value = ''
+}
+
+async function saveEdit(sub: SourceSubscriptionDto) {
+  const name = editName.value.trim()
+  const url = editUrl.value.trim()
+  const rawInterval = Number(editInterval.value)
+
+  if (!name) {
+    editError.value = '订阅名称不能为空'
+    return
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    editError.value = '订阅 URL 必须以 http:// 或 https:// 开头'
+    return
+  }
+  if (!Number.isFinite(rawInterval) || rawInterval < 0) {
+    editError.value = '同步间隔必须为不小于 0 的整数（0 表示仅手动）'
+    return
+  }
+
+  const syncIntervalMinutes = Math.trunc(rawInterval)
+  savingEdit.value = true
+  editError.value = ''
+  error.value = ''
+  notice.value = ''
+  try {
+    const updated = await api.updateSubscription(sub.id, {
+      name,
+      subscriptionUrl: url,
+      syncIntervalMinutes,
+    })
+    const idx = subscriptions.value.findIndex((s) => s.id === sub.id)
+    if (idx >= 0) subscriptions.value[idx] = updated
+    editingId.value = null
+    notice.value = `已更新订阅「${updated.name || updated.subscriptionUrl}」`
+  } catch (e) {
+    if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+      editError.value = '后端尚未启用订阅编辑接口（PATCH /api/subscriptions/{id}）。'
+    } else {
+      editError.value = e instanceof Error ? e.message : '保存订阅失败'
+    }
+  } finally {
+    savingEdit.value = false
+  }
+}
+
 async function toggleEnabled(sub: SourceSubscriptionDto) {
   error.value = ''
   notice.value = ''
@@ -127,6 +192,7 @@ async function removeSubscription(sub: SourceSubscriptionDto) {
   notice.value = ''
   try {
     await api.deleteSubscription(sub.id)
+    if (editingId.value === sub.id) cancelEdit()
     subscriptions.value = subscriptions.value.filter((s) => s.id !== sub.id)
     notice.value = `已删除订阅「${sub.name || sub.subscriptionUrl}」`
   } catch (e) {
@@ -134,12 +200,34 @@ async function removeSubscription(sub: SourceSubscriptionDto) {
   }
 }
 
+function nextSyncLabel(sub: SourceSubscriptionDto): string {
+  return formatNextSyncLabel(sub.lastSyncedAt, sub.syncIntervalMinutes, sub.enabled)
+}
+
+function nextSyncBadgeClass(sub: SourceSubscriptionDto): string {
+  const label = nextSyncLabel(sub)
+  if (label === '待同步') return 'badge-warn'
+  if (label === '已停用' || label === '手动') return 'badge-muted'
+  return 'badge-ok'
+}
+
 function canManage(sub: SourceSubscriptionDto): boolean {
   return sub.scope === 'PRIVATE' || auth.isAdmin
 }
 
+function handleEscape(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && editingId.value !== null && !savingEdit.value) {
+    cancelEdit()
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleEscape)
   void loadSubscriptions()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleEscape)
 })
 </script>
 
@@ -195,6 +283,9 @@ onMounted(() => {
               {{ sub.scope }}
             </span>
             <span v-if="!sub.enabled" class="badge badge-warn">已停用</span>
+            <span class="badge" :class="nextSyncBadgeClass(sub)">
+              下次同步：{{ nextSyncLabel(sub) }}
+            </span>
             <span v-if="sub.lastAddedCount || sub.lastUpdatedCount" class="badge">
               上次 +{{ sub.lastAddedCount ?? 0 }} / ~{{ sub.lastUpdatedCount ?? 0 }}
             </span>
@@ -203,6 +294,8 @@ onMounted(() => {
           <div class="muted" style="font-size: 0.78rem">
             最近同步：{{ sub.lastSyncedAt ? formatDateTime(sub.lastSyncedAt) : '从未同步' }}
             <template v-if="sub.lastStatus"> · {{ sub.lastStatus }}</template>
+            <template v-if="sub.syncIntervalMinutes > 0"> · 间隔 {{ sub.syncIntervalMinutes }} 分钟</template>
+            <template v-else> · 仅手动同步</template>
           </div>
           <div v-if="sub.lastError" style="font-size: 0.78rem; color: var(--danger)">
             错误：{{ sub.lastError }}
@@ -227,6 +320,13 @@ onMounted(() => {
           >
             {{ syncingId === sub.id ? '同步中...' : '立即同步' }}
           </button>
+          <button
+            type="button"
+            class="btn-ghost btn-xs"
+            @click="editingId === sub.id ? cancelEdit() : startEdit(sub)"
+          >
+            {{ editingId === sub.id ? '收起' : '编辑' }}
+          </button>
           <button type="button" class="btn-ghost btn-xs" @click="toggleEnabled(sub)">
             {{ sub.enabled ? '停用' : '启用' }}
           </button>
@@ -234,6 +334,36 @@ onMounted(() => {
             删除
           </button>
         </div>
+
+        <form
+          v-if="editingId === sub.id && canManage(sub)"
+          class="sub-edit-form stack"
+          @submit.prevent="saveEdit(sub)"
+        >
+          <div class="row">
+            <label class="field sub-edit-field">
+              <span class="field-label">订阅名称</span>
+              <input v-model="editName" type="text" required maxlength="100" placeholder="订阅名称" />
+            </label>
+            <label class="field sub-edit-field sub-edit-field-wide">
+              <span class="field-label">订阅 URL</span>
+              <input v-model="editUrl" type="url" required placeholder="https://example.com/sources.json" />
+            </label>
+            <label class="field sub-edit-field-sm">
+              <span class="field-label">同步间隔（分钟，0=手动）</span>
+              <input v-model.number="editInterval" type="number" min="0" step="1" />
+            </label>
+          </div>
+          <StatusBanner v-if="editError" kind="error" :message="editError" />
+          <div class="row" style="justify-content: flex-end">
+            <button type="button" class="btn-ghost btn-xs" :disabled="savingEdit" @click="cancelEdit">
+              取消
+            </button>
+            <button type="submit" class="btn-sm" :disabled="savingEdit">
+              {{ savingEdit ? '保存中...' : '保存修改' }}
+            </button>
+          </div>
+        </form>
       </article>
     </div>
   </div>

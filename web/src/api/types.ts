@@ -40,6 +40,12 @@ export interface BookSourceDto {
   avgLatencyMs: number
   failStreak: number
   updatedAt: number
+  lastCheckedAt?: number | null
+  lastCheckStatus?: SourceProbeStatus | null
+  lastCheckError?: string | null
+  lastCheckLatencyMs?: number | null
+  consecutiveCheckFailures?: number
+  autoDisabledAt?: number | null
 }
 
 /** Optional extended DTO returned by GET /api/sources/{id} (app-api integration pass). */
@@ -533,4 +539,64 @@ export interface ReadingStatsSummaryDto {
   activeBooks: number
   daily: ReadingStatsDailyDto[]
   topBooks: ReadingStatsTopBookDto[]
+}
+
+// ---------- Phase 4: Book Source Probe & Automation ----------
+
+export type SourceProbeStatus = 'OK' | 'EMPTY' | 'ERROR' | 'TIMEOUT' | 'SSRF_BLOCKED'
+
+export interface SourceProbeRequest {
+  scope: SourceScope
+  sourceIds?: number[]
+  keyword?: string
+  autoDisable?: boolean
+  failureThreshold?: number
+}
+
+export interface SourceProbeSingleRequest {
+  keyword?: string
+  autoDisable?: boolean
+  failureThreshold?: number
+}
+
+export interface SourceProbeItemDto {
+  sourceId: number
+  sourceName: string
+  status: SourceProbeStatus
+  matchedCount: number
+  latencyMs: number
+  error: string | null
+  consecutiveFailures: number
+  autoDisabled: boolean
+  enabled: boolean
+}
+
+export interface SourceProbeResponse {
+  total: number
+  ok: number
+  empty: number
+  timeout: number
+  ssrfBlocked: number
+  error: number
+  autoDisabledCount: number
+  elapsedMs: number
+  items: SourceProbeItemDto[]
+}
+
+export interface SourceProbeSummaryDto {
+  total: number
+  enabled: number
+  autoDisabled: number
+  healthy: number
+  failing: number
+  neverChecked: number
+}
+
+export interface SourceAutomationStatusDto {
+  autoSyncEnabled: boolean
+  autoProbeEnabled: boolean
+  autoProbeIntervalHours: number
+  autoProbeFailureThreshold: number
+  lastProbeAt: number | null
+  lastSyncTickAt: number | null
 }
