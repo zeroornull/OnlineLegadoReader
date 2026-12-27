@@ -38,6 +38,12 @@ object BookSourcesTable : Table("book_sources") {
     val healthScore = double("health_score").default(100.0)
     val avgLatencyMs = integer("avg_latency_ms").default(0)
     val failStreak = integer("fail_streak").default(0)
+    val lastCheckedAt = long("last_checked_at").nullable()
+    val lastCheckStatus = varchar("last_check_status", 32).nullable()
+    val lastCheckError = text("last_check_error").nullable()
+    val lastCheckLatencyMs = integer("last_check_latency_ms").nullable()
+    val consecutiveCheckFailures = integer("consecutive_check_failures").default(0)
+    val autoDisabledAt = long("auto_disabled_at").nullable()
     val updatedAt = long("updated_at")
 
     override val primaryKey = PrimaryKey(id)
