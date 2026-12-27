@@ -51,6 +51,31 @@ data class AppConfig(
      */
     val outboundProxyUrl: String? = null,
     /**
+     * Periodically sync enabled subscriptions whose `syncIntervalMinutes` (>= 15m) has elapsed.
+     */
+    val autoSyncEnabled: Boolean = true,
+    /**
+     * How often the background subscription sync scheduler checks for due subscriptions (1..1440 min).
+     */
+    val autoSyncCheckMinutes: Long = 5L,
+    /**
+     * Periodically probe enabled PUBLIC book sources and auto-disable consistently failing ones.
+     * Defaults to false so deployments do not unexpectedly crawl until opted in.
+     */
+    val autoProbeEnabled: Boolean = false,
+    /**
+     * Interval between automatic PUBLIC book-source probe runs (1..168 hours).
+     */
+    val autoProbeIntervalHours: Int = 12,
+    /**
+     * Consecutive non-OK probe results required before auto-disabling an enabled source (1..10).
+     */
+    val autoProbeFailureThreshold: Int = 3,
+    /**
+     * Default search keyword used during automatic (and fallback manual) source probes (max 32 chars).
+     */
+    val autoProbeKeyword: String = DEFAULT_AUTO_PROBE_KEYWORD,
+    /**
      * MUST remain false in production. Only tests constructing AppConfig directly may opt into
      * loopback fixtures via an injected SafeHttpClient/HttpFetcher.
      */
@@ -81,6 +106,7 @@ data class AppConfig(
 
     companion object {
         const val MIN_AUTH_SECRET_LENGTH: Int = 32
+        const val DEFAULT_AUTO_PROBE_KEYWORD: String = "星"
 
         private val KNOWN_PLACEHOLDER_EXACT = setOf(
             "secret",
@@ -230,6 +256,30 @@ data class AppConfig(
                     ?.trim()
                     ?.equals("true", ignoreCase = true) == true,
                 outboundProxyUrl = env["OUTBOUND_PROXY_URL"]?.trim()?.takeIf { it.isNotEmpty() },
+                autoSyncEnabled = env["AUTO_SUBSCRIPTION_SYNC_ENABLED"]?.trim()?.lowercase() != "false",
+                autoSyncCheckMinutes = env["AUTO_SUBSCRIPTION_SYNC_CHECK_MINUTES"]
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.coerceIn(1L, 1440L)
+                    ?: 5L,
+                autoProbeEnabled = env["AUTO_PROBE_ENABLED"]
+                    ?.trim()
+                    ?.equals("true", ignoreCase = true) == true,
+                autoProbeIntervalHours = env["AUTO_PROBE_INTERVAL_HOURS"]
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.coerceIn(1, 168)
+                    ?: 12,
+                autoProbeFailureThreshold = env["AUTO_PROBE_FAILURE_THRESHOLD"]
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.coerceIn(1, 10)
+                    ?: 3,
+                autoProbeKeyword = env["AUTO_PROBE_KEYWORD"]
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.take(32)
+                    ?: DEFAULT_AUTO_PROBE_KEYWORD,
                 // Always enforce SSRF protection in production configuration.
                 allowPrivateHosts = false,
             )

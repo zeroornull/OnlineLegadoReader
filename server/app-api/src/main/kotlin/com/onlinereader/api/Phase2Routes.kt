@@ -724,260 +724,13 @@ internal fun Route.registerPhase2Routes(
             } ?: throw AuthException(404, "Subscription not found")
             authorizeSubscriptionRow(subRow, principal)
 
-            val scope = subRow[SourceSubscriptionsTable.scope]
-            val ownerId = subRow[SourceSubscriptionsTable.ownerId]
-            val subUrl = subRow[SourceSubscriptionsTable.subscriptionUrl]
-            validateSourceUrlSyntax(subUrl)
-            val hidePersistedDetail = (scope == "PUBLIC")
-            val maxSubscriptionBytes = minOf(config.maxImportPayloadBytes, services.httpClient.defaultMaxBodyBytes)
-            val now = System.currentTimeMillis()
-
             val responsePayload = withSearchSlot(services, principal.userId, call) {
-                if (!services.tryAcquireSubscriptionSync(id)) {
-                    throw AuthException(409, "Subscription sync already in progress")
-                }
-                try {
-                    val response = try {
-                        runInterruptible(Dispatchers.IO) {
-                            services.httpFetcher.fetch(HttpRequestSpec(url = subUrl, method = "GET"))
-                        }
-                    } catch (se: SsrfBlockedException) {
-                        val cleanMsg = formatSsrfErrorMessage(se)
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "BLOCKED"
-                                it[lastError] = if (hidePersistedDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw se
-                    } catch (_: ResponseBodyTooLargeException) {
-                        val errMsg = "Subscription payload exceeds size limit ($maxSubscriptionBytes bytes)"
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "ERROR"
-                                it[lastError] = if (hidePersistedDetail) "Subscription payload exceeds size limit" else errMsg
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw AuthException(400, errMsg)
-                    } catch (e: Exception) {
-                        val ssrf = SsrfGuard.unwrapSsrfException(e)
-                        if (ssrf != null) {
-                            val cleanMsg = formatSsrfErrorMessage(ssrf)
-                            dbQuery(db) {
-                                SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                    it[lastSyncedAt] = now
-                                    it[lastStatus] = "BLOCKED"
-                                    it[lastError] = if (hidePersistedDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
-                                    it[updatedAt] = now
-                                }
-                            }
-                            throw ssrf
-                        }
-                        val storedErr = sanitizeUpstreamError(e, hideDetail = hidePersistedDetail, fallback = "Failed to fetch subscription")
-                        val clientErr = sanitizeUpstreamError(e, hideDetail = (hidePersistedDetail && !principal.isAdmin), fallback = "Failed to fetch subscription")
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "ERROR"
-                                it[lastError] = storedErr.take(500)
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw AuthException(502, clientErr)
-                    }
-
-                    if (response.statusCode !in 200..299) {
-                        val storedErr = if (hidePersistedDetail) SUBSCRIPTION_GENERIC_ERROR else "Subscription returned HTTP ${response.statusCode}"
-                        val clientErr = "Subscription returned HTTP ${response.statusCode}"
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "ERROR"
-                                it[lastError] = storedErr
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw AuthException(502, clientErr)
-                    }
-
-                    val rawBody = response.decodedBody()
-                    val payloadHash = sha256Hex(rawBody)
-
-                    val existingRows = dbQuery(db) {
-                        BookSourcesTable.selectAll()
-                            .where {
-                                if (scope == "PUBLIC") {
-                                    BookSourcesTable.scope eq "PUBLIC"
-                                } else {
-                                    (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq ownerId)
-                                }
-                            }
-                            .toList()
-                    }
-                    val existingByUrl = LinkedHashMap<String, ResultRow>()
-                    val existingParsed = mutableListOf<BookSource>()
-                    for (row in existingRows) {
-                        val url = row[BookSourcesTable.sourceUrl].trim()
-                        existingByUrl.putIfAbsent(url, row)
-                        runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()?.let {
-                            existingParsed.add(it)
-                        }
-                    }
-
-                    val diff = try {
-                        SourceSubscriptionParser.diff(
-                            existing = existingParsed,
-                            rawJson = rawBody,
-                            config = SubscriptionParseConfig(maxBytes = maxSubscriptionBytes),
-                            policy = SubscriptionDiffPolicy(autoDeleteRemoved = false),
-                        )
-                    } catch (e: SubscriptionPayloadTooLargeException) {
-                        val errMsg = e.message ?: "Subscription payload exceeds size limit"
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "ERROR"
-                                it[lastError] = if (hidePersistedDetail) "Subscription payload exceeds size limit" else errMsg.take(500)
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw AuthException(400, errMsg)
-                    } catch (e: Exception) {
-                        val storedErr = if (hidePersistedDetail) "Invalid subscription payload" else "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
-                        val clientErr = "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
-                        dbQuery(db) {
-                            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                                it[lastSyncedAt] = now
-                                it[lastStatus] = "ERROR"
-                                it[lastError] = storedErr
-                                it[updatedAt] = now
-                            }
-                        }
-                        throw AuthException(502, clientErr)
-                    }
-
-                    var addedCount = 0
-                    var updatedCount = 0
-                    var extraInvalidCount = 0
-                    var privateCount = if (scope == "PRIVATE") existingRows.size.toLong() else 0L
-                    val resetHealthIds = mutableListOf<Long>()
-
-                    for (src in diff.added) {
-                        val cleanUrl = src.bookSourceUrl.trim()
-                        val cleanName = src.bookSourceName.trim()
-                        if (cleanUrl.isEmpty() || cleanName.isEmpty()) {
-                            extraInvalidCount++
-                            continue
-                        }
-                        try {
-                            validateSourceUrlSyntax(cleanUrl)
-                        } catch (_: Exception) {
-                            extraInvalidCount++
-                            continue
-                        }
-                        if (existingByUrl.containsKey(cleanUrl)) {
-                            continue
-                        }
-                        if (scope == "PRIVATE" && privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
-                            extraInvalidCount++
-                            continue
-                        }
-                        val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
-                        val inserted = try {
-                            dbQuery(db, maxAttempts = 1) {
-                                BookSourcesTable.insert {
-                                    it[BookSourcesTable.scope] = scope
-                                    it[BookSourcesTable.ownerId] = ownerId
-                                    it[sourceUrl] = cleanUrl
-                                    it[name] = cleanName.take(255)
-                                    it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
-                                    it[rawJson] = canonicalJson
-                                    it[sourceHash] = src.computeHash()
-                                    it[enabled] = src.enabled
-                                    it[updatedAt] = now
-                                }
-                                true
-                            }
-                        } catch (e: Exception) {
-                            if (isUniqueConstraintViolation(e)) {
-                                false
-                            } else {
-                                throw e
-                            }
-                        }
-                        if (inserted) {
-                            addedCount++
-                            if (scope == "PRIVATE") {
-                                privateCount++
-                            }
-                        }
-                    }
-
-                    val updatedSubDto = dbQuery(db) {
-                        for (entry in diff.updated) {
-                            val src = entry.updated
-                            val cleanUrl = entry.bookSourceUrl.trim()
-                            val existing = existingByUrl[cleanUrl] ?: continue
-                            try {
-                                validateSourceUrlSyntax(cleanUrl)
-                            } catch (_: Exception) {
-                                extraInvalidCount++
-                                continue
-                            }
-                            val targetId = existing[BookSourcesTable.id]
-                            val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
-                            BookSourcesTable.update({ BookSourcesTable.id eq targetId }) {
-                                it[name] = src.bookSourceName.trim().ifEmpty { existing[BookSourcesTable.name] }.take(255)
-                                it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
-                                it[rawJson] = canonicalJson
-                                it[sourceHash] = entry.newHash
-                                it[enabled] = src.enabled
-                                it[healthScore] = 100.0
-                                it[failStreak] = 0
-                                it[updatedAt] = now
-                            }
-                            resetHealthIds.add(targetId)
-                            updatedCount++
-                        }
-
-                        // Never auto-delete diff.removed entries!
-                        SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq id }) {
-                            it[lastSyncedAt] = now
-                            it[lastStatus] = "OK"
-                            it[lastError] = null
-                            it[lastAddedCount] = addedCount
-                            it[lastUpdatedCount] = updatedCount
-                            it[lastHash] = payloadHash
-                            it[updatedAt] = now
-                        }
-                        subscriptionRowToDto(
-                            SourceSubscriptionsTable.selectAll()
-                                .where { SourceSubscriptionsTable.id eq id }
-                                .first(),
-                            isAdmin = principal.isAdmin,
-                        )
-                    }
-
-                    resetHealthIds.forEach { srcId ->
-                        services.sourceHealthTracker.reset(srcId.toString())
-                        services.clearSourceHealthPersistState(srcId)
-                    }
-
-                    SyncSubscriptionResponse(
-                        subscription = updatedSubDto,
-                        added = addedCount,
-                        updated = updatedCount,
-                        unchanged = diff.unchanged.size,
-                        removedCandidates = diff.removed.size,
-                        invalidCount = diff.invalidCount + extraInvalidCount,
+                services.subscriptionSyncScheduler.tryRunSingle(id.toString()) {
+                    services.performSubscriptionSyncUnlocked(
+                        subscriptionId = id,
+                        callerIsAdmin = principal.isAdmin,
                     )
-                } finally {
-                    services.releaseSubscriptionSync(id)
-                }
+                } ?: throw AuthException(409, "Subscription sync already in progress")
             }
 
             call.respond(responsePayload)
@@ -1718,7 +1471,285 @@ private fun authorizeSubscriptionRow(row: ResultRow, principal: AuthPrincipal) {
     }
 }
 
-private suspend fun <T> withSearchSlot(
+internal suspend fun AppServices.performSubscriptionSyncUnlocked(
+    subscriptionId: Long,
+    callerIsAdmin: Boolean = false,
+): SyncSubscriptionResponse {
+    val db = dbHandle.database
+    val subRow = dbQuery(db, maxAttempts = 1) {
+        SourceSubscriptionsTable.selectAll()
+            .where { SourceSubscriptionsTable.id eq subscriptionId }
+            .firstOrNull()
+    } ?: throw AuthException(404, "Subscription not found")
+
+    val scope = subRow[SourceSubscriptionsTable.scope]
+    val ownerId = subRow[SourceSubscriptionsTable.ownerId]
+    val subUrl = subRow[SourceSubscriptionsTable.subscriptionUrl]
+    validateSourceUrlSyntax(subUrl)
+    val hideDetail = (scope == "PUBLIC")
+    val maxSubscriptionBytes = minOf(config.maxImportPayloadBytes, httpClient.defaultMaxBodyBytes)
+    val now = System.currentTimeMillis()
+
+    try {
+        SsrfGuard.validateUrl(
+            subUrl,
+            allowPrivateHosts = httpClient.allowPrivateHosts,
+            allowBenchmarkFakeIp = config.ssrfAllowFakeIp,
+        )
+    } catch (se: SsrfBlockedException) {
+        val cleanMsg = formatSsrfErrorMessage(se)
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "BLOCKED"
+                it[lastError] = if (hideDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
+                it[updatedAt] = now
+            }
+        }
+        throw se
+    }
+
+    val response = try {
+        runInterruptible(Dispatchers.IO) {
+            httpFetcher.fetch(HttpRequestSpec(url = subUrl, method = "GET"))
+        }
+    } catch (se: SsrfBlockedException) {
+        val cleanMsg = formatSsrfErrorMessage(se)
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "BLOCKED"
+                it[lastError] = if (hideDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
+                it[updatedAt] = now
+            }
+        }
+        throw se
+    } catch (_: ResponseBodyTooLargeException) {
+        val errMsg = "Subscription payload exceeds size limit ($maxSubscriptionBytes bytes)"
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "ERROR"
+                it[lastError] = if (hideDetail) "Subscription payload exceeds size limit" else errMsg
+                it[updatedAt] = now
+            }
+        }
+        throw AuthException(400, errMsg)
+    } catch (e: Exception) {
+        val ssrf = SsrfGuard.unwrapSsrfException(e)
+        if (ssrf != null) {
+            val cleanMsg = formatSsrfErrorMessage(ssrf)
+            dbQuery(db, maxAttempts = 1) {
+                SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                    it[lastSyncedAt] = now
+                    it[lastStatus] = "BLOCKED"
+                    it[lastError] = if (hideDetail) "Target URL blocked by SSRF guard" else cleanMsg.take(500)
+                    it[updatedAt] = now
+                }
+            }
+            throw ssrf
+        }
+        val storedErr = sanitizeUpstreamError(e, hideDetail = hideDetail, fallback = "Failed to fetch subscription")
+        val clientErr = sanitizeUpstreamError(e, hideDetail = (hideDetail && !callerIsAdmin), fallback = "Failed to fetch subscription")
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "ERROR"
+                it[lastError] = storedErr.take(500)
+                it[updatedAt] = now
+            }
+        }
+        throw AuthException(502, clientErr)
+    }
+
+    if (response.statusCode !in 200..299) {
+        val storedErr = if (hideDetail) SUBSCRIPTION_GENERIC_ERROR else "Subscription returned HTTP ${response.statusCode}"
+        val clientErr = "Subscription returned HTTP ${response.statusCode}"
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "ERROR"
+                it[lastError] = storedErr
+                it[updatedAt] = now
+            }
+        }
+        throw AuthException(502, clientErr)
+    }
+
+    val rawBody = response.decodedBody()
+    val payloadHash = sha256Hex(rawBody)
+
+    val existingRows = dbQuery(db, maxAttempts = 1) {
+        BookSourcesTable.selectAll()
+            .where {
+                if (scope == "PUBLIC") {
+                    BookSourcesTable.scope eq "PUBLIC"
+                } else {
+                    (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq ownerId)
+                }
+            }
+            .toList()
+    }
+    val existingByUrl = LinkedHashMap<String, ResultRow>()
+    val existingParsed = mutableListOf<BookSource>()
+    for (row in existingRows) {
+        val url = row[BookSourcesTable.sourceUrl].trim()
+        existingByUrl.putIfAbsent(url, row)
+        runCatching { BookSourceParser.parseSingle(row[BookSourcesTable.rawJson]) }.getOrNull()?.let {
+            existingParsed.add(it)
+        }
+    }
+
+    val diff = try {
+        SourceSubscriptionParser.diff(
+            existing = existingParsed,
+            rawJson = rawBody,
+            config = SubscriptionParseConfig(maxBytes = maxSubscriptionBytes),
+            policy = SubscriptionDiffPolicy(autoDeleteRemoved = false),
+        )
+    } catch (e: SubscriptionPayloadTooLargeException) {
+        val errMsg = e.message ?: "Subscription payload exceeds size limit"
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "ERROR"
+                it[lastError] = if (hideDetail) "Subscription payload exceeds size limit" else errMsg.take(500)
+                it[updatedAt] = now
+            }
+        }
+        throw AuthException(400, errMsg)
+    } catch (e: Exception) {
+        val storedErr = if (hideDetail) "Invalid subscription payload" else "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
+        val clientErr = "Invalid subscription payload: ${e.message ?: "parse error"}".take(200)
+        dbQuery(db, maxAttempts = 1) {
+            SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+                it[lastSyncedAt] = now
+                it[lastStatus] = "ERROR"
+                it[lastError] = storedErr
+                it[updatedAt] = now
+            }
+        }
+        throw AuthException(502, clientErr)
+    }
+
+    var addedCount = 0
+    var updatedCount = 0
+    var extraInvalidCount = 0
+    var privateCount = if (scope == "PRIVATE") existingRows.size.toLong() else 0L
+    val resetHealthIds = mutableListOf<Long>()
+
+    for (src in diff.added) {
+        val cleanUrl = src.bookSourceUrl.trim()
+        val cleanName = src.bookSourceName.trim()
+        if (cleanUrl.isEmpty() || cleanName.isEmpty()) {
+            extraInvalidCount++
+            continue
+        }
+        try {
+            validateSourceUrlSyntax(cleanUrl)
+        } catch (_: Exception) {
+            extraInvalidCount++
+            continue
+        }
+        if (existingByUrl.containsKey(cleanUrl)) {
+            continue
+        }
+        if (scope == "PRIVATE" && privateCount >= MAX_PRIVATE_SOURCES_PER_USER) {
+            extraInvalidCount++
+            continue
+        }
+        val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
+        val inserted = try {
+            dbQuery(db, maxAttempts = 1) {
+                BookSourcesTable.insert {
+                    it[BookSourcesTable.scope] = scope
+                    it[BookSourcesTable.ownerId] = ownerId
+                    it[sourceUrl] = cleanUrl
+                    it[name] = cleanName.take(255)
+                    it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
+                    it[rawJson] = canonicalJson
+                    it[sourceHash] = src.computeHash()
+                    it[enabled] = src.enabled
+                    it[updatedAt] = now
+                }
+                true
+            }
+        } catch (e: Exception) {
+            if (isUniqueConstraintViolation(e)) {
+                false
+            } else {
+                throw e
+            }
+        }
+        if (inserted) {
+            addedCount++
+            if (scope == "PRIVATE") {
+                privateCount++
+            }
+        }
+    }
+
+    val updatedSubDto = dbQuery(db, maxAttempts = 1) {
+        for (entry in diff.updated) {
+            val src = entry.updated
+            val cleanUrl = entry.bookSourceUrl.trim()
+            val existing = existingByUrl[cleanUrl] ?: continue
+            try {
+                validateSourceUrlSyntax(cleanUrl)
+            } catch (_: Exception) {
+                extraInvalidCount++
+                continue
+            }
+            val targetId = existing[BookSourcesTable.id]
+            val canonicalJson = BookSourceParser.json.encodeToString(BookSource.serializer(), src)
+            BookSourcesTable.update({ BookSourcesTable.id eq targetId }) {
+                it[name] = src.bookSourceName.trim().ifEmpty { existing[BookSourcesTable.name] }.take(255)
+                it[groupName] = src.bookSourceGroup?.trim()?.takeIf { g -> g.isNotEmpty() }?.take(255)
+                it[rawJson] = canonicalJson
+                it[sourceHash] = entry.newHash
+                it[enabled] = src.enabled
+                it[healthScore] = 100.0
+                it[failStreak] = 0
+                it[updatedAt] = now
+            }
+            resetHealthIds.add(targetId)
+            updatedCount++
+        }
+
+        // Never auto-delete diff.removed entries!
+        SourceSubscriptionsTable.update({ SourceSubscriptionsTable.id eq subscriptionId }) {
+            it[lastSyncedAt] = now
+            it[lastStatus] = "OK"
+            it[lastError] = null
+            it[lastAddedCount] = addedCount
+            it[lastUpdatedCount] = updatedCount
+            it[lastHash] = payloadHash
+            it[updatedAt] = now
+        }
+        subscriptionRowToDto(
+            SourceSubscriptionsTable.selectAll()
+                .where { SourceSubscriptionsTable.id eq subscriptionId }
+                .first(),
+            isAdmin = callerIsAdmin,
+        )
+    }
+
+    resetHealthIds.forEach { srcId ->
+        sourceHealthTracker.reset(srcId.toString())
+        clearSourceHealthPersistState(srcId)
+    }
+
+    return SyncSubscriptionResponse(
+        subscription = updatedSubDto,
+        added = addedCount,
+        updated = updatedCount,
+        unchanged = diff.unchanged.size,
+        removedCandidates = diff.removed.size,
+        invalidCount = diff.invalidCount + extraInvalidCount,
+    )
+}
+
+internal suspend fun <T> withSearchSlot(
     services: AppServices,
     userId: Long,
     call: ApplicationCall,

@@ -15,13 +15,17 @@ import com.onlinereader.crawler.SingleFlight
 import com.onlinereader.crawler.SourceCircuitBreaker
 import com.onlinereader.crawler.SourceFallbackSelector
 import com.onlinereader.crawler.SourceHealthTracker
+import com.onlinereader.crawler.SourceProbeScheduler
 import com.onlinereader.crawler.SsrfGuard
+import com.onlinereader.crawler.SubscriptionSyncScheduler
 import com.onlinereader.db.ApiKeyRepository
+import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.DatabaseFactory
 import com.onlinereader.db.DatabaseHandle
 import com.onlinereader.db.MaintenanceRepository
 import com.onlinereader.db.ReadingStatsRepository
 import com.onlinereader.db.SecretCipher
+import com.onlinereader.db.SourceProbeRepository
 import com.onlinereader.db.UserHighlightRepository
 import com.onlinereader.db.UserSourceStateRepository
 import com.onlinereader.localbook.EpubMetadataExtractor
@@ -51,11 +55,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
+import org.slf4j.LoggerFactory
 import java.io.Closeable
 import java.time.Duration
 import java.util.Objects
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Lightweight bounded fixed-window rate limiter backed by Caffeine so auth abuse cannot grow heap unboundedly.
@@ -137,6 +148,15 @@ class AppServices(
         database = dbHandle.database,
     )
 
+    val sourceProbeRepo: SourceProbeRepository = SourceProbeRepository(
+        database = dbHandle.database,
+    )
+
+    val lastProbeAt: AtomicReference<Long?> = AtomicReference(null)
+    val lastSyncTickAt: AtomicReference<Long?> = AtomicReference(null)
+
+    private val logger = LoggerFactory.getLogger(AppServices::class.java)
+
     val authService: AuthService = AuthService(
         db = dbHandle.database,
         secret = config.authSecret,
@@ -171,19 +191,11 @@ class AppServices(
     private val activeSearchesByUser = ConcurrentHashMap<Long, AtomicInteger>()
     private val lastHealthPersistBySource = ConcurrentHashMap<Long, Long>()
     private val lastHealthStreakBySource = ConcurrentHashMap<Long, Int>()
-    private val inFlightSubscriptionSyncs = ConcurrentHashMap.newKeySet<Long>()
     private val sourceStateMutexes = Array(SOURCE_STATE_LOCK_STRIPES) { Mutex() }
     private val lastUserBookCheckMs: Cache<String, Long> = Caffeine.newBuilder()
         .maximumSize(20_000L)
         .expireAfterWrite(Duration.ofMillis(BOOK_UPDATE_COOLDOWN_MS))
         .build()
-
-    fun tryAcquireSubscriptionSync(subscriptionId: Long): Boolean =
-        inFlightSubscriptionSyncs.add(subscriptionId)
-
-    fun releaseSubscriptionSync(subscriptionId: Long) {
-        inFlightSubscriptionSyncs.remove(subscriptionId)
-    }
 
     suspend fun <T> withSourceStateLock(userId: Long, sourceId: Long, block: suspend () -> T): T {
         val stripe = Math.floorMod(Objects.hash(userId, sourceId), sourceStateMutexes.size)
@@ -238,6 +250,24 @@ class AppServices(
         lastHealthStreakBySource.remove(sourceId)
     }
 
+    suspend fun persistSourceHealthIfNeeded(sourceId: Long) {
+        val snap = sourceHealthTracker.snapshot(sourceId.toString())
+        val now = System.currentTimeMillis()
+        if (!shouldPersistSourceHealth(sourceId, snap.failStreak, now)) {
+            return
+        }
+        dbQuery(dbHandle.database) {
+            BookSourcesTable.update({ BookSourcesTable.id eq sourceId }) {
+                it[healthScore] = snap.healthScore
+                if (snap.successCount > 0L) {
+                    it[avgLatencyMs] = snap.avgLatencyMs.toInt().coerceAtLeast(0)
+                }
+                it[failStreak] = snap.failStreak
+                it[updatedAt] = now
+            }
+        }
+    }
+
     val bookStorage: LocalBookStorage = LocalBookStorage(config.dataDir.resolve("uploads"))
     val txtBookIndexService: TxtBookIndexService = TxtBookIndexService(bookStorage)
     val epubValidator: EpubValidator = EpubValidator(maxFileBytes = config.maxUploadBytes)
@@ -282,6 +312,39 @@ class AppServices(
 
     val sourceFallbackSelector: SourceFallbackSelector = SourceFallbackSelector(
         healthTracker = sourceHealthTracker,
+    )
+
+    val sourceProbeScheduler: SourceProbeScheduler = SourceProbeScheduler(
+        healthTracker = sourceHealthTracker,
+        maxConcurrency = 4,
+        perSourceTimeoutMs = 6_000L,
+    )
+
+    val subscriptionSyncScheduler: SubscriptionSyncScheduler = SubscriptionSyncScheduler(
+        dueLoader = {
+            val now = System.currentTimeMillis()
+            lastSyncTickAt.set(now)
+            sourceProbeRepo.listDueSubscriptions(
+                nowMs = now,
+                minIntervalMinutes = SourceProbeRepository.DEFAULT_MIN_SYNC_INTERVAL_MINUTES,
+                limit = SubscriptionSyncScheduler.DEFAULT_MAX_BATCH_SIZE,
+            ).map { it.id.toString() }
+        },
+        syncOne = { idStr ->
+            val id = idStr.toLongOrNull() ?: return@SubscriptionSyncScheduler
+            performSubscriptionSyncUnlocked(
+                subscriptionId = id,
+                callerIsAdmin = false,
+            )
+        },
+        maxConcurrency = 2,
+        onError = { subscriptionId, err ->
+            logger.warn(
+                "Scheduled subscription sync failed (subscriptionId={}): {}",
+                subscriptionId ?: "loader",
+                err.javaClass.simpleName,
+            )
+        },
     )
 
     val webViewFetcher: WebViewFetcher? = webViewFetcherOverride
@@ -359,6 +422,48 @@ class AppServices(
     private val ownsBookSourceRunner: Boolean = bookSourceRunnerOverride == null
     val bookSourceRunner: BookSourceRunner = bookSourceRunnerOverride ?: BookSourceRunner()
 
+    init {
+        if (config.autoSyncEnabled) {
+            subscriptionSyncScheduler.startPeriodic(
+                checkIntervalMs = Duration.ofMinutes(config.autoSyncCheckMinutes.coerceIn(1L, 1440L)).toMillis(),
+                initialDelayMs = AUTO_SYNC_INITIAL_DELAY_MS,
+            )
+        }
+        if (config.autoProbeEnabled) {
+            sourceProbeScheduler.startPeriodic(
+                intervalMs = Duration.ofHours(config.autoProbeIntervalHours.coerceIn(1, 168).toLong()).toMillis(),
+                initialDelayMs = AUTO_PROBE_INITIAL_DELAY_MS,
+                runOnce = {
+                    runScheduledPublicSourceProbe()
+                },
+                onError = { err ->
+                    logger.warn("Scheduled PUBLIC source probe failed: {}", err.javaClass.simpleName)
+                },
+            )
+        }
+    }
+
+    suspend fun runScheduledPublicSourceProbe(): SourceProbeResponse {
+        val enabledPublicRows = dbQuery(dbHandle.database) {
+            BookSourcesTable.selectAll()
+                .where {
+                    (BookSourcesTable.scope eq "PUBLIC") and
+                        (BookSourcesTable.enabled eq true)
+                }
+                .orderBy(BookSourcesTable.id to SortOrder.ASC)
+                .toList()
+        }
+        val response = executeSourceProbeBatch(
+            rows = enabledPublicRows,
+            keyword = config.autoProbeKeyword,
+            autoDisableEnabled = true,
+            failureThreshold = config.autoProbeFailureThreshold,
+            callerUserId = null,
+        )
+        lastProbeAt.set(System.currentTimeMillis())
+        return response
+    }
+
     /**
      * Constructs a fresh isolated execution context scoped strictly to one `(userId, sourceId)` call.
      * Cookies, login headers, source variables, and Rhino cache bridges are never shared across users.
@@ -421,6 +526,8 @@ class AppServices(
     override fun close() {
         closeQuietly { cacheEvictionJob.cancel() }
         closeQuietly { maintenanceScope.cancel() }
+        closeQuietly { subscriptionSyncScheduler.close() }
+        closeQuietly { sourceProbeScheduler.close() }
         closeQuietly { bookUpdateScheduler.close() }
         closeQuietly { chapterPrefetcher.close() }
         if (ownsBookSourceRunner) {
@@ -444,6 +551,8 @@ class AppServices(
         const val HEALTH_PERSIST_DEBOUNCE_MS: Long = 5_000L
         const val SOURCE_STATE_LOCK_STRIPES: Int = 256
         const val BOOK_UPDATE_COOLDOWN_MS: Long = 60_000L
+        const val AUTO_SYNC_INITIAL_DELAY_MS: Long = 60_000L
+        const val AUTO_PROBE_INITIAL_DELAY_MS: Long = 120_000L
         val stateJson: Json = Json { ignoreUnknownKeys = true }
     }
 }

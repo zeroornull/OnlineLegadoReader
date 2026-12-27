@@ -51,6 +51,8 @@ cp .env.example .env
 
 > **Local TUN / Fake-IP Proxy (optional):** If self-hosting behind Clash/Mihomo/Sing-box in Fake-IP mode, you may opt in via `SSRF_ALLOW_FAKE_IP=true` (allows only RFC 2544 `198.18.0.0/15` and RFC 5180 `2001:2::/48`; real private, loopback, and metadata ranges stay blocked) and/or configure `OUTBOUND_PROXY_URL=http://127.0.0.1:7890` (plaintext `http://host:port` with optional Basic auth). Leave `SSRF_ALLOW_FAKE_IP=false` on public cloud servers.
 
+> **Automated Book-Source Maintenance (optional):** Scheduled subscription sync is enabled by default (`AUTO_SUBSCRIPTION_SYNC_ENABLED=true`, checked every `AUTO_SUBSCRIPTION_SYNC_CHECK_MINUTES=5` minutes; only syncs enabled subscriptions with `syncIntervalMinutes >= 15`). Scheduled PUBLIC source probing is opt-in (`AUTO_PROBE_ENABLED=false`, `AUTO_PROBE_INTERVAL_HOURS=12`, `AUTO_PROBE_FAILURE_THRESHOLD=3`, `AUTO_PROBE_KEYWORD=星`). See `.env.example` for valid bounds.
+
 ### 2. Local Development
 
 **Backend (JDK 25+):**

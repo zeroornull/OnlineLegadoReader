@@ -94,6 +94,12 @@ data class BookSourceDto(
     val avgLatencyMs: Int,
     val failStreak: Int,
     val updatedAt: Long,
+    val lastCheckedAt: Long? = null,
+    val lastCheckStatus: String? = null,
+    val lastCheckError: String? = null,
+    val lastCheckLatencyMs: Int? = null,
+    val consecutiveCheckFailures: Int = 0,
+    val autoDisabledAt: Long? = null,
 )
 
 @Serializable
@@ -110,6 +116,12 @@ data class BookSourceDetailDto(
     val failStreak: Int,
     val updatedAt: Long,
     val rawJson: String,
+    val lastCheckedAt: Long? = null,
+    val lastCheckStatus: String? = null,
+    val lastCheckError: String? = null,
+    val lastCheckLatencyMs: Int? = null,
+    val consecutiveCheckFailures: Int = 0,
+    val autoDisabledAt: Long? = null,
 )
 
 @Serializable
@@ -596,4 +608,68 @@ data class GcOrphanBooksResponse(
 data class MigrateLegacyStateResponse(
     val migratedCount: Int,
     val remainingCount: Int,
+)
+
+// ---------- Phase 4: Book Source Probe & Automation DTOs ----------
+
+@Serializable
+data class SourceProbeRequest(
+    val scope: String = "PRIVATE",
+    val sourceIds: List<Long>? = null,
+    val keyword: String? = null,
+    val autoDisable: Boolean = true,
+    val failureThreshold: Int? = null,
+)
+
+@Serializable
+data class SourceProbeSingleRequest(
+    val keyword: String? = null,
+    val autoDisable: Boolean = true,
+    val failureThreshold: Int? = null,
+)
+
+@Serializable
+data class SourceProbeItemDto(
+    val sourceId: Long,
+    val sourceName: String,
+    val status: String,
+    val matchedCount: Int,
+    val latencyMs: Long,
+    val error: String? = null,
+    val consecutiveFailures: Int,
+    val autoDisabled: Boolean,
+    val enabled: Boolean,
+)
+
+@Serializable
+data class SourceProbeResponse(
+    val total: Int,
+    val ok: Int,
+    val empty: Int,
+    val timeout: Int,
+    val ssrfBlocked: Int,
+    val error: Int,
+    val autoDisabledCount: Int,
+    val elapsedMs: Long,
+    val items: List<SourceProbeItemDto>,
+)
+
+@Serializable
+data class SourceProbeSummaryDto(
+    val total: Int,
+    val enabled: Int,
+    val autoDisabled: Int,
+    val healthy: Int,
+    val failing: Int,
+    val neverChecked: Int,
+)
+
+@Serializable
+data class SourceAutomationStatusDto(
+    val autoSyncEnabled: Boolean,
+    val autoProbeEnabled: Boolean,
+    val autoProbeIntervalHours: Int,
+    val autoProbeFailureThreshold: Int,
+    val lastProbeAt: Long? = null,
+    val lastSyncTickAt: Long? = null,
 )

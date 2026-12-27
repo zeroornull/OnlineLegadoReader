@@ -147,13 +147,15 @@ fun Route.registerApiRoutes(services: AppServices) {
         return principal
     }
 
-    fun sourceToDto(row: ResultRow): BookSourceDto {
+    fun sourceToDto(row: ResultRow, isAdmin: Boolean): BookSourceDto {
         val idStr = row[BookSourcesTable.id].toString()
         val snap = services.sourceHealthTracker.snapshot(idStr)
         val hasLiveMetrics = snap.successCount > 0L || snap.failureCount > 0L || snap.failStreak > 0
+        val scope = row[BookSourcesTable.scope]
+        val maskedCheckError = if (scope == "PUBLIC" && !isAdmin) null else row[BookSourcesTable.lastCheckError]
         return BookSourceDto(
             id = row[BookSourcesTable.id],
-            scope = row[BookSourcesTable.scope],
+            scope = scope,
             ownerId = row[BookSourcesTable.ownerId],
             sourceUrl = row[BookSourcesTable.sourceUrl],
             name = row[BookSourcesTable.name],
@@ -167,25 +169,17 @@ fun Route.registerApiRoutes(services: AppServices) {
             },
             failStreak = if (hasLiveMetrics) snap.failStreak else row[BookSourcesTable.failStreak],
             updatedAt = row[BookSourcesTable.updatedAt],
+            lastCheckedAt = row[BookSourcesTable.lastCheckedAt],
+            lastCheckStatus = row[BookSourcesTable.lastCheckStatus],
+            lastCheckError = maskedCheckError,
+            lastCheckLatencyMs = row[BookSourcesTable.lastCheckLatencyMs],
+            consecutiveCheckFailures = row[BookSourcesTable.consecutiveCheckFailures],
+            autoDisabledAt = row[BookSourcesTable.autoDisabledAt],
         )
     }
 
     suspend fun persistSourceHealth(sourceId: Long) {
-        val snap = services.sourceHealthTracker.snapshot(sourceId.toString())
-        val now = System.currentTimeMillis()
-        if (!services.shouldPersistSourceHealth(sourceId, snap.failStreak, now)) {
-            return
-        }
-        dbQuery(db) {
-            BookSourcesTable.update({ BookSourcesTable.id eq sourceId }) {
-                it[healthScore] = snap.healthScore
-                if (snap.successCount > 0L) {
-                    it[avgLatencyMs] = snap.avgLatencyMs.toInt().coerceAtLeast(0)
-                }
-                it[failStreak] = snap.failStreak
-                it[updatedAt] = now
-            }
-        }
+        services.persistSourceHealthIfNeeded(sourceId)
     }
 
     suspend fun authorizeBookRow(bookId: Long, principal: AuthPrincipal): ResultRow {
@@ -566,7 +560,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                             (BookSourcesTable.scope eq "PUBLIC") or
                                 ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
                         }
-                        .map(::sourceToDto)
+                        .map { sourceToDto(it, principal.isAdmin) }
                 }
                 call.respond(sources)
             }
@@ -796,6 +790,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                 )
             }
 
+            registerSourceProbeRoutes(
+                services = services,
+                requireSessionAuth = { call -> call.requireSessionAuth() },
+            )
+
             get("/{id}") {
                 val principal = call.requireSessionAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
@@ -814,7 +813,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     throw AuthException(403, "Cannot access another user's PRIVATE source")
                 }
 
-                val dto = sourceToDto(row)
+                val dto = sourceToDto(row, principal.isAdmin)
                 call.respond(
                     BookSourceDetailDto(
                         id = dto.id,
@@ -829,6 +828,12 @@ fun Route.registerApiRoutes(services: AppServices) {
                         failStreak = dto.failStreak,
                         updatedAt = dto.updatedAt,
                         rawJson = row[BookSourcesTable.rawJson],
+                        lastCheckedAt = dto.lastCheckedAt,
+                        lastCheckStatus = dto.lastCheckStatus,
+                        lastCheckError = dto.lastCheckError,
+                        lastCheckLatencyMs = dto.lastCheckLatencyMs,
+                        consecutiveCheckFailures = dto.consecutiveCheckFailures,
+                        autoDisabledAt = dto.autoDisabledAt,
                     ),
                 )
             }
@@ -864,11 +869,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                     null
                 }
 
-                val (updatedRow, shouldResetHealth) = try {
+                val (updatedRow, reEnabled, shouldResetHealth) = try {
                     dbQuery(db, maxAttempts = 1) {
                         val existing = BookSourcesTable.selectAll()
                             .where { BookSourcesTable.id eq id }
-                            .firstOrNull() ?: return@dbQuery null to false
+                            .firstOrNull() ?: return@dbQuery Triple(null, false, false)
 
                         val currentScope = existing[BookSourcesTable.scope]
                         val currentOwner = existing[BookSourcesTable.ownerId]
@@ -956,7 +961,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                         val refreshed = BookSourcesTable.selectAll()
                             .where { BookSourcesTable.id eq id }
                             .first()
-                        refreshed to (definitionChanged || reEnabled)
+                        Triple(refreshed, reEnabled, definitionChanged || reEnabled)
                     }
                 } catch (e: Exception) {
                     if (isUniqueConstraintViolation(e)) {
@@ -967,12 +972,24 @@ fun Route.registerApiRoutes(services: AppServices) {
                 if (updatedRow == null) {
                     throw AuthException(404, "Source not found")
                 }
+                val finalRow = if (reEnabled) {
+                    withContext(Dispatchers.IO) {
+                        services.sourceProbeRepo.resetProbeStateOnManualEnable(id)
+                    }
+                    dbQuery(db) {
+                        BookSourcesTable.selectAll()
+                            .where { BookSourcesTable.id eq id }
+                            .first()
+                    }
+                } else {
+                    updatedRow
+                }
                 if (shouldResetHealth) {
                     services.sourceHealthTracker.reset(id.toString())
                     services.clearSourceHealthPersistState(id)
                 }
 
-                call.respond(sourceToDto(updatedRow))
+                call.respond(sourceToDto(finalRow, principal.isAdmin))
             }
 
             delete("/{id}") {
