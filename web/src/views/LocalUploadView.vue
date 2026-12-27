@@ -29,6 +29,7 @@ const uploadedBytes = ref(0)
 const totalBytes = ref(0)
 const error = ref('')
 const notice = ref('')
+const downloadingBookId = ref<number | null>(null)
 const lastUploaded = ref<LocalBookDto | null>(null)
 let activeUpload: UploadHandle | null = null
 
@@ -120,6 +121,24 @@ async function upload() {
 
 function cancelUpload() {
   activeUpload?.abort()
+}
+
+async function downloadBook(book: LocalBookDto) {
+  if (downloadingBookId.value !== null) return
+  downloadingBookId.value = book.id
+  error.value = ''
+  notice.value = ''
+  try {
+    const filename = await api.downloadLocalBookBlob(book.id, {
+      title: book.name,
+      type: book.type,
+    })
+    notice.value = `已开始下载：${filename}`
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : `下载《${book.name}》失败`
+  } finally {
+    downloadingBookId.value = null
+  }
 }
 
 async function deleteBook(book: LocalBookDto) {
@@ -261,20 +280,28 @@ onBeforeUnmount(() => {
             <span class="muted" style="font-size: 0.78rem">
               {{ formatSize(book.fileSize) }} · {{ formatRelativeTime(book.updatedAt) }}
             </span>
-            <div class="row" style="justify-content: space-between; gap: 6px; margin-top: 4px">
+            <div class="shelf-card-actions" style="margin-top: 4px">
               <RouterLink
                 :to="{
                   name: 'reader',
                   params: { bookId: book.id },
                   query: { type: book.type, title: book.name },
                 }"
-                style="flex: 1"
+                style="flex: 1; min-width: 52px"
               >
                 <button type="button" class="btn-sm" style="width: 100%">阅读</button>
               </RouterLink>
               <button
                 type="button"
-                class="btn-ghost btn-sm"
+                class="btn-ghost btn-xs"
+                :disabled="downloadingBookId === book.id"
+                @click="downloadBook(book)"
+              >
+                {{ downloadingBookId === book.id ? '下载中...' : '下载' }}
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
                 style="color: var(--danger)"
                 @click="deleteBook(book)"
               >

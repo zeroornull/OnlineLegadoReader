@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   api,
   isOptionalEndpointError,
+  type ArchiveBookResponse,
   type BookmarkDto,
   type BookshelfItemDto,
   type BookType,
@@ -12,6 +13,7 @@ import {
   type HighlightDto,
   type SwitchCandidateDto,
 } from '../api/client'
+import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import EpubReaderPane from '../components/EpubReaderPane.vue'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet.vue'
 import StatusBanner from '../components/StatusBanner.vue'
@@ -34,8 +36,10 @@ import {
 import {
   buildSwitchedReaderQuery,
   formatDateTime,
+  formatFallbackBadge,
   splitParagraphs,
   stripLeadingDuplicateHeading,
+  type FallbackBadgeInput,
 } from '../utils/format'
 
 const route = useRoute()
@@ -60,12 +64,17 @@ const tocOpen = ref(false)
 const settingsOpen = ref(false)
 const bookmarksOpen = ref(false)
 const switchSourceOpen = ref(false)
+const archiveOpen = ref(false)
 const currentSourceId = ref<number | null>(null)
 
 // Text reader state (LOCAL_TXT & ONLINE)
 const chapters = ref<ChapterMetaDto[]>([])
 const currentChapterIdx = ref(0)
 const chapterTitle = ref('')
+const chapterFallback = ref<FallbackBadgeInput | null>(null)
+const fallbackBadgeLabel = computed(() =>
+  resolvedType.value === 'ONLINE' ? formatFallbackBadge(chapterFallback.value) : null,
+)
 const paragraphs = ref<string[]>([])
 const displayParagraphs = computed(() =>
   stripLeadingDuplicateHeading(chapterTitle.value, paragraphs.value),
@@ -454,13 +463,29 @@ async function flushProgress(useKeepalive = false) {
 }
 
 // ---------- Chapter Fetchers & Cache ----------
-async function fetchChapterFromNetwork(idx: number): Promise<{ title: string; content: string; paragraphs?: string[] }> {
+async function fetchChapterFromNetwork(idx: number): Promise<{
+  title: string
+  content: string
+  paragraphs?: string[]
+  fallbackUsed?: boolean
+  fallbackSourceName?: string | null
+  fallbackReason?: string | null
+  originalSourceName?: string | null
+}> {
   if (resolvedType.value === 'LOCAL_TXT') {
     const res = await api.getTxtChapter(bookId.value, idx)
     return { title: res.title, content: res.content }
   }
-  const res = await api.getBookChapter(bookId.value, idx)
-  return { title: res.title, content: res.content, paragraphs: res.paragraphs }
+  const res = await api.getBookChapter(bookId.value, idx, { fallback: prefs.silentFallback })
+  return {
+    title: res.title,
+    content: res.content,
+    paragraphs: res.paragraphs,
+    fallbackUsed: res.fallbackUsed,
+    fallbackSourceName: res.fallbackSourceName,
+    fallbackReason: res.fallbackReason,
+    originalSourceName: res.originalSourceName,
+  }
 }
 
 async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {}) {
@@ -488,9 +513,15 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
 
   error.value = ''
   servedFromCache.value = false
+  chapterFallback.value = null
   const userId = auth.user?.id
   const activeBookKey = bookKey.value
-  const cached = userId !== undefined ? await chapterCache.get(userId, activeBookKey, idx) : null
+  const rawCached = userId !== undefined ? await chapterCache.get(userId, activeBookKey, idx) : null
+  // When silent fallback is disabled, never serve a cached fallback entry inconsistently.
+  const cached =
+    rawCached && !(resolvedType.value === 'ONLINE' && !prefs.silentFallback && rawCached.fallbackUsed)
+      ? rawCached
+      : null
   if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
     return
   }
@@ -500,6 +531,15 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
     chapterTitle.value = cached.title
     paragraphs.value = cached.paragraphs
     servedFromCache.value = true
+    chapterFallback.value =
+      resolvedType.value === 'ONLINE' && cached.fallbackUsed
+        ? {
+            fallbackUsed: cached.fallbackUsed,
+            fallbackSourceName: cached.fallbackSourceName,
+            fallbackReason: cached.fallbackReason,
+            originalSourceName: cached.originalSourceName,
+          }
+        : null
     loading.value = false
   } else {
     loading.value = true
@@ -512,12 +552,22 @@ async function loadTextChapter(idx: number, opts: { goToLastPage?: boolean } = {
         fetched.paragraphs && fetched.paragraphs.length > 0
           ? fetched.paragraphs
           : splitParagraphs(fetched.content)
+      const fallbackMeta =
+        resolvedType.value === 'ONLINE' && fetched.fallbackUsed
+          ? {
+              fallbackUsed: true,
+              fallbackSourceName: fetched.fallbackSourceName ?? null,
+              fallbackReason: fetched.fallbackReason ?? null,
+              originalSourceName: fetched.originalSourceName ?? null,
+            }
+          : undefined
       currentChapterIdx.value = idx
       chapterTitle.value = fetched.title
       paragraphs.value = paras
       servedFromCache.value = false
+      chapterFallback.value = fallbackMeta ?? null
       if (userId !== undefined && auth.user?.id === userId) {
-        await chapterCache.put(userId, activeBookKey, idx, fetched.title, paras)
+        await chapterCache.put(userId, activeBookKey, idx, fetched.title, paras, fallbackMeta)
       }
     } catch (e) {
       if (activeRunGen !== readerInitGen || bookId.value !== activeBookId || switchingFromBookId === activeBookId) {
@@ -940,6 +990,8 @@ function exportBookAnnotations(ext: 'md' | 'txt') {
 
 // ---------- Keyboard Shortcuts ----------
 function handleKeydown(ev: KeyboardEvent) {
+  // ArchiveBookModal manages its own Escape behavior (locked while archiving)
+  if (archiveOpen.value) return
   if (ev.key === 'Escape') {
     if (switchSourceOpen.value || bookmarksOpen.value || tocOpen.value || settingsOpen.value) {
       ev.preventDefault()
@@ -981,6 +1033,7 @@ function handleKeydown(ev: KeyboardEvent) {
 
 async function handleSourceSwitched(switched: BookshelfItemDto, candidate: SwitchCandidateDto) {
   switchSourceOpen.value = false
+  chapterFallback.value = null
   const oldBookId = bookId.value
   const oldBookKey = bookKey.value
   const nextBookId = switched.bookId
@@ -1069,6 +1122,10 @@ async function handleSourceSwitched(switched: BookshelfItemDto, candidate: Switc
   }
 }
 
+function handleBookArchived(_result: ArchiveBookResponse) {
+  void bookshelf.load(true)
+}
+
 function handleVisibilityChange() {
   if (document.visibilityState === 'hidden') {
     void flushProgress(true)
@@ -1104,6 +1161,8 @@ async function initReader() {
   epubPct.value = 0
   error.value = ''
   optionalNotice.value = ''
+  chapterFallback.value = null
+  archiveOpen.value = false
   chapters.value = []
   paragraphs.value = []
   epubToc.value = []
@@ -1241,6 +1300,16 @@ watch(
 )
 
 watch(
+  () => prefs.silentFallback,
+  (enabled) => {
+    if (resolvedType.value !== 'ONLINE' || loading.value || chapters.value.length === 0) return
+    if ((!enabled && chapterFallback.value?.fallbackUsed) || (enabled && Boolean(error.value))) {
+      void loadTextChapter(currentChapterIdx.value)
+    }
+  },
+)
+
+watch(
   () => auth.isAuthenticated,
   (isAuth) => {
     if (!isAuth) {
@@ -1313,6 +1382,15 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="row" style="gap: 6px; flex-wrap: nowrap">
+          <button
+            v-if="resolvedType === 'ONLINE'"
+            type="button"
+            class="reader-icon-btn"
+            title="归档为本地 EPUB / TXT"
+            @click="archiveOpen = true"
+          >
+            归档
+          </button>
           <button
             v-if="resolvedType === 'ONLINE'"
             type="button"
@@ -1393,48 +1471,60 @@ onBeforeUnmount(() => {
 
       <!-- Text reader: Paged mode -->
       <div v-else-if="prefs.mode === 'paged'" ref="pagedViewportRef" class="reader-paged-viewport">
-        <div v-if="loading" class="reader-skeleton">
-          <div class="skeleton-line" style="width: 48%; height: 26px" />
-          <div class="skeleton-line" />
-          <div class="skeleton-line" />
-          <div class="skeleton-line" style="width: 86%" />
-          <div class="skeleton-line" />
+        <div v-if="!loading && fallbackBadgeLabel" class="reader-fallback-wrap reader-fallback-paged" @click.stop>
+          <button
+            type="button"
+            class="reader-fallback-badge"
+            :title="chapterFallback?.fallbackReason || '点击打开换源，可永久切换至备用书源'"
+            @click="switchSourceOpen = true"
+          >
+            {{ fallbackBadgeLabel }}
+          </button>
         </div>
-        <article
-          v-else
-          ref="pagedContentRef"
-          class="reader-paged-columns"
-          :style="pagedColumnStyle"
-        >
-          <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
-          <p
-            v-for="(para, i) in displayParagraphs"
-            :key="i"
-            :ref="(el) => setParagraphRef(i, el)"
-            class="reader-paragraph"
-            :class="paragraphClasses(i)"
-          >{{ para }}</p>
-        </article>
+        <div class="reader-paged-stage">
+          <div v-if="loading" class="reader-skeleton">
+            <div class="skeleton-line" style="width: 48%; height: 26px" />
+            <div class="skeleton-line" />
+            <div class="skeleton-line" />
+            <div class="skeleton-line" style="width: 86%" />
+            <div class="skeleton-line" />
+          </div>
+          <article
+            v-else
+            ref="pagedContentRef"
+            class="reader-paged-columns"
+            :style="pagedColumnStyle"
+          >
+            <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
+            <p
+              v-for="(para, i) in displayParagraphs"
+              :key="i"
+              :ref="(el) => setParagraphRef(i, el)"
+              class="reader-paragraph"
+              :class="paragraphClasses(i)"
+            >{{ para }}</p>
+          </article>
 
-        <!-- Left / Center / Right tap zones -->
-        <button
-          type="button"
-          class="tap-zone tap-left"
-          aria-label="上一页"
-          @click="handleTextTapZone('left')"
-        />
-        <button
-          type="button"
-          class="tap-zone tap-center"
-          aria-label="显隐工具栏"
-          @click="handleTextTapZone('center')"
-        />
-        <button
-          type="button"
-          class="tap-zone tap-right"
-          aria-label="下一页"
-          @click="handleTextTapZone('right')"
-        />
+          <!-- Left / Center / Right tap zones -->
+          <button
+            type="button"
+            class="tap-zone tap-left"
+            aria-label="上一页"
+            @click="handleTextTapZone('left')"
+          />
+          <button
+            type="button"
+            class="tap-zone tap-center"
+            aria-label="显隐工具栏"
+            @click="handleTextTapZone('center')"
+          />
+          <button
+            type="button"
+            class="tap-zone tap-right"
+            aria-label="下一页"
+            @click="handleTextTapZone('right')"
+          />
+        </div>
 
         <div class="reader-mini-footer">
           <span class="ellipsis">{{ chapterTitle }}</span>
@@ -1460,6 +1550,16 @@ onBeforeUnmount(() => {
         </div>
         <article v-else class="reader-article">
           <h2 class="reader-chapter-heading">{{ chapterTitle }}</h2>
+          <div v-if="fallbackBadgeLabel" class="reader-fallback-wrap" @click.stop>
+            <button
+              type="button"
+              class="reader-fallback-badge"
+              :title="chapterFallback?.fallbackReason || '点击打开换源，可永久切换至备用书源'"
+              @click="switchSourceOpen = true"
+            >
+              {{ fallbackBadgeLabel }}
+            </button>
+          </div>
           <p
             v-for="(para, i) in displayParagraphs"
             :key="i"
@@ -1655,6 +1755,15 @@ onBeforeUnmount(() => {
       :current-source-id="currentSourceId"
       @close="switchSourceOpen = false"
       @switched="handleSourceSwitched"
+    />
+
+    <!-- Archive Online Book Modal -->
+    <ArchiveBookModal
+      :open="archiveOpen"
+      :book-id="bookId"
+      :book-title="bookTitle"
+      @close="archiveOpen = false"
+      @archived="handleBookArchived"
     />
 
     <!-- Bookmarks, Highlights & Notes Drawer -->

@@ -202,6 +202,26 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
               </label>
             </div>
 
+            <!-- Silent fallback toggle -->
+            <label v-if="!isEpub" class="switch-row">
+              <div class="switch-text">
+                <span class="setting-label" style="min-width: 0; font-weight: 500">缺章自动补源</span>
+                <span class="switch-hint">主书源缺章或报错时自动尝试备用书源，关闭后仅请求当前书源</span>
+              </div>
+              <span class="switch-control">
+                <input
+                  v-model="prefs.silentFallback"
+                  type="checkbox"
+                  role="switch"
+                  class="switch-input"
+                  aria-label="缺章自动补源"
+                />
+                <span class="switch-track" aria-hidden="true">
+                  <span class="switch-thumb" />
+                </span>
+              </span>
+            </label>
+
             <!-- Offline cache info -->
             <div v-if="!isEpub && cacheStats" class="cache-row">
               <span class="muted" style="font-size: 0.82rem">

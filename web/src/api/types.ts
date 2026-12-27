@@ -151,6 +151,10 @@ export interface ChapterContentDto {
   paragraphs?: string[]
   sourceName?: string | null
   cached?: boolean
+  fallbackUsed?: boolean
+  fallbackSourceName?: string | null
+  fallbackReason?: string | null
+  originalSourceName?: string | null
 }
 
 export interface LocalBookDto {
@@ -599,4 +603,22 @@ export interface SourceAutomationStatusDto {
   autoProbeFailureThreshold: number
   lastProbeAt: number | null
   lastSyncTickAt: number | null
+}
+
+// ---------- Phase 5: Silent Fallback & Offline Archive ----------
+
+export type ArchiveFormat = 'EPUB' | 'TXT'
+
+export interface ArchiveBookPayload {
+  format: ArchiveFormat
+  maxChapters?: number
+}
+
+export interface ArchiveBookResponse {
+  localBook: LocalBookDto
+  archivedChapters: number
+  skippedChapters: number
+  failedChapters: number
+  fallbackChapters: number
+  format: ArchiveFormat
 }

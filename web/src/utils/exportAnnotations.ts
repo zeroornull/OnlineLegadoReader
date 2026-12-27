@@ -40,10 +40,10 @@ const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g
  */
 export function sanitizeExportFilename(
   rawTitle: string,
-  ext: 'md' | 'txt',
+  ext: 'md' | 'txt' | 'epub',
   fallbackBase = 'book-annotations',
 ): string {
-  const safeExt = ext === 'txt' ? 'txt' : 'md'
+  const safeExt = ext === 'txt' || ext === 'epub' ? ext : 'md'
   let cleaned = (rawTitle ?? '')
     .replace(CONTROL_CHARS_RE, '')
     .replace(FORBIDDEN_FILENAME_CHARS_RE, '_')

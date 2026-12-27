@@ -88,6 +88,7 @@ interface PrefsState {
   textIndent: boolean
   mode: ReaderMode
   autoHideToolbar: boolean
+  silentFallback: boolean
   uiTheme: UiTheme
 }
 
@@ -101,6 +102,7 @@ const DEFAULTS: PrefsState = {
   textIndent: true,
   mode: 'scroll',
   autoHideToolbar: true,
+  silentFallback: true,
   uiTheme: 'system',
 }
 
@@ -127,6 +129,7 @@ function loadPrefs(): PrefsState {
       textIndent: typeof p.textIndent === 'boolean' ? p.textIndent : DEFAULTS.textIndent,
       mode: p.mode && validModes.includes(p.mode) ? p.mode : DEFAULTS.mode,
       autoHideToolbar: typeof p.autoHideToolbar === 'boolean' ? p.autoHideToolbar : DEFAULTS.autoHideToolbar,
+      silentFallback: typeof p.silentFallback === 'boolean' ? p.silentFallback : DEFAULTS.silentFallback,
       uiTheme: p.uiTheme && validUiThemes.includes(p.uiTheme) ? p.uiTheme : DEFAULTS.uiTheme,
     }
   } catch {
@@ -145,6 +148,7 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
   const textIndent = ref<boolean>(initial.textIndent)
   const mode = ref<ReaderMode>(initial.mode)
   const autoHideToolbar = ref<boolean>(initial.autoHideToolbar)
+  const silentFallback = ref<boolean>(initial.silentFallback)
   const uiTheme = ref<UiTheme>(initial.uiTheme)
 
   const themeSpec = computed<ReaderThemeSpec>(
@@ -162,6 +166,7 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
     textIndent.value = DEFAULTS.textIndent
     mode.value = DEFAULTS.mode
     autoHideToolbar.value = DEFAULTS.autoHideToolbar
+    silentFallback.value = DEFAULTS.silentFallback
   }
 
   function applyUiTheme() {
@@ -180,6 +185,7 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
       textIndent,
       mode,
       autoHideToolbar,
+      silentFallback,
       uiTheme,
     ],
     () => {
@@ -193,6 +199,7 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
         textIndent: textIndent.value,
         mode: mode.value,
         autoHideToolbar: autoHideToolbar.value,
+        silentFallback: silentFallback.value,
         uiTheme: uiTheme.value,
       }
       try {
@@ -215,6 +222,7 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
     textIndent,
     mode,
     autoHideToolbar,
+    silentFallback,
     uiTheme,
     themeSpec,
     fontFamilyCss,
