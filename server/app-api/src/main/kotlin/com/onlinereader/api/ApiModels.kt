@@ -198,6 +198,10 @@ data class ChapterContentDto(
     val paragraphs: List<String> = emptyList(),
     val sourceName: String? = null,
     val cached: Boolean = false,
+    val fallbackUsed: Boolean = false,
+    val fallbackSourceName: String? = null,
+    val fallbackReason: String? = null,
+    val originalSourceName: String? = null,
 )
 
 @Serializable
@@ -672,4 +676,22 @@ data class SourceAutomationStatusDto(
     val autoProbeFailureThreshold: Int,
     val lastProbeAt: Long? = null,
     val lastSyncTickAt: Long? = null,
+)
+
+// ---------- Phase 5: Silent Fallback & Offline Archive DTOs ----------
+
+@Serializable
+data class ArchiveBookRequest(
+    val format: String = "EPUB",
+    val maxChapters: Int = 200,
+)
+
+@Serializable
+data class ArchiveBookResponse(
+    val localBook: LocalBookDto,
+    val archivedChapters: Int,
+    val skippedChapters: Int,
+    val failedChapters: Int,
+    val fallbackChapters: Int,
+    val format: String,
 )

@@ -5,10 +5,12 @@ import com.onlinereader.cache.CachedChapter
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.CachedTocEntry
 import com.onlinereader.cache.ChapterCacheKey
+import com.onlinereader.crawler.PrimaryChapterOutcome
 import com.onlinereader.crawler.SearchSourceEvent
 import com.onlinereader.crawler.SearchSourceTarget
 import com.onlinereader.crawler.SsrfBlockedException
 import com.onlinereader.crawler.SsrfGuard
+import com.onlinereader.crawler.SuspiciousChapterDetector
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.BooksTable
 import com.onlinereader.db.BookshelfItemsTable
@@ -109,7 +111,7 @@ private data class SourceRecord(
     val parsed: BookSource,
 )
 
-private data class OnlineBookContext(
+internal data class OnlineBookContext(
     val bookId: Long,
     val bookUrl: String,
     val sourceRow: ResultRow,
@@ -392,7 +394,12 @@ fun Route.registerApiRoutes(services: AppServices) {
                 content = result.content,
                 fetchedAt = System.currentTimeMillis(),
             )
-            services.chapterCache.put(cached)
+            val assessment = SuspiciousChapterDetector.assess(cached.content)
+            val shouldCachePrimary = assessment.reason != SuspiciousChapterDetector.REASON_EMPTY_CONTENT &&
+                assessment.reason != SuspiciousChapterDetector.REASON_PLACEHOLDER_TEXT
+            if (shouldCachePrimary) {
+                services.chapterCache.put(cached)
+            }
             return cached
         } catch (se: SsrfBlockedException) {
             throw se
@@ -1612,6 +1619,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                     }
 
                     "ONLINE" -> {
+                        val fallbackParam = call.request.queryParameters["fallback"]?.trim()?.lowercase()
+                        val allowFallback = fallbackParam != "false" && fallbackParam != "0"
+
                         val ctx = resolveOnlineBookContext(row, principal)
                         val toc = loadOrFetchOnlineToc(ctx, principal)
                         val entry = toc.chapters.getOrNull(idx)
@@ -1620,8 +1630,13 @@ fun Route.registerApiRoutes(services: AppServices) {
                             throw AuthException(400, "Volume header entry has no readable chapter content")
                         }
                         val cacheKey = buildChapterCacheKey(ctx, entry.url, principal.userId)
+                        val primarySourceName = ctx.sourceRow[BookSourcesTable.name]
+                        val bookTitle = toc.title?.takeIf { it.isNotBlank() } ?: row[BooksTable.name]
+                        val bookAuthor = toc.author?.takeIf { it.isNotBlank() } ?: row[BooksTable.author]
+                        val readableTargetIndex = toc.chapters.take(entry.index).count { !it.isVolume && it.url.isNotBlank() }
 
                         var servedFromCache = true
+                        var primaryError: Exception? = null
                         val cachedChapter = services.chapterCache.get(cacheKey) ?: run {
                             servedFromCache = false
                             try {
@@ -1636,9 +1651,48 @@ fun Route.registerApiRoutes(services: AppServices) {
                                 throw se
                             } catch (e: Exception) {
                                 SsrfGuard.unwrapSsrfException(e)?.let { throw it }
-                                val hideDetail = ctx.cacheScope == CacheScope.PUBLIC && !principal.isAdmin
-                                throw AuthException(502, sanitizeUpstreamError(e, hideDetail, "Failed to fetch chapter"))
+                                primaryError = e
+                                null
                             }
+                        }
+
+                        if (cachedChapter == null) {
+                            val err = primaryError!!
+                            if (allowFallback) {
+                                val resolved = resolveChapterFallback(
+                                    services = services,
+                                    principal = principal,
+                                    ctx = ctx,
+                                    bookName = bookTitle,
+                                    bookAuthor = bookAuthor,
+                                    entry = entry,
+                                    readableTargetIndex = readableTargetIndex,
+                                    primaryOutcome = PrimaryChapterOutcome.Failure(
+                                        error = err.message ?: "primary_failed",
+                                        errorCode = err.javaClass.simpleName,
+                                    ),
+                                    alreadyHoldsSearchSlot = false,
+                                )
+                                if (resolved != null && resolved.fallbackUsed) {
+                                    call.respond(
+                                        ChapterContentDto(
+                                            index = entry.index,
+                                            title = resolved.title.ifBlank { entry.title },
+                                            content = resolved.content,
+                                            paragraphs = splitPlainParagraphs(resolved.content),
+                                            sourceName = resolved.resolvedSourceName,
+                                            cached = false,
+                                            fallbackUsed = true,
+                                            fallbackSourceName = resolved.resolvedSourceName,
+                                            fallbackReason = resolved.reason,
+                                            originalSourceName = primarySourceName,
+                                        ),
+                                    )
+                                    return@get
+                                }
+                            }
+                            val hideDetail = ctx.cacheScope == CacheScope.PUBLIC && !principal.isAdmin
+                            throw AuthException(502, sanitizeUpstreamError(err, hideDetail, "Failed to fetch chapter"))
                         }
 
                         // Asynchronous background prefetch for next readable chapters (skipping volume/blank-URL headers, M-6).
@@ -1669,13 +1723,48 @@ fun Route.registerApiRoutes(services: AppServices) {
                             }
                         }
 
+                        val primaryTitle = cachedChapter.title.ifBlank { entry.title }
+                        if (allowFallback && SuspiciousChapterDetector.assess(cachedChapter.content).isSuspicious) {
+                            val resolved = resolveChapterFallback(
+                                services = services,
+                                principal = principal,
+                                ctx = ctx,
+                                bookName = bookTitle,
+                                bookAuthor = bookAuthor,
+                                entry = entry,
+                                readableTargetIndex = readableTargetIndex,
+                                primaryOutcome = PrimaryChapterOutcome.Success(
+                                    content = cachedChapter.content,
+                                    title = primaryTitle,
+                                ),
+                                alreadyHoldsSearchSlot = false,
+                            )
+                            if (resolved != null && resolved.fallbackUsed) {
+                                call.respond(
+                                    ChapterContentDto(
+                                        index = entry.index,
+                                        title = resolved.title.ifBlank { entry.title },
+                                        content = resolved.content,
+                                        paragraphs = splitPlainParagraphs(resolved.content),
+                                        sourceName = resolved.resolvedSourceName,
+                                        cached = false,
+                                        fallbackUsed = true,
+                                        fallbackSourceName = resolved.resolvedSourceName,
+                                        fallbackReason = resolved.reason,
+                                        originalSourceName = primarySourceName,
+                                    ),
+                                )
+                                return@get
+                            }
+                        }
+
                         call.respond(
                             ChapterContentDto(
                                 index = entry.index,
-                                title = cachedChapter.title.ifBlank { entry.title },
+                                title = primaryTitle,
                                 content = cachedChapter.content,
                                 paragraphs = splitPlainParagraphs(cachedChapter.content),
-                                sourceName = ctx.sourceRow[BookSourcesTable.name],
+                                sourceName = primarySourceName,
                                 cached = servedFromCache,
                             ),
                         )
@@ -2264,6 +2353,15 @@ fun Route.registerApiRoutes(services: AppServices) {
             requireAuth = { call, scopes -> call.requireAuth(*scopes) },
             requireSessionAuth = { call -> call.requireSessionAuth() },
             authorizeBookRow = ::authorizeBookRow,
+        )
+        registerArchiveAndFallbackRoutes(
+            services = services,
+            requireSessionAuth = { call -> call.requireSessionAuth() },
+            authorizeBookRow = ::authorizeBookRow,
+            resolveOnlineBookContext = ::resolveOnlineBookContext,
+            loadOrFetchOnlineToc = ::loadOrFetchOnlineToc,
+            buildChapterCacheKey = ::buildChapterCacheKey,
+            fetchAndCacheOnlineChapter = ::fetchAndCacheOnlineChapter,
         )
 
         // Ensure unknown /api and /api/* endpoints always return JSON 404 instead of SPA index.html.

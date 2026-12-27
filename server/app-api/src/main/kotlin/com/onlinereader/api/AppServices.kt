@@ -8,6 +8,7 @@ import com.onlinereader.cache.ChapterPrefetcher
 import com.onlinereader.cache.FileL2ChapterStore
 import com.onlinereader.cache.TwoTierChapterCache
 import com.onlinereader.crawler.BookUpdateScheduler
+import com.onlinereader.crawler.ChapterFallbackResolver
 import com.onlinereader.crawler.HostRateLimiter
 import com.onlinereader.crawler.SafeHttpClient
 import com.onlinereader.crawler.SearchFanoutScheduler
@@ -28,9 +29,11 @@ import com.onlinereader.db.SecretCipher
 import com.onlinereader.db.SourceProbeRepository
 import com.onlinereader.db.UserHighlightRepository
 import com.onlinereader.db.UserSourceStateRepository
+import com.onlinereader.localbook.EpubArchiveWriter
 import com.onlinereader.localbook.EpubMetadataExtractor
 import com.onlinereader.localbook.EpubValidator
 import com.onlinereader.localbook.LocalBookStorage
+import com.onlinereader.localbook.TxtArchiveWriter
 import com.onlinereader.localbook.TxtBookIndexService
 import com.onlinereader.source.debug.BookSourceDebugger
 import com.onlinereader.source.http.CdpWebViewFetcher
@@ -275,6 +278,13 @@ class AppServices(
         validator = epubValidator,
         maxCoverBytes = config.maxCoverBytes,
     )
+    val epubArchiveWriter: EpubArchiveWriter = EpubArchiveWriter(
+        maxFileBytes = config.maxUploadBytes,
+        maxCoverBytes = config.maxCoverBytes,
+    )
+    val txtArchiveWriter: TxtArchiveWriter = TxtArchiveWriter(
+        maxFileBytes = config.maxUploadBytes,
+    )
 
     private val ownsHttpClient: Boolean = httpClientOverride == null
     val httpClient: SafeHttpClient = httpClientOverride ?: SafeHttpClient(
@@ -312,6 +322,13 @@ class AppServices(
 
     val sourceFallbackSelector: SourceFallbackSelector = SourceFallbackSelector(
         healthTracker = sourceHealthTracker,
+    )
+
+    val chapterFallbackResolver: ChapterFallbackResolver = ChapterFallbackResolver(
+        healthTracker = sourceHealthTracker,
+        maxFallbackSources = 3,
+        perSourceTimeoutMs = 3_500L,
+        totalTimeoutMs = 8_000L,
     )
 
     val sourceProbeScheduler: SourceProbeScheduler = SourceProbeScheduler(
