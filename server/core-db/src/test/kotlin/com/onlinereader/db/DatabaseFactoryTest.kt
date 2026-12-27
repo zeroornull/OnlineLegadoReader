@@ -824,5 +824,173 @@ class DatabaseFactoryTest {
             "CREATE INDEX IF NOT EXISTS idx_reading_daily_stats_book_id ON reading_daily_stats (book_id)",
             CREATE_READING_DAILY_STATS_BOOK_INDEX_SQL,
         )
+        assertTrue(POSTGRES_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL.contains("IF NOT EXISTS last_checked_at"))
+        assertTrue(SQLITE_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL.contains("last_checked_at"))
+        assertTrue(POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL.contains("IF NOT EXISTS last_check_status"))
+        assertTrue(SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL.contains("last_check_status"))
+        assertTrue(POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL.contains("IF NOT EXISTS last_check_error"))
+        assertTrue(SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL.contains("last_check_error"))
+        assertTrue(POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL.contains("IF NOT EXISTS last_check_latency_ms"))
+        assertTrue(SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL.contains("last_check_latency_ms"))
+        assertTrue(
+            POSTGRES_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL.contains(
+                "IF NOT EXISTS consecutive_check_failures",
+            ),
+        )
+        assertTrue(
+            SQLITE_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL.contains("consecutive_check_failures"),
+        )
+        assertTrue(POSTGRES_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL.contains("IF NOT EXISTS auto_disabled_at"))
+        assertTrue(SQLITE_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL.contains("auto_disabled_at"))
+    }
+
+    @Test
+    fun `migrates legacy book_sources table missing probe metadata columns idempotently`() {
+        val tempDir = Files.createTempDirectory("online-reader-db-probe-migrate-test")
+        val dbFile = tempDir.resolve("legacy-book-sources.db")
+        val normalizedPath = dbFile.toAbsolutePath().toString().replace('\\', '/')
+
+        DriverManager.getConnection("jdbc:sqlite:$normalizedPath").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role VARCHAR(16) NOT NULL,
+                        quota_bytes BIGINT NOT NULL DEFAULT 209715200,
+                        disabled BOOLEAN NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 0,
+                        created_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE book_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_url VARCHAR(512) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        group_name VARCHAR(255),
+                        raw_json TEXT NOT NULL,
+                        source_hash VARCHAR(64) NOT NULL,
+                        enabled BOOLEAN NOT NULL DEFAULT 1,
+                        health_score DOUBLE NOT NULL DEFAULT 100.0,
+                        avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        fail_streak INTEGER NOT NULL DEFAULT 0,
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    "INSERT INTO users (username, password_hash, role, created_at) " +
+                        "VALUES ('probe_user', 'hash', 'USER', 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, source_url, name, raw_json, source_hash, enabled, health_score, avg_latency_ms, fail_streak, updated_at) " +
+                        "VALUES ('PUBLIC', 'https://legacy-pub.example.com', 'Legacy Pub', '{\"a\":1}', 'hp1', 1, 88.5, 240, 1, 1000)",
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, owner_id, source_url, name, raw_json, source_hash, enabled, updated_at) " +
+                        "VALUES ('PRIVATE', 1, 'https://legacy-priv.example.com', 'Legacy Priv', '{\"b\":2}', 'hp2', 0, 2000)",
+                )
+            }
+        }
+
+        val firstHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            transaction(firstHandle.database) {
+                val rows = BookSourcesTable.selectAll().orderBy(BookSourcesTable.id).toList()
+                assertEquals(2, rows.size)
+
+                val pub = rows[0]
+                assertEquals("Legacy Pub", pub[BookSourcesTable.name])
+                assertEquals("""{"a":1}""", pub[BookSourcesTable.rawJson])
+                assertTrue(pub[BookSourcesTable.enabled])
+                assertEquals(88.5, pub[BookSourcesTable.healthScore])
+                assertEquals(240, pub[BookSourcesTable.avgLatencyMs])
+                assertEquals(1, pub[BookSourcesTable.failStreak])
+                assertNull(pub[BookSourcesTable.lastCheckedAt])
+                assertNull(pub[BookSourcesTable.lastCheckStatus])
+                assertNull(pub[BookSourcesTable.lastCheckError])
+                assertNull(pub[BookSourcesTable.lastCheckLatencyMs])
+                assertEquals(0, pub[BookSourcesTable.consecutiveCheckFailures])
+                assertNull(pub[BookSourcesTable.autoDisabledAt])
+
+                val priv = rows[1]
+                assertEquals("Legacy Priv", priv[BookSourcesTable.name])
+                assertEquals("""{"b":2}""", priv[BookSourcesTable.rawJson])
+                assertFalse(priv[BookSourcesTable.enabled])
+                assertEquals(0, priv[BookSourcesTable.consecutiveCheckFailures])
+                assertNull(priv[BookSourcesTable.autoDisabledAt])
+
+                BookSourcesTable.update({ BookSourcesTable.id eq pub[BookSourcesTable.id] }) {
+                    it[lastCheckedAt] = 5_000L
+                    it[lastCheckStatus] = "TIMEOUT"
+                    it[lastCheckError] = "read timed out"
+                    it[lastCheckLatencyMs] = 3_000
+                    it[consecutiveCheckFailures] = 2
+                    it[autoDisabledAt] = null
+                }
+            }
+
+            // Re-running ensureMigrations directly must remain a safe no-op.
+            DatabaseFactory.ensureMigrations(firstHandle.database, DbType.SQLITE)
+        } finally {
+            firstHandle.close()
+        }
+
+        val secondHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = dbFile.toString()),
+        )
+        try {
+            secondHandle.dataSource.connection.use { conn ->
+                val columnNames = mutableSetOf<String>()
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery("PRAGMA table_info(\"book_sources\")").use { rs ->
+                        while (rs.next()) {
+                            columnNames.add(rs.getString("name"))
+                        }
+                    }
+                }
+                val expectedColumns = setOf(
+                    "last_checked_at",
+                    "last_check_status",
+                    "last_check_error",
+                    "last_check_latency_ms",
+                    "consecutive_check_failures",
+                    "auto_disabled_at",
+                )
+                assertTrue(
+                    columnNames.containsAll(expectedColumns),
+                    "Missing probe columns: ${expectedColumns - columnNames}",
+                )
+            }
+
+            transaction(secondHandle.database) {
+                val rows = BookSourcesTable.selectAll().orderBy(BookSourcesTable.id).toList()
+                assertEquals(2, rows.size)
+                val pub = rows[0]
+                assertEquals(5_000L, pub[BookSourcesTable.lastCheckedAt])
+                assertEquals("TIMEOUT", pub[BookSourcesTable.lastCheckStatus])
+                assertEquals("read timed out", pub[BookSourcesTable.lastCheckError])
+                assertEquals(3_000, pub[BookSourcesTable.lastCheckLatencyMs])
+                assertEquals(2, pub[BookSourcesTable.consecutiveCheckFailures])
+                assertNull(pub[BookSourcesTable.autoDisabledAt])
+
+                val priv = rows[1]
+                assertEquals("Legacy Priv", priv[BookSourcesTable.name])
+                assertFalse(priv[BookSourcesTable.enabled])
+                assertEquals(0, priv[BookSourcesTable.consecutiveCheckFailures])
+            }
+        } finally {
+            secondHandle.close()
+            tempDir.toFile().deleteRecursively()
+        }
     }
 }

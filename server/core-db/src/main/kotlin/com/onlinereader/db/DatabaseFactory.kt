@@ -48,6 +48,36 @@ internal const val POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL: Str
 internal const val SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL: String =
     "ALTER TABLE \"bookshelf_items\" ADD COLUMN \"last_seen_chapter_count\" INTEGER"
 
+internal const val POSTGRES_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS last_checked_at BIGINT"
+internal const val SQLITE_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"last_checked_at\" BIGINT"
+
+internal const val POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS last_check_status VARCHAR(32)"
+internal const val SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"last_check_status\" VARCHAR(32)"
+
+internal const val POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS last_check_error TEXT"
+internal const val SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"last_check_error\" TEXT"
+
+internal const val POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS last_check_latency_ms INTEGER"
+internal const val SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"last_check_latency_ms\" INTEGER"
+
+internal const val POSTGRES_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS consecutive_check_failures INTEGER NOT NULL DEFAULT 0"
+internal const val SQLITE_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"consecutive_check_failures\" INTEGER NOT NULL DEFAULT 0"
+
+internal const val POSTGRES_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL: String =
+    "ALTER TABLE book_sources ADD COLUMN IF NOT EXISTS auto_disabled_at BIGINT"
+internal const val SQLITE_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL: String =
+    "ALTER TABLE \"book_sources\" ADD COLUMN \"auto_disabled_at\" BIGINT"
+
 internal const val BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME: String =
     "idx_book_sources_public_url"
 internal const val BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME: String =
@@ -179,8 +209,8 @@ object DatabaseFactory {
      * Runs idempotent additive migrations for existing databases created before newer
      * tables, columns, or indexes (such as `users.token_version`, `user_source_state.variables_enc`,
      * `books` update-check columns, `bookshelf_items.last_seen_chapter_count`,
-     * `book_sources` partial unique indexes, `source_subscriptions`, `api_keys`,
-     * `user_highlights`, and `reading_daily_stats`) were introduced.
+     * `book_sources` probe metadata columns and partial unique indexes, `source_subscriptions`,
+     * `api_keys`, `user_highlights`, and `reading_daily_stats`) were introduced.
      */
     fun ensureMigrations(database: Database, dbType: DbType) {
         transaction(database) {
@@ -208,6 +238,42 @@ object DatabaseFactory {
                         "bookshelf_items",
                         "last_seen_chapter_count",
                         SQLITE_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "last_checked_at",
+                        SQLITE_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "last_check_status",
+                        SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "last_check_error",
+                        SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "last_check_latency_ms",
+                        SQLITE_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "consecutive_check_failures",
+                        SQLITE_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL,
+                    )
+                    addColumnIfMissingSqlite(
+                        conn,
+                        "book_sources",
+                        "auto_disabled_at",
+                        SQLITE_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
                     ensurePhase3Tables(conn, dbType)
@@ -243,6 +309,42 @@ object DatabaseFactory {
                         "bookshelf_items",
                         "last_seen_chapter_count",
                         POSTGRES_ADD_BOOKSHELF_ITEMS_LAST_SEEN_CHAPTER_COUNT_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "last_checked_at",
+                        POSTGRES_ADD_BOOK_SOURCES_LAST_CHECKED_AT_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "last_check_status",
+                        POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_STATUS_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "last_check_error",
+                        POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_ERROR_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "last_check_latency_ms",
+                        POSTGRES_ADD_BOOK_SOURCES_LAST_CHECK_LATENCY_MS_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "consecutive_check_failures",
+                        POSTGRES_ADD_BOOK_SOURCES_CONSECUTIVE_CHECK_FAILURES_SQL,
+                    )
+                    addColumnIfMissingPostgres(
+                        conn,
+                        "book_sources",
+                        "auto_disabled_at",
+                        POSTGRES_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
                     ensurePhase3Tables(conn, dbType)
