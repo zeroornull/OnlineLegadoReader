@@ -256,3 +256,140 @@ export function formatCharCount(chars: number): string {
   if (safe < 10000) return `${safe} 字`
   return `${(safe / 10000).toFixed(1)} 万字`
 }
+
+export type SourceProbeStatusValue = 'OK' | 'EMPTY' | 'ERROR' | 'TIMEOUT' | 'SSRF_BLOCKED'
+export type ProbeFilterValue = 'ALL' | 'OK' | 'FAILING' | 'AUTO_DISABLED' | 'NEVER'
+
+export interface ProbeStatusMeta {
+  key: 'AUTO_DISABLED' | 'OK' | 'EMPTY' | 'TIMEOUT' | 'SSRF_BLOCKED' | 'ERROR' | 'NEVER'
+  label: string
+  badgeClass: string
+  tone: 'ok' | 'warn' | 'danger' | 'muted'
+  isFailing: boolean
+  isAutoDisabled: boolean
+}
+
+export interface ProbeFilterableSource {
+  enabled: boolean
+  lastCheckStatus?: SourceProbeStatusValue | null
+  autoDisabledAt?: number | null
+}
+
+/**
+ * Resolves display metadata for a source's probe/auto-disable state.
+ * Auto-disabled sources (`autoDisabledAt != null && !enabled`) take precedence over raw status;
+ * manually disabled sources (`autoDisabledAt == null && !enabled`) keep their probe status.
+ */
+export function getProbeStatusMeta(
+  status?: SourceProbeStatusValue | null,
+  autoDisabledAt?: number | null,
+  enabled = true,
+): ProbeStatusMeta {
+  if (autoDisabledAt != null && !enabled) {
+    return {
+      key: 'AUTO_DISABLED',
+      label: '自动停用',
+      badgeClass: 'badge-danger',
+      tone: 'danger',
+      isFailing: true,
+      isAutoDisabled: true,
+    }
+  }
+  switch (status) {
+    case 'OK':
+      return {
+        key: 'OK',
+        label: '正常',
+        badgeClass: 'badge-ok',
+        tone: 'ok',
+        isFailing: false,
+        isAutoDisabled: false,
+      }
+    case 'EMPTY':
+      return {
+        key: 'EMPTY',
+        label: '空结果',
+        badgeClass: 'badge-warn',
+        tone: 'warn',
+        isFailing: true,
+        isAutoDisabled: false,
+      }
+    case 'TIMEOUT':
+      return {
+        key: 'TIMEOUT',
+        label: '超时',
+        badgeClass: 'badge-warn',
+        tone: 'warn',
+        isFailing: true,
+        isAutoDisabled: false,
+      }
+    case 'SSRF_BLOCKED':
+      return {
+        key: 'SSRF_BLOCKED',
+        label: 'SSRF 拦截',
+        badgeClass: 'badge-danger',
+        tone: 'danger',
+        isFailing: true,
+        isAutoDisabled: false,
+      }
+    case 'ERROR':
+      return {
+        key: 'ERROR',
+        label: '失败',
+        badgeClass: 'badge-danger',
+        tone: 'danger',
+        isFailing: true,
+        isAutoDisabled: false,
+      }
+    default:
+      return {
+        key: 'NEVER',
+        label: '未测',
+        badgeClass: 'badge-muted',
+        tone: 'muted',
+        isFailing: false,
+        isAutoDisabled: false,
+      }
+  }
+}
+
+/**
+ * Matches a book source against a probe status filter pill.
+ */
+export function matchesProbeFilter(
+  source: ProbeFilterableSource,
+  filter: ProbeFilterValue,
+): boolean {
+  if (filter === 'ALL') return true
+  const meta = getProbeStatusMeta(source.lastCheckStatus, source.autoDisabledAt, source.enabled)
+  if (filter === 'AUTO_DISABLED') return meta.isAutoDisabled
+  if (filter === 'OK') return meta.key === 'OK'
+  if (filter === 'FAILING') return !meta.isAutoDisabled && meta.isFailing
+  if (filter === 'NEVER') return meta.key === 'NEVER'
+  return true
+}
+
+/**
+ * Formats a concise Chinese "next sync" hint for a source subscription row.
+ */
+export function formatNextSyncLabel(
+  lastSyncedAt: number | null | undefined,
+  syncIntervalMinutes: number,
+  enabled: boolean,
+  nowMs = Date.now(),
+): string {
+  if (!enabled) return '已停用'
+  if (!Number.isFinite(syncIntervalMinutes) || syncIntervalMinutes <= 0) return '手动'
+  if (!lastSyncedAt || !Number.isFinite(lastSyncedAt) || lastSyncedAt <= 0) return '待同步'
+  const nextAt = lastSyncedAt + syncIntervalMinutes * 60_000
+  const remainingMs = nextAt - nowMs
+  if (remainingMs <= 0) return '待同步'
+  const remainingSec = Math.ceil(remainingMs / 1000)
+  if (remainingSec < 60) return '约 1 分钟内'
+  const remainingMin = Math.round(remainingMs / 60_000)
+  if (remainingMin < 60) return `约 ${Math.max(1, remainingMin)} 分钟后`
+  const remainingHours = Math.round(remainingMs / 3_600_000)
+  if (remainingHours < 24) return `约 ${Math.max(1, remainingHours)} 小时后`
+  const remainingDays = Math.round(remainingMs / 86_400_000)
+  return `约 ${Math.max(1, remainingDays)} 天后`
+}

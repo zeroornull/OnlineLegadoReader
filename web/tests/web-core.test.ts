@@ -21,9 +21,12 @@ import {
   clampDebugPage,
   formatCharCount,
   formatHitRate,
+  formatNextSyncLabel,
   formatPct,
   formatReadingDuration,
   formatSize,
+  getProbeStatusMeta,
+  matchesProbeFilter,
   parseSourceImportJson,
   sanitizeImageUrl,
   splitParagraphs,
@@ -437,4 +440,133 @@ test('formatReadingDuration and formatCharCount format stats accurately', () => 
   assert.equal(formatCharCount(-5), '0 字')
   assert.equal(formatCharCount(950), '950 字')
   assert.equal(formatCharCount(12345), '1.2 万字')
+})
+
+test('getProbeStatusMeta distinguishes auto-disabled from manually disabled and all probe statuses', () => {
+  const autoDisabled = getProbeStatusMeta('TIMEOUT', 1_700_000_000_000, false)
+  assert.equal(autoDisabled.key, 'AUTO_DISABLED')
+  assert.equal(autoDisabled.label, '自动停用')
+  assert.equal(autoDisabled.badgeClass, 'badge-danger')
+  assert.equal(autoDisabled.isAutoDisabled, true)
+  assert.equal(autoDisabled.isFailing, true)
+
+  // Manually disabled source (autoDisabledAt null) keeps its probe status instead of auto-disabled
+  const manualNever = getProbeStatusMeta(null, null, false)
+  assert.equal(manualNever.key, 'NEVER')
+  assert.equal(manualNever.label, '未测')
+  assert.equal(manualNever.isAutoDisabled, false)
+  assert.equal(manualNever.isFailing, false)
+
+  const manualError = getProbeStatusMeta('ERROR', undefined, false)
+  assert.equal(manualError.key, 'ERROR')
+  assert.equal(manualError.label, '失败')
+  assert.equal(manualError.isAutoDisabled, false)
+  assert.equal(manualError.isFailing, true)
+
+  const manualOk = getProbeStatusMeta('OK', null, false)
+  assert.equal(manualOk.key, 'OK')
+  assert.equal(manualOk.label, '正常')
+  assert.equal(manualOk.isAutoDisabled, false)
+  assert.equal(manualOk.isFailing, false)
+
+  // Re-enabled source with historical autoDisabledAt is no longer treated as auto-disabled
+  const reEnabled = getProbeStatusMeta('OK', 1_700_000_000_000, true)
+  assert.equal(reEnabled.key, 'OK')
+  assert.equal(reEnabled.isAutoDisabled, false)
+
+  const empty = getProbeStatusMeta('EMPTY', null, true)
+  assert.equal(empty.key, 'EMPTY')
+  assert.equal(empty.label, '空结果')
+  assert.equal(empty.isFailing, true)
+
+  const timeout = getProbeStatusMeta('TIMEOUT', null, true)
+  assert.equal(timeout.key, 'TIMEOUT')
+  assert.equal(timeout.label, '超时')
+  assert.equal(timeout.isFailing, true)
+
+  const ssrf = getProbeStatusMeta('SSRF_BLOCKED', null, true)
+  assert.equal(ssrf.key, 'SSRF_BLOCKED')
+  assert.equal(ssrf.label, 'SSRF 拦截')
+  assert.equal(ssrf.badgeClass, 'badge-danger')
+  assert.equal(ssrf.isFailing, true)
+})
+
+test('matchesProbeFilter partitions sources consistently across all filter pills', () => {
+  const okSrc = { enabled: true, lastCheckStatus: 'OK' as const, autoDisabledAt: null }
+  const emptySrc = { enabled: true, lastCheckStatus: 'EMPTY' as const, autoDisabledAt: null }
+  const errSrc = { enabled: true, lastCheckStatus: 'ERROR' as const, autoDisabledAt: null }
+  const timeoutSrc = { enabled: true, lastCheckStatus: 'TIMEOUT' as const, autoDisabledAt: null }
+  const ssrfSrc = { enabled: true, lastCheckStatus: 'SSRF_BLOCKED' as const, autoDisabledAt: null }
+  const manualDisabledErr = { enabled: false, lastCheckStatus: 'ERROR' as const, autoDisabledAt: null }
+  const autoDisabledSrc = { enabled: false, lastCheckStatus: 'ERROR' as const, autoDisabledAt: 1_700_000_000_000 }
+  const reEnabledSrc = { enabled: true, lastCheckStatus: 'OK' as const, autoDisabledAt: 1_700_000_000_000 }
+  const neverSrc = { enabled: true, lastCheckStatus: null, autoDisabledAt: null }
+  const manualDisabledNever = { enabled: false, lastCheckStatus: undefined, autoDisabledAt: null }
+
+  const all = [
+    okSrc,
+    emptySrc,
+    errSrc,
+    timeoutSrc,
+    ssrfSrc,
+    manualDisabledErr,
+    autoDisabledSrc,
+    reEnabledSrc,
+    neverSrc,
+    manualDisabledNever,
+  ]
+  for (const s of all) {
+    assert.equal(matchesProbeFilter(s, 'ALL'), true)
+  }
+
+  assert.equal(matchesProbeFilter(okSrc, 'OK'), true)
+  assert.equal(matchesProbeFilter(reEnabledSrc, 'OK'), true)
+  assert.equal(matchesProbeFilter(emptySrc, 'OK'), false)
+  assert.equal(matchesProbeFilter(autoDisabledSrc, 'OK'), false)
+
+  assert.equal(matchesProbeFilter(emptySrc, 'FAILING'), true)
+  assert.equal(matchesProbeFilter(errSrc, 'FAILING'), true)
+  assert.equal(matchesProbeFilter(timeoutSrc, 'FAILING'), true)
+  assert.equal(matchesProbeFilter(ssrfSrc, 'FAILING'), true)
+  assert.equal(matchesProbeFilter(manualDisabledErr, 'FAILING'), true)
+  assert.equal(matchesProbeFilter(autoDisabledSrc, 'FAILING'), false)
+  assert.equal(matchesProbeFilter(okSrc, 'FAILING'), false)
+  assert.equal(matchesProbeFilter(neverSrc, 'FAILING'), false)
+
+  assert.equal(matchesProbeFilter(autoDisabledSrc, 'AUTO_DISABLED'), true)
+  assert.equal(matchesProbeFilter(manualDisabledErr, 'AUTO_DISABLED'), false)
+  assert.equal(matchesProbeFilter(manualDisabledNever, 'AUTO_DISABLED'), false)
+  assert.equal(matchesProbeFilter(reEnabledSrc, 'AUTO_DISABLED'), false)
+
+  assert.equal(matchesProbeFilter(neverSrc, 'NEVER'), true)
+  assert.equal(matchesProbeFilter(manualDisabledNever, 'NEVER'), true)
+  assert.equal(matchesProbeFilter(okSrc, 'NEVER'), false)
+  assert.equal(matchesProbeFilter(autoDisabledSrc, 'NEVER'), false)
+})
+
+test('formatNextSyncLabel handles disabled, manual, never-synced, overdue, and future schedules', () => {
+  const now = 1_700_000_000_000
+  const min = 60_000
+  const hour = 3_600_000
+
+  assert.equal(formatNextSyncLabel(now - 10 * min, 60, false, now), '已停用')
+  assert.equal(formatNextSyncLabel(null, 0, false, now), '已停用')
+
+  assert.equal(formatNextSyncLabel(now - 10 * min, 0, true, now), '手动')
+  assert.equal(formatNextSyncLabel(null, 0, true, now), '手动')
+  assert.equal(formatNextSyncLabel(now, -5, true, now), '手动')
+
+  assert.equal(formatNextSyncLabel(null, 60, true, now), '待同步')
+  assert.equal(formatNextSyncLabel(undefined, 120, true, now), '待同步')
+  assert.equal(formatNextSyncLabel(0, 60, true, now), '待同步')
+
+  assert.equal(formatNextSyncLabel(now - 60 * min, 60, true, now), '待同步')
+  assert.equal(formatNextSyncLabel(now - 120 * min, 60, true, now), '待同步')
+
+  assert.equal(formatNextSyncLabel(now - 59.5 * min, 60, true, now), '约 1 分钟内')
+  assert.equal(formatNextSyncLabel(now - 40 * min, 60, true, now), '约 20 分钟后')
+  assert.equal(formatNextSyncLabel(now - 0.2 * min, 60, true, now), '约 1 小时后')
+  assert.equal(formatNextSyncLabel(now - 60 * min, 180, true, now), '约 2 小时后')
+  assert.equal(formatNextSyncLabel(now - 10 * min, 24 * 60, true, now), '约 1 天后')
+  assert.equal(formatNextSyncLabel(now - 2 * hour, 74 * 60, true, now), '约 3 天后')
 })

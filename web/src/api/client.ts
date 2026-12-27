@@ -30,8 +30,14 @@ import {
   type SearchDoneEvent,
   type SearchResultItem,
   type SearchStatusEvent,
+  type SourceAutomationStatusDto,
   type SourceDebugRequest,
   type SourceDebugResponse,
+  type SourceProbeItemDto,
+  type SourceProbeRequest,
+  type SourceProbeResponse,
+  type SourceProbeSingleRequest,
+  type SourceProbeSummaryDto,
   type SourceScope,
   type SourceSubscriptionDto,
   type SubscriptionSyncResult,
@@ -700,4 +706,23 @@ export const api = {
     const safeDays = Number.isFinite(days) ? Math.min(365, Math.max(1, Math.trunc(days))) : 30
     return request<ReadingStatsSummaryDto>(`/stats/reading?days=${safeDays}`)
   },
+
+  // ---------- Phase 4: Book Source Probe & Automation (optional until app-api wiring) ----------
+  probeSources: (payload: SourceProbeRequest) =>
+    request<SourceProbeResponse>('/sources/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  probeSource: (id: number, payload: SourceProbeSingleRequest = {}) =>
+    request<SourceProbeItemDto>(`/sources/${id}/probe`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getProbeSummary: (scope: SourceScope) =>
+    request<SourceProbeSummaryDto>(`/sources/probe/summary?scope=${encodeURIComponent(scope)}`),
+
+  getProbeStatus: () =>
+    request<SourceAutomationStatusDto>('/sources/probe/status'),
 }

@@ -3,12 +3,20 @@ import { defineStore } from 'pinia'
 import {
   api,
   isOptionalEndpointError,
+  isServiceUnavailableError,
   type BookSourceDto,
   type CreateSourcePayload,
   type ImportSourcesResult,
+  type SourceAutomationStatusDto,
+  type SourceProbeItemDto,
+  type SourceProbeRequest,
+  type SourceProbeResponse,
+  type SourceProbeSingleRequest,
+  type SourceProbeSummaryDto,
   type SourceScope,
   type UpdateSourcePayload,
 } from '../api/client'
+import { getProbeStatusMeta } from '../utils/format'
 
 export const useSourcesStore = defineStore('sources', () => {
   const items = ref<BookSourceDto[]>([])
@@ -16,6 +24,12 @@ export const useSourcesStore = defineStore('sources', () => {
   const loaded = ref(false)
   const error = ref('')
   const notice = ref('')
+  const probing = ref(false)
+  const probingSourceId = ref<number | null>(null)
+  const probeSummaryByScope = ref<Partial<Record<SourceScope, SourceProbeSummaryDto>>>({})
+  const automationStatus = ref<SourceAutomationStatusDto | null>(null)
+  const lastProbeResultByScope = ref<Partial<Record<SourceScope, SourceProbeResponse>>>({})
+  const probeUnavailable = ref(false)
   let requestGen = 0
 
   function reset() {
@@ -25,6 +39,18 @@ export const useSourcesStore = defineStore('sources', () => {
     loaded.value = false
     error.value = ''
     notice.value = ''
+    probing.value = false
+    probingSourceId.value = null
+    probeSummaryByScope.value = {}
+    automationStatus.value = null
+    lastProbeResultByScope.value = {}
+    probeUnavailable.value = false
+  }
+
+  function clearLastProbeResult(scope: SourceScope) {
+    const next = { ...lastProbeResultByScope.value }
+    delete next[scope]
+    lastProbeResultByScope.value = next
   }
 
   const publicSources = computed(() =>
@@ -56,6 +82,106 @@ export const useSourcesStore = defineStore('sources', () => {
     }
   }
 
+  async function loadProbeSummary(scope: SourceScope): Promise<SourceProbeSummaryDto | null> {
+    const gen = requestGen
+    try {
+      const summary = await api.getProbeSummary(scope)
+      if (gen !== requestGen) return null
+      probeUnavailable.value = false
+      probeSummaryByScope.value = { ...probeSummaryByScope.value, [scope]: summary }
+      return summary
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        probeUnavailable.value = true
+      }
+      const next = { ...probeSummaryByScope.value }
+      delete next[scope]
+      probeSummaryByScope.value = next
+      return null
+    }
+  }
+
+  async function loadAutomationStatus(): Promise<SourceAutomationStatusDto | null> {
+    const gen = requestGen
+    try {
+      const status = await api.getProbeStatus()
+      if (gen !== requestGen) return null
+      probeUnavailable.value = false
+      automationStatus.value = status
+      return status
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        probeUnavailable.value = true
+      }
+      automationStatus.value = null
+      return null
+    }
+  }
+
+  async function probeBatch(payload: SourceProbeRequest): Promise<SourceProbeResponse | null> {
+    if (probing.value || probingSourceId.value !== null) return null
+    const gen = requestGen
+    probing.value = true
+    error.value = ''
+    notice.value = ''
+    try {
+      const res = await api.probeSources(payload)
+      if (gen !== requestGen) return null
+      probeUnavailable.value = false
+      lastProbeResultByScope.value = { ...lastProbeResultByScope.value, [payload.scope]: res }
+      await Promise.all([load(true), loadProbeSummary(payload.scope), loadAutomationStatus()])
+      return res
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        probeUnavailable.value = true
+        notice.value = '后端尚未启用书源批量测活接口（POST /api/sources/probe），待 app-api 联调后生效。'
+        return null
+      }
+      error.value = e instanceof Error ? e.message : '批量测活失败'
+      return null
+    } finally {
+      if (gen === requestGen) probing.value = false
+    }
+  }
+
+  async function probeOne(
+    source: BookSourceDto,
+    payload: SourceProbeSingleRequest,
+  ): Promise<SourceProbeItemDto | null> {
+    if (probing.value || probingSourceId.value !== null) return null
+    const gen = requestGen
+    probingSourceId.value = source.id
+    error.value = ''
+    notice.value = ''
+    try {
+      const res = await api.probeSource(source.id, payload)
+      if (gen !== requestGen) return null
+      probeUnavailable.value = false
+      await Promise.all([load(true), loadProbeSummary(source.scope)])
+      const meta = getProbeStatusMeta(res.status, null, true)
+      const latency = res.status === 'OK' ? ` ${res.latencyMs}ms` : ''
+      const matched = res.status === 'OK' ? `（命中 ${res.matchedCount} 条）` : ''
+      const disabledHint = res.autoDisabled ? '，已达到阈值并自动停用' : ''
+      const errHint = res.error ? `：${res.error}` : ''
+      notice.value = `「${res.sourceName || source.name}」测活结果：${meta.label}${latency}${matched}${disabledHint}${errHint}`
+      return res
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        probeUnavailable.value = true
+        notice.value = '后端尚未启用单源测活接口（POST /api/sources/{id}/probe），待 app-api 联调后生效。'
+        return null
+      }
+      error.value = e instanceof Error ? e.message : '单源测活失败'
+      return null
+    } finally {
+      if (gen === requestGen) probingSourceId.value = null
+    }
+  }
+
   async function createSource(payload: CreateSourcePayload): Promise<BookSourceDto> {
     error.value = ''
     notice.value = ''
@@ -80,6 +206,9 @@ export const useSourcesStore = defineStore('sources', () => {
       const updated = await api.updateSource(id, payload)
       const idx = items.value.findIndex((s) => s.id === id)
       if (idx >= 0) items.value[idx] = updated
+      if (!probeUnavailable.value) {
+        void loadProbeSummary(updated.scope)
+      }
       return true
     } catch (e) {
       if (isOptionalEndpointError(e)) {
@@ -98,9 +227,13 @@ export const useSourcesStore = defineStore('sources', () => {
   async function removeSource(id: number): Promise<boolean> {
     error.value = ''
     notice.value = ''
+    const target = items.value.find((s) => s.id === id)
     try {
       await api.deleteSource(id)
       items.value = items.value.filter((s) => s.id !== id)
+      if (target && !probeUnavailable.value) {
+        void loadProbeSummary(target.scope)
+      }
       return true
     } catch (e) {
       error.value = e instanceof Error ? e.message : '删除书源失败'
@@ -138,7 +271,18 @@ export const useSourcesStore = defineStore('sources', () => {
     loaded,
     error,
     notice,
+    probing,
+    probingSourceId,
+    probeSummaryByScope,
+    automationStatus,
+    lastProbeResultByScope,
+    probeUnavailable,
     load,
+    loadProbeSummary,
+    loadAutomationStatus,
+    probeBatch,
+    probeOne,
+    clearLastProbeResult,
     createSource,
     importBatch,
     updateSource,

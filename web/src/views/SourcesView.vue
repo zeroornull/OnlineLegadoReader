@@ -7,6 +7,7 @@ import {
   type SearchDoneEvent,
   type SearchResultItem,
   type SearchStatusEvent,
+  type SourceProbeResponse,
   type SourceScope,
 } from '../api/client'
 import BookCoverCard from '../components/BookCoverCard.vue'
@@ -18,7 +19,13 @@ import StatusBanner from '../components/StatusBanner.vue'
 import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
-import { parseSourceImportJson } from '../utils/format'
+import {
+  formatRelativeTime,
+  getProbeStatusMeta,
+  matchesProbeFilter,
+  parseSourceImportJson,
+  type ProbeFilterValue,
+} from '../utils/format'
 
 const auth = useAuthStore()
 const sourcesStore = useSourcesStore()
@@ -184,16 +191,115 @@ const displayedSources = computed(() =>
 )
 
 const sourceFilter = ref('')
+const probeStatusFilter = ref<ProbeFilterValue>('ALL')
+const probeKeyword = ref('星')
+const probeAutoDisable = ref(true)
+const probeThreshold = ref(3)
+
+const PROBE_FILTER_OPTIONS: ReadonlyArray<{ value: ProbeFilterValue; label: string }> = [
+  { value: 'ALL', label: '全部' },
+  { value: 'OK', label: '正常' },
+  { value: 'FAILING', label: '异常' },
+  { value: 'AUTO_DISABLED', label: '自动停用' },
+  { value: 'NEVER', label: '未测' },
+]
+
+const probeFilterCounts = computed<Record<ProbeFilterValue, number>>(() => {
+  const counts: Record<ProbeFilterValue, number> = {
+    ALL: displayedSources.value.length,
+    OK: 0,
+    FAILING: 0,
+    AUTO_DISABLED: 0,
+    NEVER: 0,
+  }
+  for (const s of displayedSources.value) {
+    if (matchesProbeFilter(s, 'OK')) counts.OK += 1
+    else if (matchesProbeFilter(s, 'FAILING')) counts.FAILING += 1
+    else if (matchesProbeFilter(s, 'AUTO_DISABLED')) counts.AUTO_DISABLED += 1
+    else if (matchesProbeFilter(s, 'NEVER')) counts.NEVER += 1
+  }
+  return counts
+})
+
+const currentProbeSummary = computed(
+  () => sourcesStore.probeSummaryByScope[manageScope.value] ?? null,
+)
+
+const currentProbeResult = computed(
+  () => sourcesStore.lastProbeResultByScope[manageScope.value] ?? null,
+)
+
 const filteredSources = computed(() => {
   const q = sourceFilter.value.trim().toLowerCase()
-  if (!q) return displayedSources.value
-  return displayedSources.value.filter(
-    (s) =>
+  return displayedSources.value.filter((s) => {
+    if (!matchesProbeFilter(s, probeStatusFilter.value)) return false
+    if (!q) return true
+    return (
       s.name.toLowerCase().includes(q) ||
       s.sourceUrl.toLowerCase().includes(q) ||
-      (s.groupName ?? '').toLowerCase().includes(q),
-  )
+      (s.groupName ?? '').toLowerCase().includes(q)
+    )
+  })
 })
+
+function probeMeta(source: BookSourceDto) {
+  return getProbeStatusMeta(source.lastCheckStatus, source.autoDisabledAt, source.enabled)
+}
+
+function probeBadgeLabel(source: BookSourceDto): string {
+  const meta = probeMeta(source)
+  if (meta.key === 'OK' && source.lastCheckLatencyMs != null) {
+    return `正常 ${source.lastCheckLatencyMs}ms`
+  }
+  return meta.label
+}
+
+function normalizeProbeKeyword(): string {
+  const trimmed = probeKeyword.value.trim().slice(0, 32)
+  probeKeyword.value = trimmed || '星'
+  return probeKeyword.value
+}
+
+function normalizeProbeThreshold(): number {
+  const num = Number(probeThreshold.value)
+  const clamped = Number.isFinite(num) ? Math.min(10, Math.max(1, Math.trunc(num))) : 3
+  probeThreshold.value = clamped
+  return clamped
+}
+
+function formatProbeResultBanner(res: SourceProbeResponse): string {
+  return `正常 ${res.ok} · 空结果 ${res.empty} · 超时 ${res.timeout} · SSRF拦截 ${res.ssrfBlocked} · 失败 ${res.error} · 自动停用 ${res.autoDisabledCount}`
+}
+
+async function runBatchProbe() {
+  if (!canEditCurrentScope.value) return
+  actionNotice.value = ''
+  await sourcesStore.probeBatch({
+    scope: manageScope.value,
+    keyword: normalizeProbeKeyword(),
+    autoDisable: probeAutoDisable.value,
+    failureThreshold: normalizeProbeThreshold(),
+  })
+}
+
+async function runSingleProbe(source: BookSourceDto) {
+  if (!canEditCurrentScope.value) return
+  actionNotice.value = ''
+  await sourcesStore.probeOne(source, {
+    keyword: normalizeProbeKeyword(),
+    autoDisable: probeAutoDisable.value,
+    failureThreshold: normalizeProbeThreshold(),
+  })
+}
+
+async function reEnableSource(source: BookSourceDto) {
+  if (!canEditCurrentScope.value) return
+  actionNotice.value = ''
+  const ok = await sourcesStore.updateSource(source.id, { enabled: true })
+  if (ok) {
+    actionNotice.value = `已重新启用书源「${source.name}」`
+  }
+}
 
 // Import modal state
 const importModalOpen = ref(false)
@@ -390,15 +496,31 @@ function healthColor(score: number): string {
 }
 
 watch(
-  () => [activeTab.value, manageScope.value],
-  ([tab, scope]) => {
+  () => [activeTab.value, manageScope.value] as const,
+  ([tab, scope], prev) => {
     void router.replace({ query: { tab, scope } })
+    if (tab === 'manage') {
+      const prevTab = prev?.[0]
+      const prevScope = prev?.[1]
+      if (prevTab !== 'manage') {
+        void sourcesStore.loadAutomationStatus()
+        void sourcesStore.loadProbeSummary(scope)
+      } else if (prevScope !== scope) {
+        void sourcesStore.loadProbeSummary(scope)
+      }
+    }
   },
 )
 
 onMounted(() => {
   window.addEventListener('keydown', handleEscape)
   void sourcesStore.load(true)
+  if (activeTab.value === 'manage') {
+    void Promise.all([
+      sourcesStore.loadProbeSummary(manageScope.value),
+      sourcesStore.loadAutomationStatus(),
+    ])
+  }
 })
 
 onBeforeUnmount(() => {
@@ -610,6 +732,100 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div v-if="canEditCurrentScope" class="card probe-toolbar-card stack">
+        <div class="row" style="justify-content: space-between; gap: 8px">
+          <div class="row" style="gap: 8px">
+            <strong style="font-size: 0.94rem">测活与自动维护</strong>
+            <span v-if="currentProbeSummary" class="muted" style="font-size: 0.78rem">
+              启用 {{ currentProbeSummary.enabled }} / {{ currentProbeSummary.total }}
+              · 正常 {{ currentProbeSummary.healthy }}
+              · 异常 {{ currentProbeSummary.failing }}
+              · 自动停用 {{ currentProbeSummary.autoDisabled }}
+              · 未测 {{ currentProbeSummary.neverChecked }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn-sm"
+            :disabled="sourcesStore.probing || sourcesStore.probingSourceId !== null || displayedSources.length === 0"
+            @click="runBatchProbe"
+          >
+            {{ sourcesStore.probing ? '测活中...' : '一键测活' }}
+          </button>
+        </div>
+
+        <div class="row probe-controls-row">
+          <label class="field-inline">
+            <span class="muted">关键词</span>
+            <input
+              v-model="probeKeyword"
+              type="text"
+              maxlength="32"
+              placeholder="星"
+              class="probe-keyword-input"
+              aria-label="测活关键词"
+            />
+          </label>
+          <label class="check-label">
+            <input v-model="probeAutoDisable" type="checkbox" />
+            <span>连续失败自动停用</span>
+          </label>
+          <label class="field-inline">
+            <span class="muted">阈值</span>
+            <input
+              v-model.number="probeThreshold"
+              type="number"
+              min="1"
+              max="10"
+              step="1"
+              class="probe-threshold-input"
+              :disabled="!probeAutoDisable"
+              aria-label="连续失败自动停用阈值"
+            />
+            <span class="muted">次</span>
+          </label>
+        </div>
+
+        <div v-if="sourcesStore.automationStatus" class="probe-meta-line muted">
+          后台自动维护：
+          自动同步 {{ sourcesStore.automationStatus.autoSyncEnabled ? '已开启' : '未开启' }}
+          <template v-if="sourcesStore.automationStatus.lastSyncTickAt">
+            （最近 {{ formatRelativeTime(sourcesStore.automationStatus.lastSyncTickAt) }}）
+          </template>
+          · 自动测活
+          <template v-if="sourcesStore.automationStatus.autoProbeEnabled">
+            已开启（每 {{ sourcesStore.automationStatus.autoProbeIntervalHours }} 小时，连续失败 {{ sourcesStore.automationStatus.autoProbeFailureThreshold }} 次停用）
+          </template>
+          <template v-else>未开启</template>
+          <template v-if="sourcesStore.automationStatus.lastProbeAt">
+            （最近 {{ formatRelativeTime(sourcesStore.automationStatus.lastProbeAt) }}）
+          </template>
+        </div>
+
+        <StatusBanner
+          v-if="currentProbeResult"
+          :kind="currentProbeResult.error > 0 || currentProbeResult.ssrfBlocked > 0 || currentProbeResult.timeout > 0 || currentProbeResult.autoDisabledCount > 0 ? 'warning' : 'success'"
+          :title="`测活完成（${currentProbeResult.total} 条 · ${currentProbeResult.elapsedMs}ms）`"
+          :message="formatProbeResultBanner(currentProbeResult)"
+          dismissible
+          @dismiss="sourcesStore.clearLastProbeResult(manageScope)"
+        />
+      </div>
+
+      <div class="pill-group probe-status-filter" role="group" aria-label="按测活状态筛选">
+        <button
+          v-for="opt in PROBE_FILTER_OPTIONS"
+          :key="opt.value"
+          type="button"
+          class="pill"
+          :class="{ active: probeStatusFilter === opt.value }"
+          :aria-pressed="probeStatusFilter === opt.value"
+          @click="probeStatusFilter = opt.value"
+        >
+          {{ opt.label }} ({{ probeFilterCounts[opt.value] }})
+        </button>
+      </div>
+
       <StatusBanner
         v-if="manageScope === 'PUBLIC' && !auth.isAdmin"
         kind="info"
@@ -673,10 +889,27 @@ onBeforeUnmount(() => {
                 {{ src.scope }}
               </span>
               <span v-if="src.groupName" class="badge">{{ src.groupName }}</span>
-              <span v-if="!src.enabled" class="badge badge-warn">已停用</span>
+              <span
+                class="badge"
+                :class="probeMeta(src).badgeClass"
+                :title="canEditCurrentScope && probeMeta(src).isFailing && src.lastCheckError ? src.lastCheckError : undefined"
+              >
+                {{ probeBadgeLabel(src) }}
+              </span>
+              <span v-if="!src.enabled && !probeMeta(src).isAutoDisabled" class="badge badge-warn">已停用</span>
               <span v-if="src.failStreak > 0" class="badge badge-danger">连续失败 {{ src.failStreak }}</span>
             </div>
             <div class="muted ellipsis" style="font-size: 0.84rem">{{ src.sourceUrl }}</div>
+            <div
+              v-if="canEditCurrentScope && probeMeta(src).isFailing && src.lastCheckError"
+              class="probe-error-detail"
+              :title="src.lastCheckError"
+            >
+              测活异常：{{ src.lastCheckError }}
+              <template v-if="src.consecutiveCheckFailures && src.consecutiveCheckFailures > 0">
+                （连续失败 {{ src.consecutiveCheckFailures }} 次）
+              </template>
+            </div>
             <div class="source-metrics">
               <div class="health-bar-wrap">
                 <span class="muted" style="font-size: 0.78rem">健康度</span>
@@ -699,6 +932,23 @@ onBeforeUnmount(() => {
 
           <div class="row" style="gap: 6px; flex-wrap: wrap">
             <button
+              v-if="canEditCurrentScope && probeMeta(src).isAutoDisabled"
+              type="button"
+              class="btn-xs"
+              @click="reEnableSource(src)"
+            >
+              重新启用
+            </button>
+            <button
+              v-if="canEditCurrentScope"
+              type="button"
+              class="btn-ghost btn-xs"
+              :disabled="sourcesStore.probing || sourcesStore.probingSourceId !== null"
+              @click="runSingleProbe(src)"
+            >
+              {{ sourcesStore.probingSourceId === src.id ? '测活中...' : '测活' }}
+            </button>
+            <button
               v-if="canEditCurrentScope"
               type="button"
               class="btn-ghost btn-xs"
@@ -714,7 +964,7 @@ onBeforeUnmount(() => {
               凭据
             </button>
             <button
-              v-if="canEditCurrentScope"
+              v-if="canEditCurrentScope && !probeMeta(src).isAutoDisabled"
               type="button"
               class="btn-ghost btn-xs"
               @click="sourcesStore.toggleEnabled(src)"
