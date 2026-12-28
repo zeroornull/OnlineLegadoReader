@@ -440,6 +440,8 @@ data class CacheStatsSnapshot(
     val l2TotalBytes: Long = 0L,
     val tocL1HitCount: Long = 0L,
     val tocL1MissCount: Long = 0L,
+    val pinnedEntries: Long = 0L,
+    val pinnedBytes: Long = 0L,
 )
 
 interface L2ChapterStore {
@@ -448,16 +450,77 @@ interface L2ChapterStore {
     fun delete(cacheKey: String)
 
     fun exists(cacheKey: String): Boolean = get(cacheKey) != null
+    fun existsUnexpired(
+        cacheKey: String,
+        maxAge: Duration,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = exists(cacheKey)
+
+    fun pin(
+        cacheKey: String,
+        pinOwner: String = DEFAULT_PIN_OWNER,
+        maxPinnedBytes: Long = Long.MAX_VALUE,
+    ): Boolean = false
+
+    fun unpin(
+        cacheKey: String,
+        pinOwner: String = DEFAULT_PIN_OWNER,
+    ): Boolean = false
+
+    fun isPinned(
+        cacheKey: String,
+        pinOwner: String? = null,
+    ): Boolean = false
+
+    fun pinnedBytes(): Long = 0L
+    fun pinnedEntryCount(): Long = 0L
     fun evictExpired(maxAge: Duration, nowMs: Long = System.currentTimeMillis()): Int = 0
     fun trimToMaxBytes(maxTotalBytes: Long): L2EvictionStats = L2EvictionStats()
     fun totalBytes(): Long = 0L
     fun entryCount(): Int = 0
+
+    companion object {
+        const val DEFAULT_PIN_OWNER: String = "global"
+    }
 }
 
 interface ChapterCache {
     fun get(cacheKey: String): CachedChapter?
+    fun get(cacheKey: String, allowExpiredIfPinned: Boolean): CachedChapter? = get(cacheKey)
     fun put(chapter: CachedChapter)
+    fun put(
+        chapter: CachedChapter,
+        pinned: Boolean,
+        pinOwner: String? = null,
+    ): Boolean {
+        put(chapter)
+        return false
+    }
+
     fun invalidate(cacheKey: String)
+
+    fun pin(cacheKey: String, pinOwner: String = L2ChapterStore.DEFAULT_PIN_OWNER): Boolean = false
+    fun unpin(cacheKey: String, pinOwner: String = L2ChapterStore.DEFAULT_PIN_OWNER): Boolean = false
+    fun unpinAll(
+        cacheKeys: Collection<String>,
+        pinOwner: String = L2ChapterStore.DEFAULT_PIN_OWNER,
+    ): Int = 0
+
+    fun isPinned(cacheKey: String, pinOwner: String? = null): Boolean = false
+    fun pinBytes(): Long = 0L
+
+    fun hasChapter(cacheKey: String): Boolean = contains(cacheKey)
+    fun countCachedChapters(cacheKeys: Collection<String>): Int {
+        if (cacheKeys.isEmpty()) return 0
+        val unique = HashSet<String>(cacheKeys.size)
+        var count = 0
+        for (key in cacheKeys) {
+            if (unique.add(key) && hasChapter(key)) {
+                count++
+            }
+        }
+        return count
+    }
 
     fun contains(cacheKey: String): Boolean = get(cacheKey) != null
     fun getToc(cacheKey: String): CachedToc? = null
@@ -473,7 +536,7 @@ interface ChapterCache {
 /**
  * Local disk L2 store storing Zstd-compressed payloads under two-level SHA-256 sharded
  * filenames with path-traversal verification, atomic write-then-move, per-entry size cap,
- * TTL sweep, and total-size eviction.
+ * multi-owner `.pin` protection files, TTL sweep, and total-size eviction.
  */
 class FileL2ChapterStore(
     rootDir: Path,
@@ -481,6 +544,10 @@ class FileL2ChapterStore(
     private val clockMs: () -> Long = System::currentTimeMillis,
 ) : L2ChapterStore {
     private val normalizedRoot: Path = rootDir.toAbsolutePath().normalize()
+    private val pinLock = Any()
+    private var pinTotalsLoaded: Boolean = false
+    private var cachedPinnedBytes: Long = 0L
+    private var cachedPinnedEntries: Long = 0L
 
     init {
         require(maxEntryBytes > 0) { "maxEntryBytes must be > 0" }
@@ -503,21 +570,48 @@ class FileL2ChapterStore(
 
     override fun exists(cacheKey: String): Boolean = Files.isRegularFile(pathFor(cacheKey))
 
+    override fun existsUnexpired(
+        cacheKey: String,
+        maxAge: Duration,
+        nowMs: Long,
+    ): Boolean {
+        require(!maxAge.isNegative) { "maxAge must not be negative" }
+        val file = pathFor(cacheKey)
+        return try {
+            val attrs = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes::class.java)
+            if (!attrs.isRegularFile) return false
+            nowMs - attrs.lastModifiedTime().toMillis() < maxAge.toMillis()
+        } catch (_: NoSuchFileException) {
+            false
+        }
+    }
+
     override fun put(cacheKey: String, compressedPayload: ByteArray) {
         require(compressedPayload.size <= maxEntryBytes) {
             "Compressed L2 payload (${compressedPayload.size} bytes) exceeds maxEntryBytes ($maxEntryBytes)"
         }
         val file = pathFor(cacheKey)
+        val pinFile = siblingPinPath(file)
         val parent = file.parent
         Files.createDirectories(parent)
         val tmp = parent.resolve(".${file.fileName}.${UUID.randomUUID()}.tmp")
         try {
             Files.write(tmp, compressedPayload)
             Files.setLastModifiedTime(tmp, FileTime.fromMillis(clockMs()))
-            try {
-                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+            synchronized(pinLock) {
+                val trackPin = pinTotalsLoaded && hasNonEmptyPinLocked(pinFile)
+                val oldSize = if (trackPin) safeFileSize(file) else 0L
+                val hadFile = trackPin && Files.isRegularFile(file)
+                moveAtomicWithFallback(tmp, file)
+                if (trackPin) {
+                    if (hadFile) {
+                        cachedPinnedBytes = (cachedPinnedBytes - oldSize + compressedPayload.size.toLong())
+                            .coerceAtLeast(0L)
+                    } else {
+                        // A non-empty orphan .pin regained its .zst file; recompute totals on next read.
+                        pinTotalsLoaded = false
+                    }
+                }
             }
         } catch (t: Throwable) {
             try {
@@ -530,21 +624,125 @@ class FileL2ChapterStore(
     }
 
     override fun delete(cacheKey: String) {
-        Files.deleteIfExists(pathFor(cacheKey))
+        val zstFile = pathFor(cacheKey)
+        val pinFile = siblingPinPath(zstFile)
+        synchronized(pinLock) {
+            val trackPin = pinTotalsLoaded && hasNonEmptyPinLocked(pinFile)
+            val oldSize = if (trackPin) safeFileSize(zstFile) else 0L
+            val deletedZst = Files.deleteIfExists(zstFile)
+            Files.deleteIfExists(pinFile)
+            if (trackPin && deletedZst) {
+                cachedPinnedEntries = (cachedPinnedEntries - 1L).coerceAtLeast(0L)
+                cachedPinnedBytes = (cachedPinnedBytes - oldSize).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    override fun pin(
+        cacheKey: String,
+        pinOwner: String,
+        maxPinnedBytes: Long,
+    ): Boolean {
+        val owner = validatePinOwner(pinOwner)
+        require(maxPinnedBytes >= 0L) { "maxPinnedBytes must be >= 0" }
+        val zstFile = pathFor(cacheKey)
+        val pinFile = siblingPinPath(zstFile)
+        synchronized(pinLock) {
+            if (!Files.isRegularFile(zstFile)) return false
+            val owners = readPinOwners(pinFile)
+            if (owner in owners) return true
+
+            val wasPinned = owners.isNotEmpty()
+            val fileSize = safeFileSize(zstFile)
+            if (!wasPinned) {
+                ensurePinTotalsLoadedLocked()
+                if (
+                    maxPinnedBytes == 0L ||
+                    cachedPinnedBytes > maxPinnedBytes ||
+                    fileSize > maxPinnedBytes - cachedPinnedBytes
+                ) {
+                    return false
+                }
+            }
+            owners.add(owner)
+            writePinOwnersAtomic(pinFile, owners)
+            if (!wasPinned) {
+                cachedPinnedEntries++
+                cachedPinnedBytes += fileSize
+            }
+            return true
+        }
+    }
+
+    override fun unpin(cacheKey: String, pinOwner: String): Boolean {
+        val owner = validatePinOwner(pinOwner)
+        val zstFile = pathFor(cacheKey)
+        val pinFile = siblingPinPath(zstFile)
+        synchronized(pinLock) {
+            if (!Files.isRegularFile(pinFile)) return false
+            val owners = readPinOwners(pinFile)
+            if (!owners.remove(owner)) return false
+            if (owners.isEmpty()) {
+                val zstExists = Files.isRegularFile(zstFile)
+                val zstSize = if (pinTotalsLoaded && zstExists) safeFileSize(zstFile) else 0L
+                Files.deleteIfExists(pinFile)
+                if (pinTotalsLoaded && zstExists) {
+                    cachedPinnedEntries = (cachedPinnedEntries - 1L).coerceAtLeast(0L)
+                    cachedPinnedBytes = (cachedPinnedBytes - zstSize).coerceAtLeast(0L)
+                }
+            } else {
+                writePinOwnersAtomic(pinFile, owners)
+            }
+            return true
+        }
+    }
+
+    override fun isPinned(cacheKey: String, pinOwner: String?): Boolean {
+        val owner = pinOwner?.let(::validatePinOwner)
+        val zstFile = pathFor(cacheKey)
+        val pinFile = siblingPinPath(zstFile)
+        synchronized(pinLock) {
+            if (!Files.isRegularFile(pinFile) || !Files.isRegularFile(zstFile)) return false
+            val owners = readPinOwners(pinFile)
+            return if (owner == null) owners.isNotEmpty() else owner in owners
+        }
+    }
+
+    override fun pinnedBytes(): Long = synchronized(pinLock) {
+        ensurePinTotalsLoadedLocked()
+        cachedPinnedBytes
+    }
+
+    override fun pinnedEntryCount(): Long = synchronized(pinLock) {
+        ensurePinTotalsLoadedLocked()
+        cachedPinnedEntries
     }
 
     override fun evictExpired(maxAge: Duration, nowMs: Long): Int {
         require(!maxAge.isNegative) { "maxAge must not be negative" }
         val maxAgeMs = maxAge.toMillis()
         var deleted = 0
-        val files = listDataFiles(includeTmp = true)
-        for (entry in files) {
+        val scan = scanStore(includeTmp = true)
+        for (entry in scan.files) {
             val ageMs = nowMs - entry.lastModifiedMs
-            val isStaleTmp = entry.isTmp && ageMs >= maxOf(maxAgeMs, TMP_STALE_FALLBACK_MS)
-            val isExpiredZst = !entry.isTmp && ageMs >= maxAgeMs
-            if (isExpiredZst || isStaleTmp) {
+            if (entry.isTmp) {
+                if (ageMs >= maxOf(maxAgeMs, TMP_STALE_FALLBACK_MS)) {
+                    try {
+                        Files.deleteIfExists(entry.path)
+                    } catch (_: NoSuchFileException) {
+                        // already removed
+                    }
+                }
+                continue
+            }
+            if (ageMs < maxAgeMs) continue
+            val pinFile = siblingPinPath(entry.path)
+            synchronized(pinLock) {
+                if (pinFile in scan.pinFiles || Files.isRegularFile(pinFile)) {
+                    return@synchronized
+                }
                 try {
-                    if (Files.deleteIfExists(entry.path) && isExpiredZst) {
+                    if (Files.deleteIfExists(entry.path)) {
                         deleted++
                     }
                 } catch (_: NoSuchFileException) {
@@ -558,9 +756,9 @@ class FileL2ChapterStore(
 
     override fun trimToMaxBytes(maxTotalBytes: Long): L2EvictionStats {
         require(maxTotalBytes >= 0L) { "maxTotalBytes must be >= 0" }
-        val files = listDataFiles(includeTmp = false)
-        var totalBytes = files.sumOf { it.size }
-        var remainingEntries = files.size
+        val scan = scanStore(includeTmp = false)
+        var totalBytes = scan.files.sumOf { it.size }
+        var remainingEntries = scan.files.size
         if (totalBytes <= maxTotalBytes) {
             return L2EvictionStats(
                 deletedEntries = 0,
@@ -570,7 +768,7 @@ class FileL2ChapterStore(
             )
         }
 
-        val sorted = files.sortedWith(
+        val sorted = scan.files.sortedWith(
             compareBy<StoredFile> { it.lastModifiedMs }
                 .thenBy { it.path.toString() },
         )
@@ -578,15 +776,21 @@ class FileL2ChapterStore(
         var deletedBytes = 0L
         for (entry in sorted) {
             if (totalBytes <= maxTotalBytes) break
-            try {
-                if (Files.deleteIfExists(entry.path)) {
-                    totalBytes -= entry.size
-                    deletedBytes += entry.size
-                    deletedEntries++
-                    remainingEntries--
+            val pinFile = siblingPinPath(entry.path)
+            synchronized(pinLock) {
+                if (pinFile in scan.pinFiles || Files.isRegularFile(pinFile)) {
+                    return@synchronized
                 }
-            } catch (_: NoSuchFileException) {
-                // already removed
+                try {
+                    if (Files.deleteIfExists(entry.path)) {
+                        totalBytes -= entry.size
+                        deletedBytes += entry.size
+                        deletedEntries++
+                        remainingEntries--
+                    }
+                } catch (_: NoSuchFileException) {
+                    // already removed
+                }
             }
         }
         pruneEmptyShardDirs()
@@ -598,9 +802,9 @@ class FileL2ChapterStore(
         )
     }
 
-    override fun totalBytes(): Long = listDataFiles(includeTmp = false).sumOf { it.size }
+    override fun totalBytes(): Long = scanStore(includeTmp = false).files.sumOf { it.size }
 
-    override fun entryCount(): Int = listDataFiles(includeTmp = false).size
+    override fun entryCount(): Int = scanStore(includeTmp = false).files.size
 
     /**
      * Resolves [cacheKey] to a two-level SHA-256 sharded path strictly inside [rootDir].
@@ -634,21 +838,32 @@ class FileL2ChapterStore(
         val isTmp: Boolean,
     )
 
-    private fun listDataFiles(includeTmp: Boolean): List<StoredFile> {
-        if (!Files.isDirectory(normalizedRoot)) return emptyList()
-        val result = ArrayList<StoredFile>()
+    private data class StoreScan(
+        val files: List<StoredFile>,
+        val pinFiles: Set<Path>,
+    )
+
+    private fun scanStore(includeTmp: Boolean): StoreScan {
+        if (!Files.isDirectory(normalizedRoot)) return StoreScan(emptyList(), emptySet())
+        val files = ArrayList<StoredFile>()
+        val pinFiles = HashSet<Path>()
         Files.walk(normalizedRoot).use { stream ->
             stream.forEach { path ->
                 val name = path.fileName?.toString() ?: return@forEach
+                val isPin = name.endsWith(".pin")
                 val isZst = name.endsWith(".zst")
                 val isTmp = name.endsWith(".tmp")
-                if (!isZst && !(includeTmp && isTmp)) return@forEach
+                if (!isPin && !isZst && !(includeTmp && isTmp)) return@forEach
                 try {
                     if (!Files.isRegularFile(path)) return@forEach
+                    if (isPin) {
+                        pinFiles.add(path.normalize())
+                        return@forEach
+                    }
                     val attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java)
-                    result.add(
+                    files.add(
                         StoredFile(
-                            path = path,
+                            path = path.normalize(),
                             size = attrs.size(),
                             lastModifiedMs = attrs.lastModifiedTime().toMillis(),
                             isTmp = isTmp,
@@ -659,7 +874,111 @@ class FileL2ChapterStore(
                 }
             }
         }
-        return result
+        return StoreScan(files, pinFiles)
+    }
+
+    private fun ensurePinTotalsLoadedLocked() {
+        if (pinTotalsLoaded) return
+        var entries = 0L
+        var bytes = 0L
+        if (Files.isDirectory(normalizedRoot)) {
+            Files.walk(normalizedRoot).use { stream ->
+                stream.forEach { path ->
+                    val name = path.fileName?.toString() ?: return@forEach
+                    if (!name.endsWith(".pin")) return@forEach
+                    try {
+                        if (!Files.isRegularFile(path)) return@forEach
+                        val zstFile = siblingZstPath(path)
+                        if (!Files.isRegularFile(zstFile)) return@forEach
+                        if (readPinOwners(path).isEmpty()) return@forEach
+                        entries++
+                        bytes += safeFileSize(zstFile)
+                    } catch (_: NoSuchFileException) {
+                        // ignore concurrently removed file
+                    }
+                }
+            }
+        }
+        cachedPinnedEntries = entries
+        cachedPinnedBytes = bytes
+        pinTotalsLoaded = true
+    }
+
+    private fun siblingPinPath(zstPath: Path): Path {
+        val name = zstPath.fileName.toString()
+        require(name.endsWith(".zst")) { "Expected .zst file path, got '$name'" }
+        val candidate = zstPath.parent.resolve("${name.removeSuffix(".zst")}.pin").normalize()
+        check(candidate.startsWith(normalizedRoot) && candidate != normalizedRoot) {
+            "Resolved L2 pin path escaped cache root directory"
+        }
+        return candidate
+    }
+
+    private fun siblingZstPath(pinPath: Path): Path {
+        val name = pinPath.fileName.toString()
+        require(name.endsWith(".pin")) { "Expected .pin file path, got '$name'" }
+        val candidate = pinPath.parent.resolve("${name.removeSuffix(".pin")}.zst").normalize()
+        check(candidate.startsWith(normalizedRoot) && candidate != normalizedRoot) {
+            "Resolved L2 data path escaped cache root directory"
+        }
+        return candidate
+    }
+
+    private fun hasNonEmptyPinLocked(pinFile: Path): Boolean =
+        Files.isRegularFile(pinFile) && readPinOwners(pinFile).isNotEmpty()
+
+    private fun readPinOwners(pinFile: Path): MutableSet<String> {
+        if (!Files.isRegularFile(pinFile)) return sortedSetOf()
+        return try {
+            val owners = sortedSetOf<String>()
+            Files.readAllLines(pinFile, Charsets.UTF_8).forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.isNotEmpty()) {
+                    owners.add(trimmed)
+                }
+            }
+            owners
+        } catch (_: NoSuchFileException) {
+            sortedSetOf()
+        }
+    }
+
+    private fun writePinOwnersAtomic(pinFile: Path, owners: Set<String>) {
+        val parent = pinFile.parent
+        Files.createDirectories(parent)
+        val tmp = parent.resolve(".${pinFile.fileName}.${UUID.randomUUID()}.tmp")
+        try {
+            Files.write(tmp, owners.joinToString("\n").toByteArray(Charsets.UTF_8))
+            Files.setLastModifiedTime(tmp, FileTime.fromMillis(clockMs()))
+            moveAtomicWithFallback(tmp, pinFile)
+        } catch (t: Throwable) {
+            try {
+                Files.deleteIfExists(tmp)
+            } catch (_: Exception) {
+                // ignore cleanup errors
+            }
+            throw t
+        }
+    }
+
+    private fun moveAtomicWithFallback(source: Path, target: Path) {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private fun safeFileSize(path: Path): Long = try {
+        if (Files.isRegularFile(path)) Files.size(path) else 0L
+    } catch (_: NoSuchFileException) {
+        0L
+    }
+
+    private fun validatePinOwner(pinOwner: String): String {
+        require(pinOwner.isNotBlank()) { "pinOwner must not be blank" }
+        require('\n' !in pinOwner && '\r' !in pinOwner) { "pinOwner must not contain newline characters" }
+        return pinOwner.trim()
     }
 
     private fun pruneEmptyShardDirs() {
@@ -708,12 +1027,14 @@ class TwoTierChapterCache(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val rejectRawHtml: Boolean = true,
     private val contentMode: ChapterContentMode = ChapterContentMode.PLAIN_TEXT,
+    private val maxPinnedBytes: Long = DEFAULT_MAX_PINNED_BYTES,
 ) : ChapterCache {
 
     init {
         require(maxL1Entries >= 0L) { "maxL1Entries must be >= 0" }
         require(maxUncompressedBytes > 0) { "maxUncompressedBytes must be > 0" }
         require(l2Ttl == null || !l2Ttl.isNegative) { "l2Ttl must not be negative" }
+        require(maxPinnedBytes >= 0L) { "maxPinnedBytes must be >= 0" }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -737,14 +1058,20 @@ class TwoTierChapterCache(
         .recordStats()
         .build<String, CachedToc>()
 
-    override fun get(cacheKey: String): CachedChapter? {
+    override fun get(cacheKey: String): CachedChapter? =
+        get(cacheKey, allowExpiredIfPinned = true)
+
+    override fun get(cacheKey: String, allowExpiredIfPinned: Boolean): CachedChapter? {
         require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
         l1.getIfPresent(cacheKey)?.let { cached ->
-            if (!isExpired(cached.fetchedAt)) {
+            val expired = isExpired(cached.fetchedAt)
+            if (!expired || (allowExpiredIfPinned && l2.isPinned(cacheKey))) {
                 l1HitCount.incrementAndGet()
                 return cached
             }
-            invalidate(cacheKey)
+            if (allowExpiredIfPinned) {
+                invalidate(cacheKey)
+            }
             l1MissCount.incrementAndGet()
             return null
         }
@@ -761,10 +1088,21 @@ class TwoTierChapterCache(
             l2MissCount.incrementAndGet()
             return null
         }
-        if (chapter.cacheKey != cacheKey || isExpired(chapter.fetchedAt)) {
+        if (chapter.cacheKey != cacheKey) {
             invalidate(cacheKey)
             l2MissCount.incrementAndGet()
             return null
+        }
+        if (isExpired(chapter.fetchedAt)) {
+            if (!allowExpiredIfPinned) {
+                l2MissCount.incrementAndGet()
+                return null
+            }
+            if (!l2.isPinned(cacheKey)) {
+                invalidate(cacheKey)
+                l2MissCount.incrementAndGet()
+                return null
+            }
         }
         l2HitCount.incrementAndGet()
         l1.put(cacheKey, chapter)
@@ -785,10 +1123,66 @@ class TwoTierChapterCache(
         l1.put(chapter.cacheKey, chapter)
     }
 
+    override fun put(
+        chapter: CachedChapter,
+        pinned: Boolean,
+        pinOwner: String?,
+    ): Boolean {
+        put(chapter)
+        if (!pinned) return false
+        val owner = pinOwner ?: L2ChapterStore.DEFAULT_PIN_OWNER
+        return l2.pin(chapter.cacheKey, owner, maxPinnedBytes)
+    }
+
+    override fun pin(cacheKey: String, pinOwner: String): Boolean {
+        require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
+        return l2.pin(cacheKey, pinOwner, maxPinnedBytes)
+    }
+
+    override fun unpin(cacheKey: String, pinOwner: String): Boolean {
+        require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
+        return l2.unpin(cacheKey, pinOwner)
+    }
+
+    override fun unpinAll(cacheKeys: Collection<String>, pinOwner: String): Int {
+        if (cacheKeys.isEmpty()) return 0
+        val unique = HashSet<String>(cacheKeys.size)
+        var unpinned = 0
+        for (key in cacheKeys) {
+            if (unique.add(key) && unpin(key, pinOwner)) {
+                unpinned++
+            }
+        }
+        return unpinned
+    }
+
+    override fun isPinned(cacheKey: String, pinOwner: String?): Boolean {
+        require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
+        return l2.isPinned(cacheKey, pinOwner)
+    }
+
+    override fun pinBytes(): Long = l2.pinnedBytes()
+
+    override fun hasChapter(cacheKey: String): Boolean {
+        require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
+        val inL1 = l1.policy().getIfPresentQuietly(cacheKey)
+        if (inL1 != null && !isExpired(inL1.fetchedAt)) {
+            return true
+        }
+        if (l2.isPinned(cacheKey)) {
+            return true
+        }
+        if (inL1 != null) {
+            return false
+        }
+        val ttl = l2Ttl ?: return l2.exists(cacheKey)
+        return l2.existsUnexpired(cacheKey, ttl, clockMs())
+    }
+
     override fun contains(cacheKey: String): Boolean {
         require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
         l1.getIfPresent(cacheKey)?.let { cached ->
-            return if (!isExpired(cached.fetchedAt)) {
+            return if (!isExpired(cached.fetchedAt) || l2.isPinned(cacheKey)) {
                 true
             } else {
                 invalidate(cacheKey)
@@ -796,7 +1190,7 @@ class TwoTierChapterCache(
             }
         }
         l1Toc.getIfPresent(cacheKey)?.let { cached ->
-            return if (!isExpired(cached.fetchedAt)) {
+            return if (!isExpired(cached.fetchedAt) || l2.isPinned(cacheKey)) {
                 true
             } else {
                 invalidateToc(cacheKey)
@@ -805,6 +1199,8 @@ class TwoTierChapterCache(
         }
         return if (l2Ttl == null) {
             l2.exists(cacheKey)
+        } else if (l2.isPinned(cacheKey)) {
+            true
         } else {
             // Check fetchedAt against TTL when configured
             if (ChapterCacheKey.isTocKey(cacheKey)) {
@@ -823,7 +1219,7 @@ class TwoTierChapterCache(
     override fun getToc(cacheKey: String): CachedToc? {
         require(cacheKey.isNotBlank()) { "cacheKey must not be blank" }
         l1Toc.getIfPresent(cacheKey)?.let { cached ->
-            if (!isExpired(cached.fetchedAt)) {
+            if (!isExpired(cached.fetchedAt) || l2.isPinned(cacheKey)) {
                 tocL1HitCount.incrementAndGet()
                 return cached
             }
@@ -844,7 +1240,7 @@ class TwoTierChapterCache(
             l2MissCount.incrementAndGet()
             return null
         }
-        if (toc.cacheKey != cacheKey || isExpired(toc.fetchedAt)) {
+        if (toc.cacheKey != cacheKey || (isExpired(toc.fetchedAt) && !l2.isPinned(cacheKey))) {
             invalidateToc(cacheKey)
             l2MissCount.incrementAndGet()
             return null
@@ -878,8 +1274,12 @@ class TwoTierChapterCache(
     override fun evictExpired(maxAge: Duration, nowMs: Long): Int {
         require(!maxAge.isNegative) { "maxAge must not be negative" }
         val maxAgeMs = maxAge.toMillis()
-        l1.asMap().entries.removeIf { nowMs - it.value.fetchedAt >= maxAgeMs }
-        l1Toc.asMap().entries.removeIf { nowMs - it.value.fetchedAt >= maxAgeMs }
+        l1.asMap().entries.removeIf { (key, value) ->
+            nowMs - value.fetchedAt >= maxAgeMs && !l2.isPinned(key)
+        }
+        l1Toc.asMap().entries.removeIf { (key, value) ->
+            nowMs - value.fetchedAt >= maxAgeMs && !l2.isPinned(key)
+        }
         return l2.evictExpired(maxAge, nowMs)
     }
 
@@ -898,6 +1298,8 @@ class TwoTierChapterCache(
             l2TotalBytes = l2.totalBytes(),
             tocL1HitCount = tocL1HitCount.get(),
             tocL1MissCount = tocL1MissCount.get(),
+            pinnedEntries = l2.pinnedEntryCount(),
+            pinnedBytes = l2.pinnedBytes(),
         )
     }
 
@@ -941,5 +1343,6 @@ class TwoTierChapterCache(
 
     companion object {
         const val DEFAULT_MAX_UNCOMPRESSED_BYTES: Int = 4 * 1024 * 1024
+        const val DEFAULT_MAX_PINNED_BYTES: Long = 512L * 1024L * 1024L
     }
 }
