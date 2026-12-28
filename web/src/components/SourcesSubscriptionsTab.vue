@@ -240,20 +240,25 @@ onBeforeUnmount(() => {
           刷新列表
         </button>
       </div>
-      <form class="row" @submit.prevent="addSubscription">
-        <input v-model="newName" placeholder="订阅名称（可选）" style="min-width: 150px" />
+      <form class="row sub-create-form" @submit.prevent="addSubscription">
+        <input v-model="newName" placeholder="订阅名称（可选）" class="sub-name-input" />
         <input
           v-model="newUrl"
           type="url"
+          inputmode="url"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          enterkeyhint="done"
           required
           placeholder="https://example.com/sources.json"
-          style="flex: 1; min-width: 240px"
+          class="sub-url-input"
         />
-        <select v-model="newScope" aria-label="订阅范围">
+        <select v-model="newScope" aria-label="订阅范围" class="sub-scope-select">
           <option value="PRIVATE">PRIVATE 私有</option>
           <option v-if="auth.isAdmin" value="PUBLIC">PUBLIC 公共</option>
         </select>
-        <button type="submit" :disabled="creating || !newUrl.trim()">
+        <button type="submit" class="form-submit-btn" :disabled="creating || !newUrl.trim()">
           {{ creating ? '添加中...' : '添加订阅' }}
         </button>
       </form>
@@ -311,7 +316,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="canManage(sub)" class="row" style="gap: 6px">
+        <div v-if="canManage(sub)" class="row source-card-actions" style="gap: 6px">
           <button
             type="button"
             class="btn-sm"
@@ -347,11 +352,11 @@ onBeforeUnmount(() => {
             </label>
             <label class="field sub-edit-field sub-edit-field-wide">
               <span class="field-label">订阅 URL</span>
-              <input v-model="editUrl" type="url" required placeholder="https://example.com/sources.json" />
+              <input v-model="editUrl" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" required placeholder="https://example.com/sources.json" />
             </label>
             <label class="field sub-edit-field-sm">
               <span class="field-label">同步间隔（分钟，0=手动）</span>
-              <input v-model.number="editInterval" type="number" min="0" step="1" />
+              <input v-model.number="editInterval" type="number" inputmode="numeric" min="0" step="1" />
             </label>
           </div>
           <StatusBanner v-if="editError" kind="error" :message="editError" />

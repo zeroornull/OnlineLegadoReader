@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
   isOptionalEndpointError,
@@ -7,6 +7,7 @@ import {
   type BookSourceDto,
   type UserSourceStateDto,
 } from '../api/client'
+import { useScrollLock } from '../composables/useScrollLock'
 import { formatDateTime } from '../utils/format'
 import StatusBanner from './StatusBanner.vue'
 
@@ -19,6 +20,7 @@ const emit = defineEmits<{
 }>()
 
 const loading = ref(false)
+useScrollLock(computed(() => Boolean(props.source)))
 const saving = ref(false)
 const clearing = ref(false)
 const unavailableMessage = ref('')

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, type BookshelfItemDto } from '../api/client'
 import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import BookCoverCard from '../components/BookCoverCard.vue'
 import OfflineCacheModal from '../components/OfflineCacheModal.vue'
 import StatusBanner from '../components/StatusBanner.vue'
+import { useScrollLock } from '../composables/useScrollLock'
 import { useBookshelfStore, type BookshelfFilter, type BookshelfSort } from '../stores/bookshelf'
 import { formatPct, formatRelativeTime } from '../utils/format'
 
@@ -16,6 +17,7 @@ const onlineSearchInput = ref<HTMLInputElement | null>(null)
 const confirmBook = ref<BookshelfItemDto | null>(null)
 const archiveTarget = ref<BookshelfItemDto | null>(null)
 const cacheTarget = ref<BookshelfItemDto | null>(null)
+useScrollLock(computed(() => Boolean(confirmBook.value)))
 const deleting = ref(false)
 const checkingUpdates = ref(false)
 const downloadingBookId = ref<number | null>(null)
@@ -108,7 +110,7 @@ onMounted(() => {
           共 {{ bookshelf.items.length }} 本书籍 · 进度与书签按账号严格隔离
         </p>
       </div>
-      <div class="row">
+      <div class="row shelf-header-actions">
         <button
           type="button"
           class="btn-ghost"
@@ -152,6 +154,10 @@ onMounted(() => {
           ref="onlineSearchInput"
           v-model="onlineSearchQuery"
           type="search"
+          enterkeyhint="search"
+          autocapitalize="off"
+          autocorrect="off"
+          autocomplete="off"
           placeholder="输入书名或作者，直接找书…"
           aria-label="全网搜书关键词"
           class="shelf-search-input"
@@ -194,34 +200,41 @@ onMounted(() => {
         <input
           v-model="bookshelf.searchQuery"
           type="search"
+          enterkeyhint="search"
+          autocapitalize="off"
+          autocorrect="off"
+          autocomplete="off"
           placeholder="筛选书架内已存书籍…"
           aria-label="筛选书架内已存书籍"
           class="shelf-filter-input"
         />
-        <select
-          :value="bookshelf.sortBy"
-          aria-label="排序方式"
-          @change="bookshelf.setSortBy(($event.target as HTMLSelectElement).value as BookshelfSort)"
-        >
-          <option value="lastRead">最近阅读</option>
-          <option value="progress">阅读进度</option>
-          <option value="name">书名排序</option>
-        </select>
-        <div class="segmented segmented-compact">
-          <button
-            type="button"
-            :class="{ active: bookshelf.viewMode === 'grid' }"
-            @click="bookshelf.setViewMode('grid')"
+        <div class="shelf-toolbar-select-row">
+          <select
+            :value="bookshelf.sortBy"
+            aria-label="排序方式"
+            class="shelf-sort-select"
+            @change="bookshelf.setSortBy(($event.target as HTMLSelectElement).value as BookshelfSort)"
           >
-            网格
-          </button>
-          <button
-            type="button"
-            :class="{ active: bookshelf.viewMode === 'list' }"
-            @click="bookshelf.setViewMode('list')"
-          >
-            列表
-          </button>
+            <option value="lastRead">最近阅读</option>
+            <option value="progress">阅读进度</option>
+            <option value="name">书名排序</option>
+          </select>
+          <div class="segmented segmented-compact shelf-view-toggle">
+            <button
+              type="button"
+              :class="{ active: bookshelf.viewMode === 'grid' }"
+              @click="bookshelf.setViewMode('grid')"
+            >
+              网格
+            </button>
+            <button
+              type="button"
+              :class="{ active: bookshelf.viewMode === 'list' }"
+              @click="bookshelf.setViewMode('list')"
+            >
+              列表
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -270,7 +283,7 @@ onMounted(() => {
       <p class="muted" style="margin: 0 0 16px; max-width: 440px">
         在上方输入书名或作者即可直接搜书，也可以导入本地 TXT / EPUB 电子书立即开读。
       </p>
-      <div class="row" style="justify-content: center">
+      <div class="row shelf-empty-actions" style="justify-content: center">
         <button type="button" @click="focusOnlineSearch">
           <svg
             viewBox="0 0 24 24"
@@ -316,7 +329,7 @@ onMounted(() => {
         </RouterLink>
 
         <div class="shelf-card-body">
-          <RouterLink :to="readerLink(item)" class="shelf-book-title ellipsis" :title="item.name">
+          <RouterLink :to="readerLink(item)" class="shelf-book-title shelf-card-title" :title="item.name">
             {{ item.name }}
           </RouterLink>
           <div class="muted ellipsis" style="font-size: 0.8rem">
@@ -398,7 +411,7 @@ onMounted(() => {
             <div class="progress-fill" :style="{ width: `${Math.max(0, Math.min(100, item.progressPct))}%` }" />
           </div>
         </div>
-        <div class="row" style="gap: 6px; flex-wrap: wrap; justify-content: flex-end">
+        <div class="row shelf-list-actions" style="gap: 6px; flex-wrap: wrap; justify-content: flex-end">
           <RouterLink :to="readerLink(item)">
             <button type="button" class="btn-sm">阅读</button>
           </RouterLink>

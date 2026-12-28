@@ -157,8 +157,8 @@ onMounted(() => {
           仅管理员（ADMIN）可见 · 服务健康状态、邀请码与公共书源池管理
         </p>
       </div>
-      <RouterLink :to="{ path: '/sources', query: { tab: 'manage', scope: 'PUBLIC' } }">
-        <button type="button">管理公共书源池</button>
+      <RouterLink :to="{ path: '/sources', query: { tab: 'manage', scope: 'PUBLIC' } }" class="admin-cta-link">
+        <button type="button" class="form-submit-btn">管理公共书源池</button>
       </RouterLink>
     </div>
 
@@ -212,13 +212,13 @@ onMounted(() => {
       <form class="row" @submit.prevent="generateInvite">
         <label class="field-inline">
           <span>可用次数</span>
-          <input v-model.number="maxUses" type="number" min="1" max="1000" style="width: 90px" />
+          <input v-model.number="maxUses" type="number" inputmode="numeric" min="1" max="1000" style="width: 90px" />
         </label>
         <label class="field-inline">
           <span>有效期（小时）</span>
-          <input v-model.number="ttlHours" type="number" min="1" max="8760" style="width: 100px" />
+          <input v-model.number="ttlHours" type="number" inputmode="numeric" min="1" max="8760" style="width: 100px" />
         </label>
-        <button type="submit" :disabled="creating">
+        <button type="submit" class="form-submit-btn" :disabled="creating">
           {{ creating ? '生成中...' : '生成邀请码' }}
         </button>
       </form>

@@ -16,6 +16,7 @@ import {
   formatArchiveSummary,
   formatSize,
 } from '../utils/format'
+import { useScrollLock } from '../composables/useScrollLock'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 const router = useRouter()
 
 const format = ref<ArchiveFormat>('EPUB')
+useScrollLock(computed(() => props.open))
 const maxChapters = ref(EXPORT_DEFAULT_CHAPTERS)
 const busy = ref(false)
 const downloading = ref(false)
@@ -233,6 +235,7 @@ onBeforeUnmount(() => {
                 <input
                   v-model.number="maxChapters"
                   type="number"
+                  inputmode="numeric"
                   min="1"
                   :max="EXPORT_MAX_CHAPTERS"
                   step="1"

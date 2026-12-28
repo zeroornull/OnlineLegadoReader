@@ -9,6 +9,7 @@ import {
   type SourceDebugStage,
 } from '../api/client'
 import { clampDebugPage, formatSize } from '../utils/format'
+import { useScrollLock } from '../composables/useScrollLock'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -29,6 +30,7 @@ const stages: ReadonlyArray<{ id: SourceDebugStage; label: string }> = [
 ]
 
 const stage = ref<SourceDebugStage>('FULL')
+useScrollLock(computed(() => Boolean(props.source)))
 const keyword = ref('')
 const url = ref('')
 const page = ref(1)
@@ -127,22 +129,30 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
             <input
               v-if="needsKeyword"
               v-model="keyword"
-              type="text"
+              type="search"
+              enterkeyhint="search"
+              autocapitalize="off"
+              autocorrect="off"
               placeholder="搜索关键词（如：凡人）"
-              style="flex: 1; min-width: 180px"
+              class="debug-flex-input"
             />
             <input
               v-if="needsUrl"
               v-model="url"
-              type="text"
+              type="url"
+              inputmode="url"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
               placeholder="目标 URL（发现/详情/目录/正文）"
-              style="flex: 1.2; min-width: 220px"
+              class="debug-flex-input"
             />
             <label v-if="supportsPage" class="field-inline">
               <span>页码</span>
               <input
                 v-model.number="page"
                 type="number"
+                inputmode="numeric"
                 min="1"
                 max="50"
                 step="1"

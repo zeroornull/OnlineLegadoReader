@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useScrollLock } from '../composables/useScrollLock'
 import { computeScrollTopForIndex, computeVirtualWindow } from '../utils/virtualList'
 
 export interface TocDrawerItem {
@@ -30,6 +31,7 @@ const emit = defineEmits<{
 }>()
 
 const search = ref('')
+useScrollLock(computed(() => props.open))
 const reversed = ref(false)
 const scrollTop = ref(0)
 const viewportHeight = ref(480)
@@ -174,6 +176,10 @@ onBeforeUnmount(() => {
             <input
               v-model="search"
               type="search"
+              enterkeyhint="search"
+              autocapitalize="off"
+              autocorrect="off"
+              autocomplete="off"
               class="toc-search"
               placeholder="搜索章节名称..."
               aria-label="搜索章节"

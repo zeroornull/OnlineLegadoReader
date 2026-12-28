@@ -2,6 +2,7 @@ import { buildAuthHeaders } from '../api/client'
 import type { FoliateBook, FoliateTocItem, View as FoliateViewElement } from 'foliate-js/view.js'
 import { customFontStore, ensureWenKaiOnDocument } from '../services/customFontStore'
 import type { ReaderFontFamily, ReaderMode, ReaderThemeSpec } from '../stores/readerPrefs'
+import { computeEpubMargin } from '../utils/mobile'
 
 export interface FoliateRelocateDetail {
   cfi?: string
@@ -152,10 +153,13 @@ function buildInjectedCss(style: EpubStyleOptions): string {
       font-family: ${fontFamilyCss} !important;
       font-size: ${fontSize}px !important;
       line-height: ${lineHeight} !important;
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
     }
     body {
       -webkit-font-smoothing: antialiased;
       text-rendering: optimizeLegibility;
+      overflow-wrap: break-word;
     }
     p, li, blockquote {
       color: ${theme.fg} !important;
@@ -436,8 +440,11 @@ export class FoliateEpubController {
     if (renderer.getAttribute('flow') !== targetFlow) {
       renderer.setAttribute('flow', targetFlow)
     }
-    renderer.setAttribute('gap', '6%')
-    renderer.setAttribute('margin', '44')
+    const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1024
+    const margin = computeEpubMargin(viewportWidth)
+    const gap = viewportWidth <= 640 ? '4%' : '6%'
+    renderer.setAttribute('gap', gap)
+    renderer.setAttribute('margin', String(margin))
     renderer.setStyles?.(buildInjectedCss(style))
   }
 

@@ -56,6 +56,11 @@ function shouldShowLabel(index: number, total: number): boolean {
   return index % 5 === 0
 }
 
+function isMidChartLabel(index: number, total: number): boolean {
+  if (days.value === 7 || total <= 10) return false
+  return index !== 0 && index !== total - 1 && index !== Math.floor((total - 1) / 2) && index % 5 === 0
+}
+
 function formatDayTooltip(item: ReadingStatsDailyDto): string {
   return `${item.date} · ${formatReadingDuration(item.durationSeconds)} · ${item.chaptersRead} 章 · ${formatCharCount(item.charsRead)}`
 }
@@ -183,7 +188,7 @@ onMounted(() => {
                 :style="{ height: barHeightPct(item) }"
               />
             </div>
-            <span class="stats-bar-label">
+            <span class="stats-bar-label" :class="{ 'stats-bar-label-mid': isMidChartLabel(idx, stats.daily.length) }">
               {{ shouldShowLabel(idx, stats.daily.length) ? shortDate(item.date) : '' }}
             </span>
           </div>

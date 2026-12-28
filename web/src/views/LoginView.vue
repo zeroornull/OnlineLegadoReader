@@ -99,6 +99,10 @@ async function submit() {
             minlength="3"
             maxlength="32"
             autocomplete="username"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="next"
             placeholder="3–32 位字符"
           />
         </label>
@@ -112,11 +116,12 @@ async function submit() {
               required
               minlength="8"
               :autocomplete="mode === 'login' ? 'current-password' : 'new-password'"
+              :enterkeyhint="mode === 'login' ? 'go' : 'next'"
               placeholder="至少 8 位"
             />
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class="btn-ghost btn-xs password-toggle-btn"
               @click="showPassword = !showPassword"
             >
               {{ showPassword ? '隐藏' : '显示' }}
@@ -130,12 +135,16 @@ async function submit() {
             v-model="inviteCode"
             placeholder="请输入管理员签发的邀请码"
             autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="go"
           />
         </label>
 
         <StatusBanner v-if="error" kind="error" :message="error" />
 
-        <button type="submit" :disabled="loading" style="height: 42px; font-weight: 600">
+        <button type="submit" :disabled="loading" class="auth-submit-btn">
           {{ loading ? '提交中...' : mode === 'login' ? '登录进入书架' : '创建账号' }}
         </button>
       </form>

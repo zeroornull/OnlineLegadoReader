@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   api,
   isOptionalEndpointError,
@@ -7,6 +7,7 @@ import {
   type BookshelfItemDto,
   type SwitchCandidateDto,
 } from '../api/client'
+import { useScrollLock } from '../composables/useScrollLock'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 }>()
 
 const loading = ref(false)
+useScrollLock(computed(() => props.open))
 const switchingKey = ref<string | null>(null)
 const error = ref('')
 const notice = ref('')
@@ -127,14 +129,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
           <button type="button" class="btn-icon" aria-label="关闭" @click="emit('close')">×</button>
         </div>
 
-        <form class="row" @submit.prevent="loadCandidates">
+        <form class="row sources-search-form" @submit.prevent="loadCandidates">
           <input
             v-model="keyword"
             type="search"
+            enterkeyhint="search"
+            autocapitalize="off"
+            autocorrect="off"
+            autocomplete="off"
             placeholder="换源检索书名关键词..."
-            style="flex: 1; min-width: 180px"
+            class="sources-search-input"
           />
-          <button type="submit" class="btn-sm" :disabled="loading">
+          <button type="submit" class="btn-sm" :disabled="loading" style="white-space: nowrap; flex-shrink: 0">
             {{ loading ? '搜索中...' : '重新搜源' }}
           </button>
         </form>

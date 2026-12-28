@@ -120,11 +120,11 @@ watch(
 <template>
   <div class="stack">
     <div class="card stack">
-      <div class="row">
+      <div class="row explore-source-row">
         <select
           v-model="selectedSourceId"
           aria-label="选择发现书源"
-          style="flex: 1; min-width: 220px"
+          class="explore-source-select"
         >
           <option v-if="availableSources.length === 0" :value="null">暂无可用书源</option>
           <option v-for="src in availableSources" :key="src.id" :value="src.id">
@@ -133,6 +133,7 @@ watch(
         </select>
         <button
           type="button"
+          class="explore-load-btn"
           :disabled="!selectedSourceId || loadingCats"
           @click="loadCategories"
         >

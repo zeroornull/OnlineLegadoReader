@@ -8,6 +8,7 @@ import {
   type FoliateRelocateDetail,
 } from '../reader/foliateAdapter'
 import { useReaderPrefsStore } from '../stores/readerPrefs'
+import { computeEpubMargin } from '../utils/mobile'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -100,11 +101,24 @@ watch(
   },
 )
 
+let lastEpubMargin = typeof window !== 'undefined' ? computeEpubMargin(window.innerWidth) : 44
+
+function handleResize() {
+  if (typeof window === 'undefined') return
+  const nextMargin = computeEpubMargin(window.innerWidth)
+  if (nextMargin !== lastEpubMargin) {
+    lastEpubMargin = nextMargin
+    controller.applyStyles(buildStyle())
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('resize', handleResize, { passive: true })
   void mountBook()
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize)
   controller.destroy()
 })
 
@@ -164,9 +178,15 @@ defineExpose({
     />
 
     <div v-if="!loading && !error" class="epub-statusbar">
-      <div class="row" style="gap: 6px; flex-wrap: nowrap">
-        <button type="button" class="btn-ghost btn-xs" @click="controller.prevSection()">上一节</button>
-        <button type="button" class="btn-ghost btn-xs" @click="controller.prev()">上一页</button>
+      <div class="row epub-statusbar-nav" style="gap: 4px; flex-wrap: nowrap">
+        <button type="button" class="btn-ghost btn-xs epub-nav-btn" aria-label="上一节" @click="controller.prevSection()">
+          <span class="epub-label-full">上一节</span>
+          <span class="epub-label-compact" aria-hidden="true">«</span>
+        </button>
+        <button type="button" class="btn-ghost btn-xs epub-nav-btn" aria-label="上一页" @click="controller.prev()">
+          <span class="epub-label-full">上一页</span>
+          <span class="epub-label-compact" aria-hidden="true">‹</span>
+        </button>
       </div>
       <button
         type="button"
@@ -180,9 +200,15 @@ defineExpose({
           <template v-if="loadMode"> · {{ loadMode === 'range' ? 'Range 流式' : '完整加载' }}</template>
         </span>
       </button>
-      <div class="row" style="gap: 6px; flex-wrap: nowrap">
-        <button type="button" class="btn-ghost btn-xs" @click="controller.next()">下一页</button>
-        <button type="button" class="btn-ghost btn-xs" @click="controller.nextSection()">下一节</button>
+      <div class="row epub-statusbar-nav" style="gap: 4px; flex-wrap: nowrap">
+        <button type="button" class="btn-ghost btn-xs epub-nav-btn" aria-label="下一页" @click="controller.next()">
+          <span class="epub-label-full">下一页</span>
+          <span class="epub-label-compact" aria-hidden="true">›</span>
+        </button>
+        <button type="button" class="btn-ghost btn-xs epub-nav-btn" aria-label="下一节" @click="controller.nextSection()">
+          <span class="epub-label-full">下一节</span>
+          <span class="epub-label-compact" aria-hidden="true">»</span>
+        </button>
       </div>
     </div>
   </div>
