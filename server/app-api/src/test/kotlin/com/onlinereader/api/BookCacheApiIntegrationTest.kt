@@ -1067,4 +1067,97 @@ class BookCacheApiIntegrationTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun `ALL_UNCACHED wraps around from startIndex in ascending order`() {
+        val cases = listOf(
+            2 to listOf(2, 3, 4, 0, 1),
+            0 to listOf(0, 1, 2, 3, 4),
+            5 to listOf(0, 1, 2, 3, 4),
+            99 to listOf(0, 1, 2, 3, 4),
+        )
+
+        for ((startIndex, expectedOrder) in cases) {
+            val tempDir = Files.createTempDirectory("or-p13-wrap-$startIndex")
+            try {
+                val fetchedIndices = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val fetcher = object : HttpFetcher {
+                    override fun fetch(request: HttpRequestSpec): HttpResponseData {
+                        val url = request.url
+                        return when {
+                            url == "https://wrap.example/book/1" -> htmlResponse(
+                                url,
+                                """<html><body><h1>环绕缓存</h1><span class="author">作者C</span><a class="toc" href="https://wrap.example/book/1/toc">目录</a></body></html>""",
+                            )
+                            url == "https://wrap.example/book/1/toc" -> htmlResponse(
+                                url,
+                                """
+                                <html><body>
+                                  <a class="toc-item" href="https://wrap.example/ch/0">第0章</a>
+                                  <a class="toc-item" href="https://wrap.example/ch/1">第1章</a>
+                                  <a class="toc-item" href="https://wrap.example/ch/2">第2章</a>
+                                  <a class="toc-item" href="https://wrap.example/ch/3">第3章</a>
+                                  <a class="toc-item" href="https://wrap.example/ch/4">第4章</a>
+                                </body></html>
+                                """.trimIndent(),
+                            )
+                            url.startsWith("https://wrap.example/ch/") -> {
+                                val idx = url.substringAfterLast('/').toInt()
+                                fetchedIndices.add(idx)
+                                htmlResponse(
+                                    url,
+                                    """<html><body><h2>第${idx}章</h2><div id="content">$sampleChapterBody ($idx)</div></body></html>""",
+                                )
+                            }
+                            else -> error("Unexpected URL: $url")
+                        }
+                    }
+                }
+                val config = testConfig(tempDir)
+                val sequentialRateLimiter = HostRateLimiter(
+                    minIntervalMs = 0L,
+                    maxPerHostConcurrency = 1,
+                    initialAdaptiveConcurrency = 1,
+                )
+                val services = AppServices(
+                    config = config,
+                    httpFetcherOverride = fetcher,
+                    rateLimiterOverride = sequentialRateLimiter,
+                )
+
+                testApplication {
+                    application { onlineReaderModule(config, servicesOverride = services) }
+
+                    val (admin, alice, _) = bootstrapUsers()
+                    val source = createSource(admin.token, "PUBLIC", "WrapSrc", "https://wrap.example")
+                    val shelf = addBook(alice.token, source.id, "https://wrap.example/book/1", "环绕缓存")
+                    val bookId = shelf.bookId
+
+                    val startResp = client.post("/api/books/$bookId/cache") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"startIndex":$startIndex,"mode":"ALL_UNCACHED"}""")
+                    }
+                    assertEquals(HttpStatusCode.Accepted, startResp.status, startResp.bodyAsText())
+                    val startedJob = json.decodeFromString<BookCacheJobStatusDto>(startResp.bodyAsText())
+                    assertEquals(5, startedJob.total)
+
+                    val status = awaitJobFinished(alice.token, bookId)
+                    assertEquals(5, status.totalCount, "status=$status fetched=$fetchedIndices")
+                    assertEquals(5, status.cachedCount, "status=$status fetched=$fetchedIndices")
+                    assertEquals(5, status.pinnedCount, "status=$status fetched=$fetchedIndices")
+                    assertEquals(5, status.job?.cached, "status=$status fetched=$fetchedIndices")
+                    assertEquals(0, status.job?.skipped, "status=$status fetched=$fetchedIndices")
+                    assertEquals(0, status.job?.failed, "status=$status fetched=$fetchedIndices")
+                    assertEquals(
+                        expectedOrder,
+                        fetchedIndices.toList(),
+                        "Unexpected ALL_UNCACHED fetch order for startIndex=$startIndex",
+                    )
+                }
+            } finally {
+                tempDir.toFile().deleteRecursively()
+            }
+        }
+    }
 }
