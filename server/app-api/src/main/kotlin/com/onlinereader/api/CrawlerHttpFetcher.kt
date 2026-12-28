@@ -10,9 +10,49 @@ import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.HttpResponseData
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ThreadContextElement
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.net.SocketTimeoutException
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/**
+ * Carries per-source Legado `concurrentRate` bounds into [CrawlerHttpFetcher] without altering
+ * `core-source`'s synchronous [HttpFetcher] contract.
+ *
+ * Implements [ThreadContextElement] so values installed via `withContext(SourceRateLimitContext(...))`
+ * propagate across `runInterruptible(Dispatchers.IO)` and are restored cleanly when the call ends.
+ */
+class SourceRateLimitContext(
+    val minIntervalMs: Long,
+    val burstCapacity: Int,
+) : AbstractCoroutineContextElement(Key), ThreadContextElement<SourceRateLimitContext?> {
+    init {
+        require(minIntervalMs >= 0L) { "minIntervalMs must be >= 0" }
+        require(burstCapacity >= 1) { "burstCapacity must be >= 1" }
+    }
+
+    override fun updateThreadContext(context: CoroutineContext): SourceRateLimitContext? {
+        val previous = currentThreadLocal.get()
+        currentThreadLocal.set(this)
+        return previous
+    }
+
+    override fun restoreThreadContext(context: CoroutineContext, oldState: SourceRateLimitContext?) {
+        if (oldState == null) {
+            currentThreadLocal.remove()
+        } else {
+            currentThreadLocal.set(oldState)
+        }
+    }
+
+    companion object Key : CoroutineContext.Key<SourceRateLimitContext> {
+        private val currentThreadLocal = ThreadLocal<SourceRateLimitContext?>()
+
+        fun current(): SourceRateLimitContext? = currentThreadLocal.get()
+    }
+}
 
 /**
  * Bridges `core-source`'s synchronous [HttpFetcher] contract onto `core-crawler`'s
@@ -79,10 +119,17 @@ class CrawlerHttpFetcher(
             ?: request.headers.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value
             ?: if (method == "POST") DEFAULT_POST_MEDIA_TYPE else null
 
+        val override = SourceRateLimitContext.current()
+
         return runBlocking {
             withTimeout(timeoutMs) {
-                rateLimiter.withPermit(host) {
+                rateLimiter.withPermit(
+                    host = host,
+                    minIntervalOverrideMs = override?.minIntervalMs,
+                    burstOverride = override?.burstCapacity,
+                ) {
                     try {
+                        val startedNs = System.nanoTime()
                         val result = httpClient.fetchAsync(
                             url = validatedUri.toString(),
                             headers = request.headers,
@@ -91,11 +138,15 @@ class CrawlerHttpFetcher(
                             requestContentType = contentType,
                             perHopPermit = { hopHost ->
                                 rateLimiter.ensureCircuitClosed(hopHost)
-                                rateLimiter.acquireToken(hopHost)
+                                rateLimiter.acquireToken(
+                                    host = hopHost,
+                                    minIntervalOverrideMs = override?.minIntervalMs,
+                                    burstOverride = override?.burstCapacity,
+                                )
                             },
                         )
-                        rateLimiter.recordSuccess(host)
-                        HttpResponseData(
+                        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                        val response = HttpResponseData(
                             finalUrl = result.finalUrl,
                             statusCode = result.statusCode,
                             headers = result.headers,
@@ -103,6 +154,22 @@ class CrawlerHttpFetcher(
                             bodyBytes = result.body,
                             contentType = result.contentType,
                         )
+                        val retryAfterMs = response.retryAfterMs
+                        when {
+                            result.statusCode == 429 ||
+                                result.statusCode == 403 ||
+                                (result.statusCode == 503 && retryAfterMs != null) -> {
+                                rateLimiter.recordRateLimit(
+                                    host = host,
+                                    retryAfterMs = retryAfterMs,
+                                    statusCode = result.statusCode,
+                                )
+                            }
+                            result.statusCode in 200..399 -> {
+                                rateLimiter.recordSuccess(host = host, latencyMs = elapsedMs)
+                            }
+                        }
+                        response
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (se: SsrfBlockedException) {

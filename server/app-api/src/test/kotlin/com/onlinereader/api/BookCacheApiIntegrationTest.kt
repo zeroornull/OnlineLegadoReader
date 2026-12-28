@@ -2,6 +2,7 @@ package com.onlinereader.api
 
 import com.onlinereader.cache.CacheScope
 import com.onlinereader.cache.ChapterCacheKey
+import com.onlinereader.crawler.HostRateLimiter
 import com.onlinereader.crawler.SsrfBlockedException
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.BooksTable
@@ -10,6 +11,7 @@ import com.onlinereader.db.DbType
 import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.HttpResponseData
+import com.sun.net.httpserver.HttpServer
 import io.ktor.client.request.delete
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -24,12 +26,17 @@ import io.ktor.http.contentType
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -724,6 +731,339 @@ class BookCacheApiIntegrationTest {
                 assertFalse(services.chapterCache.isPinned(ch1Key))
             }
         } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun bookSourceJsonWithRate(name: String, baseUrl: String, concurrentRate: String?): String {
+        val rateLine = if (concurrentRate != null) """"concurrentRate": "$concurrentRate",""" else ""
+        return """
+        {
+          "bookSourceName": "$name",
+          "bookSourceUrl": "$baseUrl",
+          "bookSourceGroup": "p12",
+          "enabled": true,
+          $rateLine
+          "searchUrl": "$baseUrl/search?q={{key}}",
+          "ruleBookInfo": {
+            "name": "h1@text",
+            "author": ".author@text",
+            "intro": ".intro@text",
+            "tocUrl": ".toc@href"
+          },
+          "ruleToc": {
+            "chapterList": ".toc-item",
+            "chapterName": "@text",
+            "chapterUrl": "@href"
+          },
+          "ruleContent": {
+            "content": "#content@text",
+            "title": "h2@text"
+          }
+        }
+        """.trimIndent()
+    }
+
+    @Test
+    fun `cache start JSON exposes P12 fields and RETRY_FAILED validates and retries only requested readable chapters`() {
+        val tempDir = Files.createTempDirectory("or-p12-retry-failed")
+        try {
+            val failCh2 = AtomicBoolean(true)
+            val fetchedUrls = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+            val fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequestSpec): HttpResponseData {
+                    val url = request.url
+                    return when {
+                        url == "https://retry.example/book/1" -> htmlResponse(
+                            url,
+                            """<html><body><h1>重试之书</h1><span class="author">作者B</span><a class="toc" href="https://retry.example/book/1/toc">目录</a></body></html>""",
+                        )
+                        url == "https://retry.example/book/1/toc" -> htmlResponse(
+                            url,
+                            """
+                            <html><body>
+                              <a class="toc-item" href="">卷一</a>
+                              <a class="toc-item" href="https://retry.example/ch/1">第1章</a>
+                              <a class="toc-item" href="https://retry.example/ch/2">第2章</a>
+                              <a class="toc-item" href="https://retry.example/ch/3">第3章</a>
+                            </body></html>
+                            """.trimIndent(),
+                        )
+                        url.startsWith("https://retry.example/ch/") -> {
+                            fetchedUrls.add(url)
+                            val num = url.substringAfterLast('/')
+                            if (num == "2" && failCh2.get()) {
+                                throw SsrfBlockedException("Simulated transient block")
+                            }
+                            htmlResponse(
+                                url,
+                                """<html><body><h2>第${num}章</h2><div id="content">$sampleChapterBody ($num)</div></body></html>""",
+                            )
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+            }
+            val config = testConfig(tempDir)
+            val services = AppServices(config = config, httpFetcherOverride = fetcher)
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+
+                val (admin, alice, _) = bootstrapUsers()
+                val source = createSource(admin.token, "PUBLIC", "RetrySrc", "https://retry.example")
+                val shelf = addBook(alice.token, source.id, "https://retry.example/book/1", "重试之书")
+                val bookId = shelf.bookId
+
+                // RETRY_FAILED rejects missing or empty chapterIndices with 400 before crawling.
+                assertEquals(
+                    HttpStatusCode.BadRequest,
+                    client.post("/api/books/$bookId/cache") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"startIndex":0,"mode":"RETRY_FAILED"}""")
+                    }.status,
+                )
+                assertEquals(
+                    HttpStatusCode.BadRequest,
+                    client.post("/api/books/$bookId/cache") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"startIndex":0,"mode":"RETRY_FAILED","chapterIndices":[]}""")
+                    }.status,
+                )
+
+                // Start AFTER (index 1, count 2 -> ch1 ok, ch2 fails) and verify raw JSON includes P12 fields.
+                val startResp = client.post("/api/books/$bookId/cache") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"startIndex":1,"mode":"AFTER","count":2}""")
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status, startResp.bodyAsText())
+                val rawJsonObj = json.parseToJsonElement(startResp.bodyAsText()).jsonObject
+                assertTrue(rawJsonObj.containsKey("currentConcurrency"))
+                assertTrue(rawJsonObj.containsKey("rateLimited"))
+                assertTrue(rawJsonObj.containsKey("cooldownRemainingMs"))
+                assertTrue(rawJsonObj.containsKey("failedIndices"))
+
+                val firstStatus = awaitJobFinished(alice.token, bookId)
+                assertEquals(1, firstStatus.job?.cached)
+                assertEquals(1, firstStatus.job?.failed)
+                assertEquals(listOf(2), firstStatus.job?.failedIndices)
+
+                // Disable source and confirm single-write pinned ch1 still reads 200 offline.
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.patch("/api/sources/${source.id}") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"enabled":false}""")
+                    }.status,
+                )
+                val offlineResp = client.get("/api/books/$bookId/chapters/1") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                }
+                assertEquals(HttpStatusCode.OK, offlineResp.status, offlineResp.bodyAsText())
+                val offlineChapter = json.decodeFromString<ChapterContentDto>(offlineResp.bodyAsText())
+                assertTrue(offlineChapter.cached)
+                assertTrue(offlineChapter.content.contains("(1)"))
+
+                // Re-enable source and retry with duplicates, volume index (0), and out-of-bounds (999).
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.patch("/api/sources/${source.id}") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody("""{"enabled":true}""")
+                    }.status,
+                )
+                fetchedUrls.clear()
+                failCh2.set(false)
+                val retryResp = client.post("/api/books/$bookId/cache") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"startIndex":0,"mode":"retry_failed","chapterIndices":[0,2,999,2,-1]}""")
+                }
+                assertEquals(HttpStatusCode.Accepted, retryResp.status, retryResp.bodyAsText())
+                val startedRetry = json.decodeFromString<BookCacheJobStatusDto>(retryResp.bodyAsText())
+                assertEquals(1, startedRetry.total)
+
+                val retryStatus = awaitJobFinished(alice.token, bookId)
+                assertEquals(1, retryStatus.job?.cached)
+                assertEquals(0, retryStatus.job?.skipped)
+                assertEquals(0, retryStatus.job?.failed)
+                assertTrue(retryStatus.job?.failedIndices.orEmpty().isEmpty())
+                // Only chapter 2 was fetched; chapter 3 was never touched.
+                assertEquals(listOf("https://retry.example/ch/2"), fetchedUrls.toList())
+                assertEquals(2, retryStatus.pinnedCount)
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `real CrawlerHttpFetcher enforces 429 Retry-After cooldown, single HTTP hit, and SourceRateLimitContext override`() {
+        val tempDir = Files.createTempDirectory("or-p12-crawler-429")
+        val hitsByPath = java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>()
+        val first429Path = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val first429Gate = CountDownLatch(1)
+        val rateLimiter = HostRateLimiter(
+            minIntervalMs = 10L,
+            maxPerHostConcurrency = 4,
+            initialAdaptiveConcurrency = 2,
+        )
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        val baseUrl = "http://127.0.0.1:$port"
+
+        fun sendResponse(
+            exchange: com.sun.net.httpserver.HttpExchange,
+            status: Int,
+            body: String,
+            extraHeaders: Map<String, String> = emptyMap(),
+        ) {
+            val bytes = body.toByteArray(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            extraHeaders.forEach { (k, v) -> exchange.responseHeaders.add(k, v) }
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+
+        server.createContext("/book/1") { ex ->
+            sendResponse(
+                ex,
+                200,
+                """<html><body><h1>限流测试</h1><span class="author">测试</span><a class="toc" href="$baseUrl/book/1/toc">目录</a></body></html>""",
+            )
+        }
+        server.createContext("/book/1/toc") { ex ->
+            sendResponse(
+                ex,
+                200,
+                """
+                <html><body>
+                  <a class="toc-item" href="$baseUrl/ch/1">第1章</a>
+                  <a class="toc-item" href="$baseUrl/ch/2">第2章</a>
+                  <a class="toc-item" href="$baseUrl/ch/3">第3章</a>
+                </body></html>
+                """.trimIndent(),
+            )
+        }
+        server.createContext("/ch/") { ex ->
+            val path = ex.requestURI.path
+            hitsByPath.computeIfAbsent(path) { AtomicInteger(0) }.incrementAndGet()
+            if (first429Path.compareAndSet(null, path)) {
+                sendResponse(ex, 429, "Too Many Requests", mapOf("Retry-After" to "5"))
+                first429Gate.countDown()
+            } else {
+                val num = path.substringAfterLast('/')
+                sendResponse(ex, 200, """<html><body><h2>第${num}章</h2><div id="content">$sampleChapterBody</div></body></html>""")
+            }
+        }
+        server.createContext("/pace") { ex ->
+            sendResponse(ex, 200, "ok")
+        }
+        server.start()
+
+        try {
+            val config = testConfig(tempDir).copy(allowPrivateHosts = true)
+            val services = AppServices(config = config, rateLimiterOverride = rateLimiter)
+
+            // Verify SourceRateLimitContext flows across withContext into CrawlerHttpFetcher.
+            val elapsedPaceMs = runBlocking {
+                withContext(SourceRateLimitContext(minIntervalMs = 150L, burstCapacity = 1)) {
+                    val startNs = System.nanoTime()
+                    assertEquals(200, services.httpFetcher.fetch(HttpRequestSpec(url = "$baseUrl/pace")).statusCode)
+                    assertEquals(200, services.httpFetcher.fetch(HttpRequestSpec(url = "$baseUrl/pace")).statusCode)
+                    (System.nanoTime() - startNs) / 1_000_000L
+                }
+            }
+            assertTrue(
+                elapsedPaceMs >= 120L,
+                "Expected SourceRateLimitContext minIntervalMs=150 to pace back-to-back requests, got ${elapsedPaceMs}ms",
+            )
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+
+                val (admin, alice, _) = bootstrapUsers()
+                val sourceResp = client.post("/api/sources") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            CreateSourceRequest(
+                                scope = "PUBLIC",
+                                name = "RateSrc",
+                                sourceUrl = baseUrl,
+                                groupName = "p12",
+                                rawJson = bookSourceJsonWithRate("RateSrc", baseUrl, "2/200"),
+                                enabled = true,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.Created, sourceResp.status, sourceResp.bodyAsText())
+                val source = json.decodeFromString<BookSourceDto>(sourceResp.bodyAsText())
+                val shelf = addBook(alice.token, source.id, "$baseUrl/book/1", "限流测试")
+                val bookId = shelf.bookId
+
+                // Start caching 3 chapters: whichever chapter hits first returns 429 Retry-After: 5,
+                // guaranteeing the remaining chapters wait inside HostRateLimiter cooldown.
+                val startResp = client.post("/api/books/$bookId/cache") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"startIndex":0,"mode":"AFTER","count":3}""")
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status, startResp.bodyAsText())
+                assertTrue(first429Gate.await(5, TimeUnit.SECONDS), "Expected first chapter fetch to receive 429")
+
+                // Wait briefly for the 429 to be recorded in HostRateLimiter.
+                var observedRateLimit = false
+                repeat(40) {
+                    if (services.rateLimiter.throttleSnapshot("127.0.0.1").rateLimitHits >= 1L) {
+                        observedRateLimit = true
+                        return@repeat
+                    }
+                    delay(25L)
+                }
+                assertTrue(observedRateLimit, "Expected HostRateLimiter to record 429 rate-limit hit")
+                delay(150L) // Confirm no rapid retry fires for the rate-limited chapter.
+                val limitedPath = first429Path.get()
+                assertTrue(limitedPath != null)
+                assertEquals(1, hitsByPath[limitedPath]?.get(), "Expected zero rapid retries on HTTP 429 for $limitedPath")
+                assertEquals(1, services.rateLimiter.recommendedConcurrency("127.0.0.1"))
+
+                val snap = services.rateLimiter.throttleSnapshot("127.0.0.1")
+                assertTrue(snap.cooldownRemainingMs > 0L)
+                assertEquals(1L, snap.rateLimitHits)
+
+                val statusResp = client.get("/api/books/$bookId/cache/status") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                }
+                assertEquals(HttpStatusCode.OK, statusResp.status, statusResp.bodyAsText())
+                val liveStatus = json.decodeFromString<BookCacheStatusResponse>(statusResp.bodyAsText())
+                val liveJob = liveStatus.job
+                assertTrue(
+                    liveJob != null && liveJob.running,
+                    "Expected cache job to remain running during cooldown; status=$liveStatus, snap=$snap, hits=$hitsByPath",
+                )
+                assertEquals(1, liveJob.currentConcurrency)
+                assertTrue(liveJob.rateLimited, "Expected rateLimited=true while cooldown is active")
+                assertTrue(liveJob.cooldownRemainingMs > 0L, "Expected cooldownRemainingMs > 0 while cooldown is active")
+
+                // Cancel job cleanly while remaining chapters wait out the cooldown.
+                assertEquals(
+                    HttpStatusCode.OK,
+                    client.post("/api/books/$bookId/cache/cancel") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    }.status,
+                )
+            }
+        } finally {
+            server.stop(0)
             tempDir.toFile().deleteRecursively()
         }
     }

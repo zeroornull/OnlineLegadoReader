@@ -745,6 +745,7 @@ data class StartBookCacheRequest(
     val startIndex: Int = 0,
     val mode: String = "AFTER",
     val count: Int? = null,
+    val chapterIndices: List<Int>? = null,
 )
 
 @Serializable
@@ -761,6 +762,10 @@ data class BookCacheJobStatusDto(
     val startedAt: Long,
     val finishedAt: Long? = null,
     val errorMessage: String? = null,
+    val currentConcurrency: Int = 0,
+    val rateLimited: Boolean = false,
+    val cooldownRemainingMs: Long = 0L,
+    val failedIndices: List<Int> = emptyList(),
 )
 
 @Serializable

@@ -294,27 +294,29 @@ fun Route.registerApiRoutes(services: AppServices) {
             val started = System.currentTimeMillis()
             val sourceIdLong = ctx.sourceRow[BookSourcesTable.id]
             try {
-                val (info, items) = runInterruptible(Dispatchers.IO) {
-                    val userCtx = services.newUserSourceContext(
-                        userId = principal.userId,
-                        sourceId = sourceIdLong,
-                        sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
-                    )
-                    val bookInfo = if (parsedSource.ruleBookInfo != null) {
-                        runCatching {
-                            services.bookSourceRunner.getBookInfo(parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
-                        }.getOrNull()
-                    } else {
-                        null
+                val (info, items) = withSourceRateLimit(parsedSource) {
+                    runInterruptible(Dispatchers.IO) {
+                        val userCtx = services.newUserSourceContext(
+                            userId = principal.userId,
+                            sourceId = sourceIdLong,
+                            sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
+                        )
+                        val bookInfo = if (parsedSource.ruleBookInfo != null) {
+                            runCatching {
+                                services.bookSourceRunner.getBookInfo(parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        val tocUrl = bookInfo?.tocUrl?.takeIf { it.isNotBlank() } ?: ctx.bookUrl
+                        val chapterItems = services.bookSourceRunner.getChapterList(
+                            source = parsedSource,
+                            tocUrl = tocUrl,
+                            userCtx = userCtx,
+                            fetcher = services.httpFetcher,
+                        )
+                        bookInfo to chapterItems
                     }
-                    val tocUrl = bookInfo?.tocUrl?.takeIf { it.isNotBlank() } ?: ctx.bookUrl
-                    val chapterItems = services.bookSourceRunner.getChapterList(
-                        source = parsedSource,
-                        tocUrl = tocUrl,
-                        userCtx = userCtx,
-                        fetcher = services.httpFetcher,
-                    )
-                    bookInfo to chapterItems
                 }
                 val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
                 services.sourceHealthTracker.recordSuccess(sourceIdLong.toString(), latency)
@@ -389,6 +391,8 @@ fun Route.registerApiRoutes(services: AppServices) {
         entry: CachedTocEntry,
         cacheKey: String,
         userId: Long,
+        pinned: Boolean = false,
+        pinOwner: String? = null,
     ): CachedChapter {
         if (!ctx.sourceEnabled) {
             throw AuthException(400, "Book source is disabled")
@@ -398,20 +402,22 @@ fun Route.registerApiRoutes(services: AppServices) {
         val started = System.currentTimeMillis()
         val sourceIdLong = ctx.sourceRow[BookSourcesTable.id]
         try {
-            val result = runInterruptible(Dispatchers.IO) {
-                // Fresh UserSourceContext per (userId, sourceId) execution.
-                val userCtx = services.newUserSourceContext(
-                    userId = userId,
-                    sourceId = sourceIdLong,
-                    sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
-                )
-                services.bookSourceRunner.getChapterContent(
-                    source = parsedSource,
-                    chapterUrl = entry.url,
-                    userCtx = userCtx,
-                    fetcher = services.httpFetcher,
-                    chapterTitle = entry.title,
-                )
+            val result = withSourceRateLimit(parsedSource) {
+                runInterruptible(Dispatchers.IO) {
+                    // Fresh UserSourceContext per (userId, sourceId) execution.
+                    val userCtx = services.newUserSourceContext(
+                        userId = userId,
+                        sourceId = sourceIdLong,
+                        sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
+                    )
+                    services.bookSourceRunner.getChapterContent(
+                        source = parsedSource,
+                        chapterUrl = entry.url,
+                        userCtx = userCtx,
+                        fetcher = services.httpFetcher,
+                        chapterTitle = entry.title,
+                    )
+                }
             }
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
             services.sourceHealthTracker.recordSuccess(sourceIdLong.toString(), latency)
@@ -427,7 +433,11 @@ fun Route.registerApiRoutes(services: AppServices) {
             val shouldCachePrimary = assessment.reason != SuspiciousChapterDetector.REASON_EMPTY_CONTENT &&
                 assessment.reason != SuspiciousChapterDetector.REASON_PLACEHOLDER_TEXT
             if (shouldCachePrimary) {
-                services.chapterCache.put(cached)
+                if (pinned) {
+                    services.chapterCache.put(cached, pinned = true, pinOwner = pinOwner)
+                } else {
+                    services.chapterCache.put(cached)
+                }
             }
             return cached
         } catch (se: SsrfBlockedException) {
@@ -2588,6 +2598,13 @@ fun Route.registerApiRoutes(services: AppServices) {
                 }
             }
         }
+    }
+}
+
+internal suspend fun <T> withSourceRateLimit(source: BookSource, block: suspend () -> T): T {
+    val spec = source.concurrentRateSpec ?: return block()
+    return withContext(SourceRateLimitContext(spec.minIntervalMs, spec.burstCapacity)) {
+        block()
     }
 }
 

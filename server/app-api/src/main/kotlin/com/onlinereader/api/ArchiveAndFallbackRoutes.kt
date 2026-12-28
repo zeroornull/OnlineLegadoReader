@@ -58,8 +58,10 @@ import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 private const val MAX_ARCHIVE_REQUEST_BYTES = 4L * 1024L
@@ -70,7 +72,7 @@ private const val ARCHIVE_COVER_TIMEOUT_MS = 3_500L
 private const val MAX_CACHE_REQUEST_BYTES = 4L * 1024L
 private const val MAX_CACHE_CHAPTERS = 5_000
 private const val DEFAULT_CACHE_AFTER_COUNT = 50
-private const val CACHE_JOB_CONCURRENCY = 2
+private const val CACHE_JOB_CONCURRENCY = 4
 private const val MAX_FALLBACK_DISCOVERY_SOURCES = 6
 private const val MAX_FALLBACK_MATCHED_SOURCES = 3
 private const val FALLBACK_SEARCH_TIMEOUT_MS = 4_500L
@@ -91,6 +93,10 @@ private fun BookCacheJobStatus.toDto(): BookCacheJobStatusDto = BookCacheJobStat
     startedAt = startedAt,
     finishedAt = finishedAt,
     errorMessage = errorMessage,
+    currentConcurrency = currentConcurrency,
+    rateLimited = rateLimited,
+    cooldownRemainingMs = cooldownRemainingMs,
+    failedIndices = failedIndices,
 )
 
 private val archiveJson = Json {
@@ -467,6 +473,8 @@ internal fun Route.registerArchiveAndFallbackRoutes(
         CachedTocEntry,
         String,
         Long,
+        Boolean,
+        String?,
     ) -> com.onlinereader.cache.CachedChapter,
 ) {
     val db = services.dbHandle.database
@@ -552,7 +560,7 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                                 try {
                                     val fetched = services.chapterSingleFlight.execute(cacheKey) {
                                         services.chapterCache.get(cacheKey)?.let { return@execute it }
-                                        fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId)
+                                        fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId, false, null)
                                     }
                                     primaryTitle = fetched.title.ifBlank { entry.title }
                                     primaryContent = fetched.content
@@ -896,8 +904,11 @@ internal fun Route.registerArchiveAndFallbackRoutes(
             archiveJson.decodeFromString<StartBookCacheRequest>(bodyText)
         }
         val mode = req.mode.trim().uppercase()
-        if (mode != "AFTER" && mode != "ALL_UNCACHED") {
-            throw AuthException(400, "Unsupported cache mode; expected AFTER or ALL_UNCACHED")
+        if (mode != "AFTER" && mode != "ALL_UNCACHED" && mode != "RETRY_FAILED") {
+            throw AuthException(400, "Unsupported cache mode; expected AFTER, ALL_UNCACHED, or RETRY_FAILED")
+        }
+        if (mode == "RETRY_FAILED" && req.chapterIndices.isNullOrEmpty()) {
+            throw AuthException(400, "chapterIndices must not be empty when mode is RETRY_FAILED")
         }
 
         val jobKey = cacheJobKey(principal.userId, bookId)
@@ -909,7 +920,6 @@ internal fun Route.registerArchiveAndFallbackRoutes(
         val toc = loadOrFetchOnlineToc(ctx, principal)
         val pinOwner = cachePinOwner(principal.userId)
         val tocKey = buildTocCacheKey(ctx, principal.userId)
-        services.chapterCache.pin(tocKey, pinOwner)
 
         val readableEntries = toc.chapters.filter { !it.isVolume && it.url.isNotBlank() }
         val targets = when (mode) {
@@ -919,15 +929,46 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 readableEntries.filter { it.index >= startIdx }.take(count)
             }
             "ALL_UNCACHED" -> readableEntries.take(MAX_CACHE_CHAPTERS)
-            else -> throw AuthException(400, "Unsupported cache mode; expected AFTER or ALL_UNCACHED")
+            "RETRY_FAILED" -> {
+                val readableByIndex = readableEntries.associateBy { it.index }
+                val seen = LinkedHashSet<Int>()
+                val selected = ArrayList<CachedTocEntry>()
+                for (rawIdx in req.chapterIndices.orEmpty()) {
+                    if (selected.size >= MAX_CACHE_CHAPTERS) break
+                    if (rawIdx >= 0 && seen.add(rawIdx)) {
+                        readableByIndex[rawIdx]?.let { selected.add(it) }
+                    }
+                }
+                selected
+            }
+            else -> throw AuthException(400, "Unsupported cache mode; expected AFTER, ALL_UNCACHED, or RETRY_FAILED")
         }
 
+        services.chapterCache.pin(tocKey, pinOwner)
+
+        val targetHost = sequenceOf(targets.firstOrNull()?.url, ctx.sourceRow[BookSourcesTable.sourceUrl])
+            .filterNotNull()
+            .firstNotNullOfOrNull { url ->
+                runCatching { URI(url).host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } }.getOrNull()
+            }
+
         // Chapters already present in L2 are pinned for pinOwner and reported as SKIPPED
-        // so jobs complete immediately without redundant upstream fetches.
+        // so jobs complete immediately without redundant upstream fetches. New chapters are
+        // written directly pinned in a single Zstd write via fetchAndCacheOnlineChapter.
         val started = services.bookCacheJobRunner.start(
             jobKey = jobKey,
             items = targets,
             concurrency = CACHE_JOB_CONCURRENCY,
+            maxConcurrencyProvider = targetHost?.let { host ->
+                { services.rateLimiter.recommendedConcurrency(host) }
+            },
+            itemIndexExtractor = { it.index },
+            throttleStatusProvider = targetHost?.let { host ->
+                {
+                    val snap = services.rateLimiter.throttleSnapshot(host)
+                    (snap.cooldownRemainingMs > 0L || snap.circuitOpen) to snap.cooldownRemainingMs
+                }
+            },
         ) { entry ->
             val cacheKey = buildChapterCacheKey(ctx, entry.url, principal.userId)
             currentCoroutineContext().ensureActive()
@@ -944,9 +985,11 @@ internal fun Route.registerArchiveAndFallbackRoutes(
             }
 
             try {
+                var ranPinnedWrite = false
                 val fetched = services.chapterSingleFlight.execute(cacheKey) {
                     services.chapterCache.get(cacheKey, allowExpiredIfPinned = true)?.let { return@execute it }
-                    fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId)
+                    ranPinnedWrite = true
+                    fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId, true, pinOwner)
                 }
                 currentCoroutineContext().ensureActive()
                 val assessment = SuspiciousChapterDetector.assess(fetched.content)
@@ -955,10 +998,11 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 if (!cacheable) {
                     return@start BookCacheOutcome.FAILED
                 }
-                val pinned = if (services.chapterCache.hasChapter(cacheKey)) {
-                    services.chapterCache.pin(cacheKey, pinOwner)
-                } else {
-                    services.chapterCache.put(fetched, pinned = true, pinOwner = pinOwner)
+                val pinned = when {
+                    services.chapterCache.isPinned(cacheKey, pinOwner) -> true
+                    ranPinnedWrite -> false
+                    services.chapterCache.hasChapter(cacheKey) -> services.chapterCache.pin(cacheKey, pinOwner)
+                    else -> services.chapterCache.put(fetched, pinned = true, pinOwner = pinOwner)
                 }
                 if (pinned) BookCacheOutcome.CACHED else BookCacheOutcome.FAILED
             } catch (ce: CancellationException) {
