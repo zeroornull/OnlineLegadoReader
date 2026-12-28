@@ -109,13 +109,14 @@ onBeforeUnmount(() => {
             v-model="currentPassword"
             :type="showCurrent ? 'text' : 'password'"
             autocomplete="current-password"
+            enterkeyhint="next"
             required
             placeholder="请输入当前密码"
             :disabled="submitting"
           />
           <button
             type="button"
-            class="btn-ghost btn-xs"
+            class="btn-ghost btn-xs password-toggle-btn"
             :aria-label="showCurrent ? '隐藏当前密码' : '显示当前密码'"
             :aria-pressed="showCurrent"
             :disabled="submitting"
@@ -134,6 +135,7 @@ onBeforeUnmount(() => {
               v-model="newPassword"
               :type="showNew ? 'text' : 'password'"
               autocomplete="new-password"
+              enterkeyhint="next"
               required
               :minlength="PASSWORD_MIN_LENGTH"
               :maxlength="PASSWORD_MAX_LENGTH"
@@ -142,7 +144,7 @@ onBeforeUnmount(() => {
             />
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class="btn-ghost btn-xs password-toggle-btn"
               :aria-label="showNew ? '隐藏新密码' : '显示新密码'"
               :aria-pressed="showNew"
               :disabled="submitting"
@@ -160,6 +162,7 @@ onBeforeUnmount(() => {
               v-model="confirmPassword"
               :type="showConfirm ? 'text' : 'password'"
               autocomplete="new-password"
+              enterkeyhint="done"
               required
               :minlength="PASSWORD_MIN_LENGTH"
               :maxlength="PASSWORD_MAX_LENGTH"
@@ -168,7 +171,7 @@ onBeforeUnmount(() => {
             />
             <button
               type="button"
-              class="btn-ghost btn-xs"
+              class="btn-ghost btn-xs password-toggle-btn"
               :aria-label="showConfirm ? '隐藏确认新密码' : '显示确认新密码'"
               :aria-pressed="showConfirm"
               :disabled="submitting"
@@ -180,8 +183,8 @@ onBeforeUnmount(() => {
         </label>
       </div>
 
-      <div class="row" style="justify-content: flex-end">
-        <button type="submit" :disabled="submitting">
+      <div class="row form-submit-row" style="justify-content: flex-end">
+        <button type="submit" class="form-submit-btn" :disabled="submitting">
           {{ submitting ? '修改中...' : '修改密码' }}
         </button>
       </div>

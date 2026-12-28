@@ -20,6 +20,7 @@ import ReaderSettingsSheet from '../components/ReaderSettingsSheet.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import SwitchSourceModal from '../components/SwitchSourceModal.vue'
 import VirtualTocDrawer, { type TocDrawerItem } from '../components/VirtualTocDrawer.vue'
+import { useScrollLock } from '../composables/useScrollLock'
 import { TTS_RATES, useTtsReader, type TtsRate } from '../composables/useTtsReader'
 import type { FlattenedTocEntry, FoliateRelocateDetail } from '../reader/foliateAdapter'
 import { chapterCache } from '../services/chapterCache'
@@ -42,6 +43,7 @@ import {
   stripLeadingDuplicateHeading,
   type FallbackBadgeInput,
 } from '../utils/format'
+import { computePagedInnerWidth, detectSwipeDirection } from '../utils/mobile'
 
 const route = useRoute()
 const router = useRouter()
@@ -67,7 +69,9 @@ const bookmarksOpen = ref(false)
 const switchSourceOpen = ref(false)
 const archiveOpen = ref(false)
 const cacheOpen = ref(false)
+const moreMenuOpen = ref(false)
 const currentSourceId = ref<number | null>(null)
+useScrollLock(computed(() => Boolean(bookmarksOpen.value || moreMenuOpen.value)))
 
 // Text reader state (LOCAL_TXT & ONLINE)
 const chapters = ref<ChapterMetaDto[]>([])
@@ -630,7 +634,16 @@ function measurePagedLayout(position: 'start' | 'end' | 'keep' = 'keep') {
   const content = pagedContentRef.value
   if (!vp || !content) return
 
-  const innerWidth = Math.max(260, Math.min(vp.clientWidth - 32, prefs.pageWidth))
+  let horizontalPadding = 32
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(vp)
+    const padL = Number.parseFloat(cs.paddingLeft)
+    const padR = Number.parseFloat(cs.paddingRight)
+    if (Number.isFinite(padL) && Number.isFinite(padR)) {
+      horizontalPadding = padL + padR
+    }
+  }
+  const innerWidth = computePagedInnerWidth(vp.clientWidth, horizontalPadding, prefs.pageWidth, 220)
   pagedWidth.value = innerWidth
 
   void nextTick(() => {
@@ -708,6 +721,11 @@ function toggleChrome() {
   chromeVisible.value = !chromeVisible.value
 }
 
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(target.closest('a, button, input, select, textarea, label, [role="button"]'))
+}
+
 function handleTextTapZone(zone: 'left' | 'center' | 'right') {
   const selection = window.getSelection()?.toString() ?? ''
   if (selection.length > 0) return
@@ -720,10 +738,84 @@ function handleTextTapZone(zone: 'left' | 'center' | 'right') {
   }
 }
 
-function handleScrollAreaClick() {
+let swipeStartX: number | null = null
+let swipeStartY: number | null = null
+let swipeStartAt = 0
+let lastSwipeHandledAt = 0
+
+function handlePagedTouchStart(ev: TouchEvent) {
+  if (ev.touches.length !== 1 || isInteractiveTarget(ev.target)) {
+    swipeStartX = null
+    swipeStartY = null
+    return
+  }
+  const touch = ev.touches[0]
+  if (!touch) return
+  swipeStartX = touch.clientX
+  swipeStartY = touch.clientY
+  swipeStartAt = Date.now()
+}
+
+function handlePagedTouchEnd(ev: TouchEvent) {
+  if (swipeStartX === null || swipeStartY === null) return
+  const touch = ev.changedTouches[0]
+  const startX = swipeStartX
+  const startY = swipeStartY
+  const startedAt = swipeStartAt
+  swipeStartX = null
+  swipeStartY = null
+  if (!touch) return
+  const selection = window.getSelection()?.toString() ?? ''
+  if (selection.length > 0) return
+  const dir = detectSwipeDirection(
+    touch.clientX - startX,
+    touch.clientY - startY,
+    Date.now() - startedAt,
+  )
+  if (dir === 'left') {
+    lastSwipeHandledAt = Date.now()
+    void turnNext()
+  } else if (dir === 'right') {
+    lastSwipeHandledAt = Date.now()
+    void turnPrev()
+  }
+}
+
+function handlePagedStageClick(ev: MouseEvent) {
+  if (Date.now() - lastSwipeHandledAt < 350) return
+  if (isInteractiveTarget(ev.target)) return
+  const selection = window.getSelection()?.toString() ?? ''
+  if (selection.length > 0) return
+  const el = ev.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0) return
+  const ratio = (ev.clientX - rect.left) / rect.width
+  if (ratio < 0.3) {
+    handleTextTapZone('left')
+  } else if (ratio > 0.7) {
+    handleTextTapZone('right')
+  } else {
+    handleTextTapZone('center')
+  }
+}
+
+function handleScrollAreaClick(ev: MouseEvent) {
+  if (isInteractiveTarget(ev.target)) return
   const selection = window.getSelection()?.toString() ?? ''
   if (selection.length > 0) return
   toggleChrome()
+}
+
+function runMoreAction(action: 'cache' | 'archive' | 'switch' | 'tts' | 'annotations' | 'toc' | 'settings') {
+  moreMenuOpen.value = false
+  if (action === 'cache') cacheOpen.value = true
+  else if (action === 'archive') archiveOpen.value = true
+  else if (action === 'switch') switchSourceOpen.value = true
+  else if (action === 'tts') ttsPanelOpen.value = true
+  else if (action === 'annotations') openAnnotationsDrawer(drawerTab.value)
+  else if (action === 'toc') tocOpen.value = true
+  else if (action === 'settings') settingsOpen.value = true
 }
 
 // ---------- TOC Selection ----------
@@ -995,8 +1087,9 @@ function handleKeydown(ev: KeyboardEvent) {
   // Export and cache modals manage their own Escape behavior
   if (archiveOpen.value || cacheOpen.value) return
   if (ev.key === 'Escape') {
-    if (switchSourceOpen.value || bookmarksOpen.value || tocOpen.value || settingsOpen.value) {
+    if (moreMenuOpen.value || switchSourceOpen.value || bookmarksOpen.value || tocOpen.value || settingsOpen.value) {
       ev.preventDefault()
+      moreMenuOpen.value = false
       switchSourceOpen.value = false
       bookmarksOpen.value = false
       tocOpen.value = false
@@ -1010,7 +1103,7 @@ function handleKeydown(ev: KeyboardEvent) {
 
   const target = ev.target as HTMLElement | null
   if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
-  if (switchSourceOpen.value || tocOpen.value || settingsOpen.value || bookmarksOpen.value) return
+  if (moreMenuOpen.value || switchSourceOpen.value || tocOpen.value || settingsOpen.value || bookmarksOpen.value) return
 
   if (ev.key === 'ArrowRight' || ev.key === 'PageDown') {
     ev.preventDefault()
@@ -1171,6 +1264,7 @@ async function initReader() {
   chapterFallback.value = null
   archiveOpen.value = false
   cacheOpen.value = false
+  moreMenuOpen.value = false
   chapters.value = []
   paragraphs.value = []
   epubToc.value = []
@@ -1378,8 +1472,9 @@ onBeforeUnmount(() => {
     <Transition name="chrome-top">
       <header v-show="chromeVisible" class="reader-topbar">
         <div class="row reader-topbar-left" style="gap: 8px; flex-wrap: nowrap; min-width: 0">
-          <button type="button" class="reader-icon-btn" aria-label="返回书架" @click="router.push('/bookshelf')">
-            ← 书架
+          <button type="button" class="reader-icon-btn reader-back-btn" aria-label="返回书架" @click="router.push('/bookshelf')">
+            <span aria-hidden="true">←</span>
+            <span class="reader-back-label">书架</span>
           </button>
           <div class="reader-book-meta">
             <div class="reader-book-title ellipsis">{{ bookTitle || (isEpub ? 'EPUB 阅读' : '阅读器') }}</div>
@@ -1391,7 +1486,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <div class="row reader-topbar-actions">
+        <div class="row reader-topbar-actions reader-topbar-actions-desktop">
           <button
             v-if="resolvedType === 'ONLINE'"
             type="button"
@@ -1464,6 +1559,28 @@ onBeforeUnmount(() => {
             设置
           </button>
         </div>
+        <div class="row reader-topbar-actions-mobile">
+          <button
+            type="button"
+            class="reader-icon-btn reader-compact-icon-btn"
+            :class="{ active: Boolean(currentBookmark) }"
+            :disabled="bookmarkBusy"
+            :aria-label="currentBookmark ? '移除书签' : '添加书签'"
+            @click="toggleBookmark"
+          >
+            {{ currentBookmark ? '★' : '☆' }}
+          </button>
+          <button
+            type="button"
+            class="reader-icon-btn reader-compact-icon-btn"
+            :class="{ active: moreMenuOpen || tts.isActive.value }"
+            aria-label="更多阅读操作"
+            :aria-expanded="moreMenuOpen"
+            @click="moreMenuOpen = true"
+          >
+            ⋯
+          </button>
+        </div>
       </header>
     </Transition>
 
@@ -1500,7 +1617,12 @@ onBeforeUnmount(() => {
             {{ fallbackBadgeLabel }}
           </button>
         </div>
-        <div class="reader-paged-stage">
+        <div
+          class="reader-paged-stage"
+          @click="handlePagedStageClick"
+          @touchstart.passive="handlePagedTouchStart"
+          @touchend.passive="handlePagedTouchEnd"
+        >
           <div v-if="loading" class="reader-skeleton">
             <div class="skeleton-line" style="width: 48%; height: 26px" />
             <div class="skeleton-line" />
@@ -1523,26 +1645,6 @@ onBeforeUnmount(() => {
               :class="paragraphClasses(i)"
             >{{ para }}</p>
           </article>
-
-          <!-- Left / Center / Right tap zones -->
-          <button
-            type="button"
-            class="tap-zone tap-left"
-            aria-label="上一页"
-            @click="handleTextTapZone('left')"
-          />
-          <button
-            type="button"
-            class="tap-zone tap-center"
-            aria-label="显隐工具栏"
-            @click="handleTextTapZone('center')"
-          />
-          <button
-            type="button"
-            class="tap-zone tap-right"
-            aria-label="下一页"
-            @click="handleTextTapZone('right')"
-          />
         </div>
 
         <div class="reader-mini-footer">
@@ -1617,7 +1719,7 @@ onBeforeUnmount(() => {
       <section
         v-if="ttsPanelOpen && !isEpub"
         class="tts-bar"
-        :class="{ 'tts-bar-dark': prefs.themeSpec.isDark }"
+        :class="{ 'tts-bar-dark': prefs.themeSpec.isDark, 'tts-bar-chrome-hidden': !chromeVisible }"
         role="region"
         aria-label="语音朗读控制栏"
         tabindex="-1"
@@ -1718,38 +1820,176 @@ onBeforeUnmount(() => {
 
     <!-- Auto-hiding bottom bar -->
     <Transition name="chrome-bottom">
-      <footer v-show="chromeVisible && !isEpub && chapters.length > 0" class="reader-bottombar">
-        <button
-          type="button"
-          class="reader-icon-btn"
-          :disabled="currentChapterIdx <= 0"
-          @click="loadTextChapter(currentChapterIdx - 1)"
-        >
-          上一章
-        </button>
-        <div class="reader-progress-slider">
-          <input
-            type="range"
-            :min="0"
-            :max="Math.max(0, chapters.length - 1)"
-            :value="currentChapterIdx"
-            aria-label="章节进度"
-            @change="loadTextChapter(Number(($event.target as HTMLInputElement).value))"
-          />
-          <span style="font-size: 0.78rem; white-space: nowrap">
-            {{ currentChapterIdx + 1 }} / {{ chapters.length }} · {{ displayPct.toFixed(1) }}%
-          </span>
+      <footer v-show="chromeVisible && ((!isEpub && chapters.length > 0) || isEpub)" class="reader-bottombar" :class="{ 'reader-bottombar-epub-only': isEpub }">
+        <div v-if="!isEpub && chapters.length > 0" class="reader-bottombar-progress">
+          <button
+            type="button"
+            class="reader-icon-btn"
+            :disabled="currentChapterIdx <= 0"
+            @click="loadTextChapter(currentChapterIdx - 1)"
+          >
+            上一章
+          </button>
+          <div class="reader-progress-slider">
+            <input
+              type="range"
+              :min="0"
+              :max="Math.max(0, chapters.length - 1)"
+              :value="currentChapterIdx"
+              aria-label="章节进度"
+              @change="loadTextChapter(Number(($event.target as HTMLInputElement).value))"
+            />
+            <span class="reader-progress-text">
+              {{ currentChapterIdx + 1 }} / {{ chapters.length }} · {{ displayPct.toFixed(1) }}%
+            </span>
+          </div>
+          <button
+            type="button"
+            class="reader-icon-btn"
+            :disabled="currentChapterIdx >= chapters.length - 1"
+            @click="loadTextChapter(currentChapterIdx + 1)"
+          >
+            下一章
+          </button>
         </div>
-        <button
-          type="button"
-          class="reader-icon-btn"
-          :disabled="currentChapterIdx >= chapters.length - 1"
-          @click="loadTextChapter(currentChapterIdx + 1)"
-        >
-          下一章
-        </button>
+
+        <div class="reader-mobile-dock" role="toolbar" aria-label="快捷阅读工具">
+          <button type="button" class="reader-dock-btn" @click="tocOpen = true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="8" y1="6" x2="21" y2="6" />
+              <line x1="8" y1="12" x2="21" y2="12" />
+              <line x1="8" y1="18" x2="21" y2="18" />
+              <line x1="3" y1="6" x2="3.01" y2="6" />
+              <line x1="3" y1="12" x2="3.01" y2="12" />
+              <line x1="3" y1="18" x2="3.01" y2="18" />
+            </svg>
+            <span>目录</span>
+          </button>
+          <button type="button" class="reader-dock-btn" @click="openAnnotationsDrawer(drawerTab)">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+            <span>标注</span>
+          </button>
+          <button
+            v-if="resolvedType === 'ONLINE'"
+            type="button"
+            class="reader-dock-btn"
+            @click="cacheOpen = true"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span>缓存</span>
+          </button>
+          <button
+            v-else-if="!isEpub"
+            type="button"
+            class="reader-dock-btn"
+            :class="{ active: ttsPanelOpen || tts.isActive.value }"
+            @click="toggleTtsPanel"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            </svg>
+            <span>{{ tts.isPlaying.value ? '朗读中' : '朗读' }}</span>
+          </button>
+          <button type="button" class="reader-dock-btn" @click="settingsOpen = true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span>设置</span>
+          </button>
+        </div>
       </footer>
     </Transition>
+
+    <!-- Mobile reader overflow actions bottom sheet -->
+    <Teleport to="body">
+      <Transition name="sheet-fade">
+        <div v-if="moreMenuOpen" class="sheet-backdrop" @click.self="moreMenuOpen = false">
+          <section
+            class="settings-sheet reader-more-sheet"
+            :class="{ 'settings-sheet-dark': prefs.themeSpec.isDark }"
+            role="dialog"
+            aria-modal="true"
+            aria-label="更多阅读操作"
+          >
+            <div class="sheet-header">
+              <h3 style="margin: 0; font-size: 1rem">阅读操作</h3>
+              <button type="button" class="btn-icon" aria-label="关闭" @click="moreMenuOpen = false">×</button>
+            </div>
+            <div class="sheet-body reader-more-list">
+              <button
+                v-if="resolvedType === 'ONLINE'"
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('cache')"
+              >
+                <span class="reader-more-title">离线缓存章节</span>
+                <span class="reader-more-hint">固定保留，断网可继续阅读</span>
+              </button>
+              <button
+                v-if="resolvedType === 'ONLINE'"
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('archive')"
+              >
+                <span class="reader-more-title">导出为 EPUB / TXT</span>
+                <span class="reader-more-hint">打包为本地副本并可下载保存</span>
+              </button>
+              <button
+                v-if="resolvedType === 'ONLINE'"
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('switch')"
+              >
+                <span class="reader-more-title">一键换源</span>
+                <span class="reader-more-hint">切换至更稳定或更新更快的书源</span>
+              </button>
+              <button
+                v-if="!isEpub"
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('tts')"
+              >
+                <span class="reader-more-title">{{ tts.isPlaying.value ? '语音朗读（播放中）' : '语音朗读 (TTS)' }}</span>
+                <span class="reader-more-hint">使用浏览器语音引擎朗读本章</span>
+              </button>
+              <button
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('annotations')"
+              >
+                <span class="reader-more-title">书签与高亮笔记</span>
+                <span class="reader-more-hint">查看、编辑或导出阅读标注</span>
+              </button>
+              <button
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('toc')"
+              >
+                <span class="reader-more-title">目录</span>
+                <span class="reader-more-hint">共 {{ tocItems.length }} 章</span>
+              </button>
+              <button
+                type="button"
+                class="reader-more-item"
+                @click="runMoreAction('settings')"
+              >
+                <span class="reader-more-title">排版与主题设置</span>
+                <span class="reader-more-hint">字体、字号、行高、背景主题</span>
+              </button>
+            </div>
+          </section>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- Virtual-scrolled TOC drawer (smooth for 5,000+ chapters) -->
     <VirtualTocDrawer
@@ -1864,7 +2104,7 @@ onBeforeUnmount(() => {
             <!-- Tab: Bookmarks -->
             <div
               v-if="drawerTab === 'bookmarks'"
-              style="padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1"
+              class="drawer-scroll-pane"
             >
               <button type="button" :disabled="bookmarkBusy || bookmarksUnsupported" @click="toggleBookmark">
                 {{ currentBookmark ? '移除当前位置书签' : '添加当前位置书签' }}
@@ -1891,7 +2131,7 @@ onBeforeUnmount(() => {
             <!-- Tab: Highlights & Notes -->
             <div
               v-else
-              style="padding: 12px 16px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1"
+              class="drawer-scroll-pane"
             >
               <StatusBanner v-if="highlightNotice" kind="warning" :message="highlightNotice" />
 
@@ -1905,7 +2145,7 @@ onBeforeUnmount(() => {
 
                 <label v-if="!isEpub && displayParagraphs.length > 0 && !newHighlightSelection" class="field">
                   <span class="muted" style="font-size: 0.76rem">选择当前章段落</span>
-                  <select v-model.number="newHighlightParagraphIdx" style="font-size: 0.82rem">
+                  <select v-model.number="newHighlightParagraphIdx" class="highlight-para-select">
                     <option v-for="(p, idx) in displayParagraphs" :key="idx" :value="idx">
                       第 {{ idx + 1 }} 段：{{ p.slice(0, 28) }}{{ p.length > 28 ? '…' : '' }}
                     </option>

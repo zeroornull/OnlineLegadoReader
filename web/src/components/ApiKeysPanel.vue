@@ -177,21 +177,22 @@ onBeforeUnmount(() => {
     </div>
 
     <form v-if="!keysUnavailable" class="stack" @submit.prevent="createApiKey">
-      <div class="row">
+      <div class="row api-key-form-row">
         <input
           v-model="newKeyName"
           placeholder="密钥名称（如：浏览器扩展同步）"
           required
-          style="flex: 1; min-width: 200px"
+          enterkeyhint="done"
+          class="api-key-name-input"
         />
-        <select v-model.number="newKeyTtlDays" aria-label="有效期">
+        <select v-model.number="newKeyTtlDays" aria-label="有效期" class="api-key-ttl-select">
           <option :value="1">1 天</option>
           <option :value="7">7 天</option>
           <option :value="30">30 天</option>
           <option :value="90">90 天</option>
           <option :value="0">永不过期</option>
         </select>
-        <button type="submit" :disabled="creatingKey || !newKeyName.trim()">
+        <button type="submit" class="form-submit-btn" :disabled="creatingKey || !newKeyName.trim()">
           {{ creatingKey ? '创建中...' : '创建 API Key' }}
         </button>
       </div>
@@ -217,7 +218,7 @@ onBeforeUnmount(() => {
     </p>
     <div v-else class="invite-list">
       <div v-for="keyItem in apiKeys" :key="keyItem.id" class="invite-row">
-        <div class="stack" style="gap: 4px">
+        <div class="stack" style="gap: 4px; min-width: 0; flex: 1">
           <div class="row" style="gap: 8px">
             <strong>{{ keyItem.name }}</strong>
             <code class="invite-code">{{ keyItem.keyPrefix }}...</code>

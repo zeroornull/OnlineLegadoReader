@@ -14,6 +14,7 @@ import {
   formatCacheSpeedEta,
   formatCooldownHint,
 } from '../utils/format'
+import { useScrollLock } from '../composables/useScrollLock'
 import StatusBanner from './StatusBanner.vue'
 
 const POLL_INTERVAL_MS = 1200
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 }>()
 
 const status = ref<BookCacheStatusResponse | null>(null)
+useScrollLock(computed(() => props.open))
 const loadingStatus = ref(false)
 const actionBusy = ref(false)
 const cancelling = ref(false)

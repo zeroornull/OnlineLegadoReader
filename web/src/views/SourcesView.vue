@@ -16,6 +16,7 @@ import SourceStateModal from '../components/SourceStateModal.vue'
 import SourcesExploreTab from '../components/SourcesExploreTab.vue'
 import SourcesSubscriptionsTab from '../components/SourcesSubscriptionsTab.vue'
 import StatusBanner from '../components/StatusBanner.vue'
+import { useScrollLock } from '../composables/useScrollLock'
 import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
@@ -706,6 +707,9 @@ const actionNotice = ref('')
 const confirmDeleteSource = ref<BookSourceDto | null>(null)
 const debugSource = ref<BookSourceDto | null>(null)
 const stateSource = ref<BookSourceDto | null>(null)
+useScrollLock(
+  computed(() => Boolean(importModalOpen.value || editingSource.value || confirmDeleteSource.value)),
+)
 
 function handleEscape(ev: KeyboardEvent) {
   if (ev.key !== 'Escape') return
@@ -953,7 +957,7 @@ onBeforeUnmount(() => {
           已启用 {{ sourcesStore.enabledCount }} / {{ sourcesStore.items.length }} 条书源（公共源池 {{ sourcesStore.publicSources.length }} · 我的私有源 {{ sourcesStore.privateSources.length }}）
         </p>
       </div>
-      <div class="segmented">
+      <div class="segmented sources-tabs" role="tablist" aria-label="找书与书源标签页">
         <button
           type="button"
           :class="{ active: activeTab === 'search' }"
@@ -993,6 +997,10 @@ onBeforeUnmount(() => {
             ref="searchInputRef"
             v-model="query"
             type="search"
+            enterkeyhint="search"
+            autocapitalize="off"
+            autocorrect="off"
+            autocomplete="off"
             placeholder="输入书名或作者，边搜边出结果…"
             aria-label="搜书关键词"
             class="sources-search-input"
@@ -1299,7 +1307,7 @@ onBeforeUnmount(() => {
     <!-- Manage Tab -->
     <template v-else>
       <div class="card toolbar-card">
-        <div class="pill-group" role="tablist" aria-label="书源范围">
+        <div class="pill-group sources-scope-pills" role="tablist" aria-label="书源范围">
           <button
             type="button"
             class="pill"
@@ -1318,8 +1326,17 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="row" style="gap: 8px">
-          <input v-model="sourceFilter" type="search" placeholder="筛选名称/域名/分组..." style="min-width: 170px" />
+        <div class="row sources-manage-controls" style="gap: 8px">
+          <input
+            v-model="sourceFilter"
+            type="search"
+            enterkeyhint="search"
+            autocapitalize="off"
+            autocorrect="off"
+            autocomplete="off"
+            placeholder="筛选名称/域名/分组..."
+            class="sources-filter-input"
+          />
           <button
             v-if="canEditCurrentScope && displayedSources.length > 0"
             type="button"
@@ -1413,6 +1430,7 @@ onBeforeUnmount(() => {
             <input
               v-model.number="probeThreshold"
               type="number"
+              inputmode="numeric"
               min="1"
               max="10"
               step="1"
@@ -1637,7 +1655,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="row" style="gap: 6px; flex-wrap: wrap">
+          <div class="row source-card-actions" style="gap: 6px; flex-wrap: wrap">
             <button
               v-if="canEditCurrentScope && probeMeta(src).isAutoDisabled"
               type="button"
@@ -1731,8 +1749,11 @@ onBeforeUnmount(() => {
           <textarea
             v-model="importJson"
             rows="10"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            class="mono-input"
             placeholder='[{"bookSourceName":"示例源","bookSourceUrl":"https://example.com"}]'
-            style="font-family: ui-monospace, monospace; font-size: 0.82rem"
           />
           <StatusBanner v-if="importError" kind="error" :message="importError" />
           <div class="row" style="justify-content: flex-end">
@@ -1761,7 +1782,10 @@ onBeforeUnmount(() => {
           <textarea
             v-model="editRawJson"
             rows="10"
-            style="font-family: ui-monospace, monospace; font-size: 0.82rem"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            class="mono-input"
           />
           <StatusBanner v-if="editError" kind="error" :message="editError" />
           <div class="row" style="justify-content: flex-end">

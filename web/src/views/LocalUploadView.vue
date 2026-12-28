@@ -207,14 +207,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <form class="row" @submit.prevent="upload">
+      <form class="row upload-title-form" @submit.prevent="upload">
         <input
           v-model="title"
           placeholder="自定义书名（可选，留空自动解析）"
           :disabled="uploading"
-          style="flex: 1; min-width: 200px"
+          class="upload-title-input"
+          enterkeyhint="done"
         />
-        <button type="submit" :disabled="!selectedFile || uploading">
+        <button type="submit" class="upload-submit-btn" :disabled="!selectedFile || uploading">
           {{ uploading ? `上传中 ${uploadPct.toFixed(0)}%` : '上传并导入书架' }}
         </button>
         <button v-if="uploading" type="button" class="btn-danger" @click="cancelUpload">取消</button>
@@ -276,7 +277,7 @@ onBeforeUnmount(() => {
             />
           </RouterLink>
           <div class="shelf-card-body">
-            <strong class="ellipsis" style="font-size: 0.94rem">{{ book.name }}</strong>
+            <strong class="shelf-card-title">{{ book.name }}</strong>
             <span class="muted" style="font-size: 0.78rem">
               {{ formatSize(book.fileSize) }} · {{ formatRelativeTime(book.updatedAt) }}
             </span>

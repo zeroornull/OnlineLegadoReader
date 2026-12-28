@@ -74,6 +74,15 @@ import {
   titleMatchRank,
   validateChangePassword,
 } from '../src/utils/format.ts'
+import {
+  computeEpubMargin,
+  computePagedInnerWidth,
+  DARK_APP_THEME_COLOR,
+  detectSwipeDirection,
+  LIGHT_APP_THEME_COLOR,
+  resolveThemeColor,
+  shouldShowMobileBottomNav,
+} from '../src/utils/mobile.ts'
 import { computeScrollTopForIndex, computeVirtualWindow } from '../src/utils/virtualList.ts'
 
 test('SseParser parses chunked multi-line events, CRLF, and comments', () => {
@@ -1920,4 +1929,104 @@ test('formatSourceScopeLabel maps PUBLIC and PRIVATE to friendly Chinese labels 
   assert.equal(formatSourceScopeLabel(null), '')
   assert.equal(formatSourceScopeLabel(undefined), '')
   assert.equal(formatSourceScopeLabel('CUSTOM'), 'CUSTOM')
+})
+
+test('shouldShowMobileBottomNav hides on login, reader, and unauthenticated states', () => {
+  assert.equal(shouldShowMobileBottomNav('/bookshelf', false), false)
+  assert.equal(shouldShowMobileBottomNav('/sources', false), false)
+  assert.equal(shouldShowMobileBottomNav('/login', true), false)
+  assert.equal(shouldShowMobileBottomNav('/login?redirect=/bookshelf', true), false)
+  assert.equal(shouldShowMobileBottomNav('/login/', true), false)
+  assert.equal(shouldShowMobileBottomNav('/read/42', true), false)
+  assert.equal(shouldShowMobileBottomNav('/read/42?type=ONLINE', true), false)
+  assert.equal(shouldShowMobileBottomNav('/read', true), false)
+  assert.equal(shouldShowMobileBottomNav('/READ/99#top', true), false)
+
+  assert.equal(shouldShowMobileBottomNav('/', true), true)
+  assert.equal(shouldShowMobileBottomNav('/bookshelf', true), true)
+  assert.equal(shouldShowMobileBottomNav('/sources?q=三体', true), true)
+  assert.equal(shouldShowMobileBottomNav('/local-upload', true), true)
+  assert.equal(shouldShowMobileBottomNav('/settings', true), true)
+  assert.equal(shouldShowMobileBottomNav('/admin', true), true)
+  assert.equal(shouldShowMobileBottomNav('/bookshelf/', true), true)
+})
+
+test('resolveThemeColor matches reader paper/dark background and app shell theme safely', () => {
+  assert.equal(
+    resolveThemeColor({ uiTheme: 'light', prefersDark: true }),
+    LIGHT_APP_THEME_COLOR,
+  )
+  assert.equal(
+    resolveThemeColor({ uiTheme: 'dark', prefersDark: false }),
+    DARK_APP_THEME_COLOR,
+  )
+  assert.equal(
+    resolveThemeColor({ uiTheme: 'system', prefersDark: false }),
+    LIGHT_APP_THEME_COLOR,
+  )
+  assert.equal(
+    resolveThemeColor({ uiTheme: 'system', prefersDark: true }),
+    DARK_APP_THEME_COLOR,
+  )
+  assert.equal(
+    resolveThemeColor({
+      uiTheme: 'dark',
+      prefersDark: true,
+      isReaderRoute: true,
+      readerBg: '#F5ECD7',
+    }),
+    '#f5ecd7',
+  )
+  assert.equal(
+    resolveThemeColor({
+      uiTheme: 'light',
+      prefersDark: false,
+      isReaderRoute: true,
+      readerBg: '#000000',
+    }),
+    '#000000',
+  )
+  assert.equal(
+    resolveThemeColor({
+      uiTheme: 'light',
+      prefersDark: false,
+      isReaderRoute: true,
+      readerBg: 'javascript:alert(1)',
+    }),
+    LIGHT_APP_THEME_COLOR,
+  )
+  assert.equal(
+    resolveThemeColor({
+      uiTheme: 'system',
+      prefersDark: true,
+      isReaderRoute: false,
+      readerBg: '#f5ecd7',
+    }),
+    DARK_APP_THEME_COLOR,
+  )
+})
+
+test('computePagedInnerWidth, computeEpubMargin, and detectSwipeDirection behave safely on mobile viewports', () => {
+  // Accounts for actual safe-area horizontal padding instead of hardcoded 32px
+  assert.equal(computePagedInnerWidth(390, 28, 760), 362)
+  assert.equal(computePagedInnerWidth(667, 116, 760), 551)
+  assert.equal(computePagedInnerWidth(1280, 32, 760), 760)
+  assert.equal(computePagedInnerWidth(200, 40, 760, 220), 160)
+  assert.equal(computePagedInnerWidth(0, 32, 760, 220), 220)
+
+  assert.equal(computeEpubMargin(360), 20)
+  assert.equal(computeEpubMargin(640), 20)
+  assert.equal(computeEpubMargin(720), 32)
+  assert.equal(computeEpubMargin(1024), 44)
+  assert.equal(computeEpubMargin(0), 44)
+
+  // Clear horizontal swipes trigger left/right page turns
+  assert.equal(detectSwipeDirection(-80, 12, 220), 'left')
+  assert.equal(detectSwipeDirection(96, -15, 250), 'right')
+  // Short taps, vertical scrolls, diagonal drags, and slow drags are ignored
+  assert.equal(detectSwipeDirection(-20, 4, 150), null)
+  assert.equal(detectSwipeDirection(-60, 70, 200), null)
+  assert.equal(detectSwipeDirection(-80, 10, 900), null)
+  assert.equal(detectSwipeDirection(Number.NaN, 0, 200), null)
+  assert.equal(detectSwipeDirection(-80, 10, -5), null)
 })

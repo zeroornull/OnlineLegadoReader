@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useScrollLock } from '../composables/useScrollLock'
 import { chapterCache, type CacheStats } from '../services/chapterCache'
 import { formatFontFormatLabel } from '../services/customFontStore'
 import {
@@ -21,6 +22,7 @@ const emit = defineEmits<{
 }>()
 
 const prefs = useReaderPrefsStore()
+useScrollLock(computed(() => props.open))
 const cacheStats = ref<CacheStats | null>(null)
 const clearing = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
