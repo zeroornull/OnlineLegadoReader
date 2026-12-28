@@ -35,7 +35,9 @@ const pct = ref(0)
 function buildStyle() {
   return {
     theme: prefs.themeSpec,
+    fontFamily: prefs.fontFamily,
     fontFamilyCss: prefs.fontFamilyCss,
+    customFontVersion: prefs.customFontVersion,
     fontSize: prefs.fontSize,
     lineHeight: prefs.lineHeight,
     paragraphSpacing: prefs.paragraphSpacing,
@@ -80,6 +82,7 @@ watch(
   () => [
     prefs.theme,
     prefs.fontFamily,
+    prefs.customFontVersion,
     prefs.fontSize,
     prefs.lineHeight,
     prefs.paragraphSpacing,

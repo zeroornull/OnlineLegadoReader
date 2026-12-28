@@ -153,7 +153,7 @@ const presets = computed(() => {
       key: 'all-uncached',
       title: '全部未缓存',
       mode: 'ALL_UNCACHED',
-      startIndex: 0,
+      startIndex: safeCurrentIdx.value,
     },
   ]
 

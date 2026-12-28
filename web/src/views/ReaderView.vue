@@ -1283,6 +1283,8 @@ watch(
   () => [
     prefs.mode,
     prefs.fontFamily,
+    prefs.wenkaiStatus,
+    prefs.customFontVersion,
     prefs.fontSize,
     prefs.lineHeight,
     prefs.paragraphSpacing,

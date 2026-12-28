@@ -9,6 +9,20 @@ import {
 } from '../src/services/chapterCache.ts'
 import { CoverBlobCache } from '../src/services/coverCache.ts'
 import {
+  CUSTOM_FONT_MAX_BYTES,
+  detectFontFormat,
+  formatFontFormatLabel,
+  sanitizeFontFileName,
+  validateCustomFontBytes,
+} from '../src/services/customFontStore.ts'
+import {
+  FONT_FAMILY_CSS,
+  isValidReaderFontFamily,
+  normalizeReaderFontFamily,
+  READER_FONT_IDS,
+  READER_FONT_OPTIONS,
+} from '../src/utils/readerFonts.ts'
+import {
   exportAnnotationsToMarkdown,
   exportAnnotationsToTxt,
   HIGHLIGHT_COLORS,
@@ -1701,5 +1715,150 @@ test('formatCooldownHint formats rate-limit flag and rounds remaining cooldown s
   assert.equal(
     formatCooldownHint({ rateLimited: false, cooldownRemainingMs: 8000 }),
     '触发源站限流，已自动降速冷却（剩余 8s）',
+  )
+})
+
+test('reader font presets preserve legacy ids, include all new presets, and fall back safely', () => {
+  assert.deepEqual(
+    [...READER_FONT_IDS],
+    ['default', 'serif', 'kaiti', 'fangsong', 'sans', 'yuanti', 'mono', 'wenkai', 'custom'],
+  )
+  assert.equal(READER_FONT_OPTIONS.length, 9)
+
+  // Legacy values stay 100% valid
+  for (const legacy of ['serif', 'sans', 'mono'] as const) {
+    assert.equal(isValidReaderFontFamily(legacy), true)
+    assert.equal(normalizeReaderFontFamily(legacy), legacy)
+  }
+
+  // New presets are valid and map to non-empty CSS stacks
+  for (const id of ['default', 'kaiti', 'fangsong', 'yuanti', 'wenkai', 'custom'] as const) {
+    assert.equal(isValidReaderFontFamily(id), true)
+    assert.equal(normalizeReaderFontFamily(id), id)
+    assert.ok(FONT_FAMILY_CSS[id].length > 0)
+  }
+  assert.ok(FONT_FAMILY_CSS.wenkai.includes('LXGW WenKai'))
+  assert.ok(FONT_FAMILY_CSS.custom.includes('OR-Custom-Font'))
+  assert.ok(FONT_FAMILY_CSS.default.includes('system-ui'))
+  assert.ok(FONT_FAMILY_CSS.kaiti.includes('Kaiti SC'))
+  assert.ok(FONT_FAMILY_CSS.fangsong.includes('STFangsong'))
+  assert.ok(FONT_FAMILY_CSS.yuanti.includes('Yuanti SC'))
+
+  // Invalid values fall back to serif
+  for (const bad of ['comic', 'SERIF', '', null, undefined, 123, 'serif;color:red']) {
+    assert.equal(isValidReaderFontFamily(bad), false)
+    assert.equal(normalizeReaderFontFamily(bad), 'serif')
+    assert.equal(normalizeReaderFontFamily(bad, 'default'), 'default')
+  }
+})
+
+test('customFontStore validates woff2/woff/otf/ttf magic bytes, empty input, and 30 MiB size cap', () => {
+  const woff2 = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01])
+  const woff = new Uint8Array([0x77, 0x4f, 0x46, 0x46, 0x00, 0x01])
+  const otf = new Uint8Array([0x4f, 0x54, 0x54, 0x4f, 0x00, 0x01])
+  const ttfWin = new Uint8Array([0x00, 0x01, 0x00, 0x00, 0x00, 0x0c])
+  const ttfTrue = new Uint8Array([0x74, 0x72, 0x75, 0x65, 0x00, 0x0c])
+  const ttfTyp1 = new Uint8Array([0x74, 0x79, 0x70, 0x31, 0x00, 0x0c])
+  const invalid = new Uint8Array([0x3c, 0x68, 0x74, 0x6d]) // "<htm"
+  const tooShort = new Uint8Array([0x77, 0x4f])
+
+  assert.equal(detectFontFormat(woff2), 'woff2')
+  assert.equal(detectFontFormat(woff), 'woff')
+  assert.equal(detectFontFormat(otf), 'otf')
+  assert.equal(detectFontFormat(ttfWin), 'ttf')
+  assert.equal(detectFontFormat(ttfTrue), 'ttf')
+  assert.equal(detectFontFormat(ttfTyp1), 'ttf')
+  assert.equal(detectFontFormat(invalid), null)
+  assert.equal(detectFontFormat(tooShort), null)
+
+  assert.deepEqual(validateCustomFontBytes(woff2), { ok: true, format: 'woff2', size: 6 })
+  assert.deepEqual(validateCustomFontBytes(woff), { ok: true, format: 'woff', size: 6 })
+  assert.deepEqual(validateCustomFontBytes(otf), { ok: true, format: 'otf', size: 6 })
+  assert.deepEqual(validateCustomFontBytes(ttfWin), { ok: true, format: 'ttf', size: 6 })
+  assert.deepEqual(validateCustomFontBytes(ttfTrue), { ok: true, format: 'ttf', size: 6 })
+  assert.deepEqual(validateCustomFontBytes(ttfTyp1), { ok: true, format: 'ttf', size: 6 })
+
+  const emptyRes = validateCustomFontBytes(new Uint8Array(0))
+  assert.equal(emptyRes.ok, false)
+
+  const invalidRes = validateCustomFontBytes(invalid)
+  assert.equal(invalidRes.ok, false)
+
+  const shortRes = validateCustomFontBytes(tooShort)
+  assert.equal(shortRes.ok, false)
+
+  const oversizedDeclared = validateCustomFontBytes(woff2, CUSTOM_FONT_MAX_BYTES + 1)
+  assert.equal(oversizedDeclared.ok, false)
+  if (!oversizedDeclared.ok) {
+    assert.ok(oversizedDeclared.error.includes('30 MB'))
+  }
+
+  const exactMax = validateCustomFontBytes(woff2, CUSTOM_FONT_MAX_BYTES)
+  assert.deepEqual(exactMax, { ok: true, format: 'woff2', size: CUSTOM_FONT_MAX_BYTES })
+
+  assert.equal(formatFontFormatLabel('woff2'), 'WOFF2')
+  assert.equal(sanitizeFontFileName('dir/sub\\My\u0000Font.woff2'), 'dir sub MyFont.woff2')
+  assert.equal(sanitizeFontFileName('   '), '自定义字体')
+})
+
+test('computeCacheRangePreview shows wrap-around priority hint for ALL_UNCACHED when startIndex > 0', () => {
+  assert.deepEqual(
+    computeCacheRangePreview({
+      mode: 'ALL_UNCACHED',
+      startIndex: 0,
+      totalCount: 500,
+      cachedCount: 120,
+    }),
+    {
+      startIndex: 0,
+      endIndex: 500,
+      plannedCount: 380,
+      label: '全部未缓存（约 380 章）',
+    },
+  )
+
+  assert.deepEqual(
+    computeCacheRangePreview({
+      mode: 'ALL_UNCACHED',
+      startIndex: 99,
+      totalCount: 500,
+      cachedCount: 120,
+    }),
+    {
+      startIndex: 99,
+      endIndex: 500,
+      plannedCount: 380,
+      label: '优先从第 100 章往后，再补齐前面（约 380 章）',
+    },
+  )
+
+  assert.deepEqual(
+    computeCacheRangePreview({
+      mode: 'ALL_UNCACHED',
+      startIndex: 99,
+      totalCount: 50,
+      cachedCount: 10,
+    }),
+    {
+      startIndex: 49,
+      endIndex: 50,
+      plannedCount: 40,
+      label: '优先从第 50 章往后，再补齐前面（约 40 章）',
+    },
+  )
+
+  assert.deepEqual(
+    computeCacheRangePreview({
+      mode: 'ALL_UNCACHED',
+      startIndex: 99,
+      totalCount: 0,
+      cachedCount: 0,
+    }),
+    {
+      startIndex: 99,
+      endIndex: 0,
+      plannedCount: 0,
+      label: '优先从第 100 章往后，再补齐前面',
+    },
   )
 })

@@ -1,6 +1,7 @@
 import { buildAuthHeaders } from '../api/client'
 import type { FoliateBook, FoliateTocItem, View as FoliateViewElement } from 'foliate-js/view.js'
-import type { ReaderMode, ReaderThemeSpec } from '../stores/readerPrefs'
+import { customFontStore, ensureWenKaiOnDocument } from '../services/customFontStore'
+import type { ReaderFontFamily, ReaderMode, ReaderThemeSpec } from '../stores/readerPrefs'
 
 export interface FoliateRelocateDetail {
   cfi?: string
@@ -18,7 +19,9 @@ export interface FlattenedTocEntry {
 
 export interface EpubStyleOptions {
   theme: ReaderThemeSpec
+  fontFamily?: ReaderFontFamily
   fontFamilyCss: string
+  customFontVersion?: number
   fontSize: number
   lineHeight: number
   paragraphSpacing: number
@@ -215,6 +218,7 @@ export class FoliateEpubController {
   private onKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
   private abortController: AbortController | null = null
   private lastStyle: EpubStyleOptions | null = null
+  private sectionDocs = new Set<Document>()
 
   async mountFromUrl(
     container: HTMLElement,
@@ -356,8 +360,11 @@ export class FoliateEpubController {
     this.onKeydownHandler = options.onKeydown ?? null
     this.onLoadHandler = (ev: Event) => {
       const doc = (ev as CustomEvent<{ doc?: Document }>).detail?.doc
-      if (doc && this.onKeydownHandler) {
-        doc.addEventListener('keydown', this.onKeydownHandler)
+      if (doc) {
+        this.sectionDocs.add(doc)
+        if (this.onKeydownHandler) {
+          doc.addEventListener('keydown', this.onKeydownHandler)
+        }
       }
       if (this.lastStyle) {
         this.applyStyles(this.lastStyle)
@@ -396,8 +403,33 @@ export class FoliateEpubController {
     return flattenEpubToc(view.book?.toc)
   }
 
+  private async syncFontsToDoc(doc: Document, style: EpubStyleOptions): Promise<void> {
+    if (!doc.defaultView) {
+      this.sectionDocs.delete(doc)
+      return
+    }
+    try {
+      if (style.fontFamily === 'wenkai') {
+        await ensureWenKaiOnDocument(doc)
+      } else if (style.fontFamily === 'custom') {
+        await customFontStore.ensureLoaded(doc)
+      } else if (!customFontStore.hasCachedFont()) {
+        customFontStore.removeFromDocument(doc)
+      }
+    } catch {
+      // Keep reading smoothly with CSS fallback font stack if font loading fails
+    }
+  }
+
+  private syncFontsToAllDocs(style: EpubStyleOptions): void {
+    for (const doc of this.sectionDocs) {
+      void this.syncFontsToDoc(doc, style)
+    }
+  }
+
   applyStyles(style: EpubStyleOptions): void {
     this.lastStyle = style
+    this.syncFontsToAllDocs(style)
     const renderer = this.view?.renderer
     if (!renderer) return
     const targetFlow = style.mode === 'scroll' ? 'scrolled' : 'paginated'
@@ -461,6 +493,7 @@ export class FoliateEpubController {
     this.currentBook = null
     this.view?.remove()
     this.view = null
+    this.sectionDocs.clear()
     this.onRelocateHandler = null
     this.onLoadHandler = null
     this.onKeydownHandler = null

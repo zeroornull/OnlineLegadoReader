@@ -1,10 +1,23 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
+import {
+  customFontStore,
+  ensureWenKaiOnDocument,
+  type CustomFontMeta,
+} from '../services/customFontStore'
+import {
+  FONT_FAMILY_CSS,
+  normalizeReaderFontFamily,
+  READER_FONT_OPTIONS,
+  type ReaderFontFamily,
+  type ReaderFontOption,
+} from '../utils/readerFonts'
 
 export type ReaderTheme = 'light' | 'sepia' | 'green' | 'dark' | 'amoled'
-export type ReaderFontFamily = 'serif' | 'sans' | 'mono'
 export type ReaderMode = 'scroll' | 'paged'
 export type UiTheme = 'system' | 'light' | 'dark'
+export type WebFontStatus = 'idle' | 'loading' | 'loaded' | 'error'
+export { FONT_FAMILY_CSS, READER_FONT_OPTIONS, type ReaderFontFamily, type ReaderFontOption }
 
 export interface ReaderThemeSpec {
   id: ReaderTheme
@@ -70,12 +83,6 @@ export const READER_THEMES: ReadonlyArray<ReaderThemeSpec> = [
   },
 ]
 
-export const FONT_FAMILY_CSS: Record<ReaderFontFamily, string> = {
-  serif: "'Songti SC', 'STSong', 'Noto Serif CJK SC', 'Source Han Serif SC', Georgia, 'Times New Roman', serif",
-  sans: "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', Roboto, sans-serif",
-  mono: "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Noto Sans Mono CJK SC', monospace",
-}
-
 const STORAGE_KEY = 'or_reader_prefs'
 
 interface PrefsState {
@@ -116,12 +123,11 @@ function loadPrefs(): PrefsState {
     if (!raw) return { ...DEFAULTS }
     const p = JSON.parse(raw) as Partial<PrefsState>
     const validThemes: ReaderTheme[] = ['light', 'sepia', 'green', 'dark', 'amoled']
-    const validFonts: ReaderFontFamily[] = ['serif', 'sans', 'mono']
     const validModes: ReaderMode[] = ['scroll', 'paged']
     const validUiThemes: UiTheme[] = ['system', 'light', 'dark']
     return {
       theme: p.theme && validThemes.includes(p.theme) ? p.theme : DEFAULTS.theme,
-      fontFamily: p.fontFamily && validFonts.includes(p.fontFamily) ? p.fontFamily : DEFAULTS.fontFamily,
+      fontFamily: normalizeReaderFontFamily(p.fontFamily, DEFAULTS.fontFamily),
       fontSize: clamp(p.fontSize ?? DEFAULTS.fontSize, 13, 32, DEFAULTS.fontSize),
       lineHeight: clamp(p.lineHeight ?? DEFAULTS.lineHeight, 1.3, 2.6, DEFAULTS.lineHeight),
       paragraphSpacing: clamp(p.paragraphSpacing ?? DEFAULTS.paragraphSpacing, 0.2, 2.2, DEFAULTS.paragraphSpacing),
@@ -151,10 +157,91 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
   const silentFallback = ref<boolean>(initial.silentFallback)
   const uiTheme = ref<UiTheme>(initial.uiTheme)
 
+  const wenkaiStatus = ref<WebFontStatus>('idle')
+  const wenkaiError = ref('')
+  const customFontMeta = ref<CustomFontMeta | null>(null)
+  const customFontBusy = ref(false)
+  const customFontError = ref('')
+  const customFontVersion = ref(customFontStore.getVersion())
+
   const themeSpec = computed<ReaderThemeSpec>(
     () => READER_THEMES.find((item) => item.id === theme.value) ?? READER_THEMES[1],
   )
   const fontFamilyCss = computed<string>(() => FONT_FAMILY_CSS[fontFamily.value])
+
+  async function ensureWenKaiLoaded(forceRetry = false) {
+    if (typeof document === 'undefined') return
+    if (!forceRetry && (wenkaiStatus.value === 'loading' || wenkaiStatus.value === 'loaded')) {
+      return
+    }
+    wenkaiStatus.value = 'loading'
+    wenkaiError.value = ''
+    try {
+      await ensureWenKaiOnDocument(document, forceRetry)
+      wenkaiStatus.value = 'loaded'
+    } catch {
+      wenkaiStatus.value = 'error'
+      wenkaiError.value = '加载失败，已回退到系统楷体'
+    }
+  }
+
+  async function refreshCustomFontMeta() {
+    const meta = await customFontStore.getMeta()
+    customFontMeta.value = meta
+    if (!meta && fontFamily.value === 'custom') {
+      fontFamily.value = 'serif'
+    }
+  }
+
+  async function ensureCustomFontLoaded() {
+    if (typeof document === 'undefined') return
+    try {
+      const meta = await customFontStore.ensureLoaded(document)
+      customFontMeta.value = meta
+      if (!meta && fontFamily.value === 'custom') {
+        fontFamily.value = 'serif'
+        return
+      }
+      customFontError.value = ''
+    } catch {
+      customFontError.value = '自定义字体加载失败，已回退到默认衬线字体'
+      if (fontFamily.value === 'custom') {
+        fontFamily.value = 'serif'
+      }
+    }
+  }
+
+  async function uploadCustomFont(file: File): Promise<boolean> {
+    customFontBusy.value = true
+    customFontError.value = ''
+    try {
+      const meta = await customFontStore.saveFontFile(file)
+      customFontMeta.value = meta
+      customFontVersion.value = customFontStore.getVersion()
+      fontFamily.value = 'custom'
+      return true
+    } catch (err) {
+      customFontError.value = err instanceof Error ? err.message : '自定义字体上传失败'
+      return false
+    } finally {
+      customFontBusy.value = false
+    }
+  }
+
+  async function removeCustomFont() {
+    customFontBusy.value = true
+    customFontError.value = ''
+    try {
+      await customFontStore.removeFont()
+      customFontMeta.value = null
+      customFontVersion.value = customFontStore.getVersion()
+      if (fontFamily.value === 'custom') {
+        fontFamily.value = 'serif'
+      }
+    } finally {
+      customFontBusy.value = false
+    }
+  }
 
   function resetDefaults() {
     theme.value = DEFAULTS.theme
@@ -212,6 +299,18 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
     { immediate: true },
   )
 
+  watch(
+    fontFamily,
+    (next) => {
+      if (next === 'wenkai') {
+        void ensureWenKaiLoaded()
+      } else if (next === 'custom') {
+        void ensureCustomFontLoaded()
+      }
+    },
+    { immediate: true },
+  )
+
   return {
     theme,
     fontFamily,
@@ -226,6 +325,17 @@ export const useReaderPrefsStore = defineStore('readerPrefs', () => {
     uiTheme,
     themeSpec,
     fontFamilyCss,
+    wenkaiStatus,
+    wenkaiError,
+    customFontMeta,
+    customFontBusy,
+    customFontError,
+    customFontVersion,
+    ensureWenKaiLoaded,
+    refreshCustomFontMeta,
+    ensureCustomFontLoaded,
+    uploadCustomFont,
+    removeCustomFont,
     resetDefaults,
   }
 })
