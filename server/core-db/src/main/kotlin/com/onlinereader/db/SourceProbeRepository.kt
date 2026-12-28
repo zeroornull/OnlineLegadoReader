@@ -24,6 +24,7 @@ data class ProbeRecordResult(
     val enabled: Boolean,
     val lastCheckedAt: Long,
     val autoDisabledAt: Long?,
+    val autoReenabled: Boolean = false,
 )
 
 data class SourceProbeSummary(
@@ -79,13 +80,20 @@ class SourceProbeRepository(
      * Records the result of probing [sourceId] in a single atomic transaction.
      *
      * - On [SourceProbeStatus.OK]: resets `consecutive_check_failures = 0`, clears
-     *   `last_check_error` and `auto_disabled_at`, and preserves `enabled` as-is (does
-     *   not silently re-enable a disabled source).
-     * - On non-OK statuses: increments `consecutive_check_failures` by 1 and truncates
-     *   [error] safely to [MAX_ERROR_LENGTH] characters. If [autoDisableEnabled] is true,
-     *   the source is currently enabled, and the new streak reaches
-     *   `autoDisableThreshold.coerceAtLeast(1)`, sets `enabled = false`,
-     *   `auto_disabled_at = nowMs`, and returns `autoDisabled = true`.
+     *   `last_check_error` and `auto_disabled_at`. If the source was auto-disabled
+     *   (`enabled == false && auto_disabled_at != null`), automatically re-enables it
+     *   (`enabled = true`, `fail_streak = 0`, returning `autoReenabled = true`).
+     *   Manually disabled sources (`enabled == false && auto_disabled_at == null`)
+     *   remain disabled.
+     * - On [SourceProbeStatus.EMPTY] when [autoDisableOnEmpty] is `false` (default):
+     *   updates `last_checked_at`, `last_check_status = 'EMPTY'`, `last_check_latency_ms`,
+     *   and `last_check_error` (clearing any stale error when [error] is null/blank)
+     *   without incrementing `consecutive_check_failures` or auto-disabling the source.
+     * - On `ERROR`, `TIMEOUT`, `SSRF_BLOCKED` (or `EMPTY` when [autoDisableOnEmpty] is `true`):
+     *   increments `consecutive_check_failures` by 1 and truncates [error] safely to
+     *   [MAX_ERROR_LENGTH] characters. If [autoDisableEnabled] is true, the source is
+     *   currently enabled, and the new streak reaches `autoDisableThreshold.coerceAtLeast(1)`,
+     *   sets `enabled = false`, `auto_disabled_at = nowMs`, and returns `autoDisabled = true`.
      *
      * Returns `null` when no `book_sources` row exists with [sourceId].
      */
@@ -97,6 +105,7 @@ class SourceProbeRepository(
         nowMs: Long = clock(),
         autoDisableEnabled: Boolean = true,
         autoDisableThreshold: Int = DEFAULT_AUTO_DISABLE_THRESHOLD,
+        autoDisableOnEmpty: Boolean = false,
     ): ProbeRecordResult? {
         val normalizedLatency = latencyMs?.coerceAtLeast(0)
         val isPostgres = isPostgresDatabase(database)
@@ -131,33 +140,52 @@ class SourceProbeRepository(
             val newEnabled: Boolean
             val newAutoDisabledAt: Long?
             val autoDisabledNow: Boolean
+            val autoReenabledNow: Boolean
 
-            if (status == SourceProbeStatus.OK) {
-                newConsecutiveFailures = 0
-                newError = null
-                newEnabled = current.enabled
-                newAutoDisabledAt = null
-                autoDisabledNow = false
-            } else {
-                val baseFailures = current.consecutiveCheckFailures.coerceAtLeast(0)
-                newConsecutiveFailures = if (baseFailures >= Int.MAX_VALUE) {
-                    Int.MAX_VALUE
-                } else {
-                    baseFailures + 1
+            when {
+                status == SourceProbeStatus.OK -> {
+                    newConsecutiveFailures = 0
+                    newError = null
+                    autoReenabledNow = !current.enabled && current.autoDisabledAt != null
+                    newEnabled = if (autoReenabledNow) true else current.enabled
+                    newAutoDisabledAt = null
+                    autoDisabledNow = false
                 }
-                newError = truncateError(error)
-                val threshold = autoDisableThreshold.coerceAtLeast(1)
-                autoDisabledNow = autoDisableEnabled && current.enabled && newConsecutiveFailures >= threshold
-                if (autoDisabledNow) {
-                    newEnabled = false
-                    newAutoDisabledAt = nowMs
-                } else {
+                status == SourceProbeStatus.EMPTY && !autoDisableOnEmpty -> {
+                    newConsecutiveFailures = current.consecutiveCheckFailures.coerceAtLeast(0)
+                    newError = truncateError(error)
                     newEnabled = current.enabled
                     newAutoDisabledAt = current.autoDisabledAt
+                    autoDisabledNow = false
+                    autoReenabledNow = false
+                }
+                else -> {
+                    val baseFailures = current.consecutiveCheckFailures.coerceAtLeast(0)
+                    newConsecutiveFailures = if (baseFailures >= Int.MAX_VALUE) {
+                        Int.MAX_VALUE
+                    } else {
+                        baseFailures + 1
+                    }
+                    newError = truncateError(error)
+                    val threshold = autoDisableThreshold.coerceAtLeast(1)
+                    autoDisabledNow = autoDisableEnabled && current.enabled && newConsecutiveFailures >= threshold
+                    autoReenabledNow = false
+                    if (autoDisabledNow) {
+                        newEnabled = false
+                        newAutoDisabledAt = nowMs
+                    } else {
+                        newEnabled = current.enabled
+                        newAutoDisabledAt = current.autoDisabledAt
+                    }
                 }
             }
 
-            conn.prepareStatement(UPDATE_SOURCE_PROBE_STATE_SQL).use { ps ->
+            val updateSql = if (autoReenabledNow) {
+                UPDATE_SOURCE_PROBE_REENABLE_SQL
+            } else {
+                UPDATE_SOURCE_PROBE_STATE_SQL
+            }
+            conn.prepareStatement(updateSql).use { ps ->
                 ps.setLong(1, nowMs)
                 ps.setString(2, status.name)
                 if (newError == null) {
@@ -190,6 +218,7 @@ class SourceProbeRepository(
                 enabled = newEnabled,
                 lastCheckedAt = nowMs,
                 autoDisabledAt = newAutoDisabledAt,
+                autoReenabled = autoReenabledNow,
             )
         }
     }
@@ -328,6 +357,113 @@ class SourceProbeRepository(
     }
 
     /**
+     * Lists IDs of auto-disabled book sources (`enabled = false AND auto_disabled_at IS NOT NULL`)
+     * in [scopeKey] (`"PUBLIC"` or `"PRIVATE:<ownerId>"`) for low-frequency recovery probing.
+     *
+     * Manually disabled sources (`auto_disabled_at IS NULL`) are strictly excluded.
+     * When [checkedBeforeMs] is supplied, only sources with `last_checked_at IS NULL` or
+     * `last_checked_at <= checkedBeforeMs` are returned. Results are ordered oldest
+     * `last_checked_at` first (nulls first, tie-broken by `id ASC`).
+     */
+    fun listAutoDisabledSourceIdsForRecovery(
+        scopeKey: String,
+        limit: Int,
+        checkedBeforeMs: Long? = null,
+    ): List<Long> {
+        val (scope, ownerId) = parseScopeKey(scopeKey)
+        if (limit <= 0) return emptyList()
+
+        val sql = buildString {
+            append("SELECT id FROM book_sources WHERE enabled = FALSE AND auto_disabled_at IS NOT NULL ")
+            if (scope == SCOPE_PUBLIC) {
+                append("AND scope = 'PUBLIC' ")
+            } else {
+                append("AND scope = 'PRIVATE' AND owner_id = ? ")
+            }
+            if (checkedBeforeMs != null) {
+                append("AND (last_checked_at IS NULL OR last_checked_at <= ?) ")
+            }
+            append(FULL_PROBE_UNCHECKED_FIRST_ORDER_BY)
+            append(" LIMIT ?")
+        }
+
+        return transaction(database) {
+            val conn = connection.connection as Connection
+            val ids = ArrayList<Long>()
+            conn.prepareStatement(sql).use { ps ->
+                var paramIdx = 1
+                if (ownerId != null) {
+                    ps.setLong(paramIdx++, ownerId)
+                }
+                if (checkedBeforeMs != null) {
+                    ps.setLong(paramIdx++, checkedBeforeMs)
+                }
+                ps.setInt(paramIdx, limit)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        ids.add(rs.getLong(1))
+                    }
+                }
+            }
+            ids
+        }
+    }
+
+    /**
+     * Lists IDs of enabled book sources in [scopeKey] (`"PUBLIC"` or `"PRIVATE:<ownerId>"`)
+     * whose `last_check_status` matches any entry in [statuses] (trimmed, uppercased),
+     * ordered oldest `last_checked_at` first (nulls first, tie-broken by `id ASC`).
+     */
+    fun listEnabledSourceIdsByStatuses(
+        scopeKey: String,
+        statuses: Set<String>,
+        limit: Int,
+    ): List<Long> {
+        val (scope, ownerId) = parseScopeKey(scopeKey)
+        val normalizedStatuses = statuses
+            .map { it.trim().uppercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (normalizedStatuses.isEmpty() || limit <= 0) return emptyList()
+
+        val placeholders = normalizedStatuses.joinToString(separator = ", ") { "?" }
+        val sql = buildString {
+            append("SELECT id FROM book_sources WHERE enabled = TRUE ")
+            if (scope == SCOPE_PUBLIC) {
+                append("AND scope = 'PUBLIC' ")
+            } else {
+                append("AND scope = 'PRIVATE' AND owner_id = ? ")
+            }
+            append("AND last_check_status IN (")
+            append(placeholders)
+            append(") ")
+            append(FULL_PROBE_UNCHECKED_FIRST_ORDER_BY)
+            append(" LIMIT ?")
+        }
+
+        return transaction(database) {
+            val conn = connection.connection as Connection
+            val ids = ArrayList<Long>()
+            conn.prepareStatement(sql).use { ps ->
+                var paramIdx = 1
+                if (ownerId != null) {
+                    ps.setLong(paramIdx++, ownerId)
+                }
+                for (status in normalizedStatuses) {
+                    ps.setString(paramIdx++, status)
+                }
+                ps.setInt(paramIdx, limit)
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        ids.add(rs.getLong(1))
+                    }
+                }
+            }
+            ids
+        }
+    }
+
+    /**
      * Lists enabled subscriptions with `sync_interval_minutes > 0` that are due for sync
      * as of [nowMs], enforcing a floor of [minIntervalMinutes] minutes between syncs.
      *
@@ -405,6 +541,25 @@ class SourceProbeRepository(
             }
         }
 
+    private fun parseScopeKey(scopeKey: String): Pair<String, Long?> {
+        val normalized = scopeKey.trim()
+        if (normalized.equals(SCOPE_PUBLIC, ignoreCase = true)) {
+            return SCOPE_PUBLIC to null
+        }
+        val prefix = "$SCOPE_PRIVATE:"
+        if (normalized.startsWith(prefix, ignoreCase = true)) {
+            val rawOwnerId = normalized.substring(prefix.length).trim()
+            val ownerId = rawOwnerId.toLongOrNull()
+                ?: throw IllegalArgumentException(
+                    "Invalid PRIVATE scopeKey: '$scopeKey'. Expected 'PRIVATE:<ownerId>'.",
+                )
+            return SCOPE_PRIVATE to ownerId
+        }
+        throw IllegalArgumentException(
+            "Unsupported scopeKey: '$scopeKey'. Expected 'PUBLIC' or 'PRIVATE:<ownerId>'.",
+        )
+    }
+
     private fun truncateError(error: String?): String? {
         val trimmed = error?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         if (trimmed.length <= MAX_ERROR_LENGTH) return trimmed
@@ -448,6 +603,18 @@ class SourceProbeRepository(
                 "consecutive_check_failures = ?, " +
                 "enabled = ?, " +
                 "auto_disabled_at = ? " +
+                "WHERE id = ?"
+
+        private const val UPDATE_SOURCE_PROBE_REENABLE_SQL: String =
+            "UPDATE book_sources " +
+                "SET last_checked_at = ?, " +
+                "last_check_status = ?, " +
+                "last_check_error = ?, " +
+                "last_check_latency_ms = ?, " +
+                "consecutive_check_failures = ?, " +
+                "enabled = ?, " +
+                "auto_disabled_at = ?, " +
+                "fail_streak = 0 " +
                 "WHERE id = ?"
 
         private const val PROBE_SUMMARY_PROJECTION: String =
