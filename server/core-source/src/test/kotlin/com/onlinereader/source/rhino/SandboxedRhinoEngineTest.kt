@@ -1,6 +1,7 @@
 package com.onlinereader.source.rhino
 
 import com.onlinereader.source.bridge.BridgeElement
+import com.onlinereader.source.bridge.BridgeSymmetricCrypto
 import com.onlinereader.source.bridge.CacheBridge
 import com.onlinereader.source.bridge.SourceExecutionContext
 import kotlin.test.Test
@@ -25,6 +26,11 @@ class SandboxedRhinoEngineTest {
         assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.DefaultJavaBridge"))
         assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeNodeRegistry"))
         assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeNodeToken"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeSymmetricCryptoEngine"))
+        assertFalse(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeCryptoToken"))
+        assertFalse(SandboxClassShutter.visibleToScripts("javax.crypto.Cipher"))
+        assertFalse(SandboxClassShutter.visibleToScripts("javax.crypto.Mac"))
+        assertFalse(SandboxClassShutter.visibleToScripts("javax.crypto.spec.SecretKeySpec"))
         assertFalse(SandboxClassShutter.visibleToScripts("java.util.Collections"))
         assertFalse(SandboxClassShutter.visibleToScripts("java.lang.StringBuilder"))
         assertFalse(SandboxClassShutter.visibleToScripts("java.lang.StringBuffer"))
@@ -36,6 +42,7 @@ class SandboxedRhinoEngineTest {
         assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeHttpResponse"))
         assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeUrl"))
         assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeElement"))
+        assertTrue(SandboxClassShutter.visibleToScripts("com.onlinereader.source.bridge.BridgeSymmetricCrypto"))
     }
 
     @Test
@@ -81,6 +88,9 @@ class SandboxedRhinoEngineTest {
             "java.util.regex.Pattern.compile('(a+)+$')",
             "Packages.java.util.regex.Matcher",
             "new Packages.com.onlinereader.source.bridge.BridgeElement('raw', Packages.com.onlinereader.source.bridge.BridgeNodeToken)",
+            "new Packages.com.onlinereader.source.bridge.BridgeSymmetricCrypto(Packages.com.onlinereader.source.bridge.BridgeCryptoToken)",
+            "javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding')",
+            "Packages.javax.crypto.Cipher.getInstance('DES/ECB/PKCS5Padding')",
         )
 
         SandboxedRhinoEngine().use { engine ->
@@ -131,6 +141,19 @@ class SandboxedRhinoEngineTest {
             declaredMethods.any { it.contains("rawNode", ignoreCase = true) },
             "Unexpected rawNode declared method on BridgeElement: $declaredMethods",
         )
+    }
+
+    @Test
+    fun `BridgeSymmetricCrypto does not expose raw JCA objects or key getters`() {
+        val publicMethods = BridgeSymmetricCrypto::class.java.methods.map { it.name }
+        val declaredMethods = BridgeSymmetricCrypto::class.java.declaredMethods.map { it.name }
+        val allNames = publicMethods + declaredMethods
+        for (forbidden in listOf("key", "iv", "cipher", "secret", "raw", "spec")) {
+            assertFalse(
+                allNames.any { it.contains(forbidden, ignoreCase = true) },
+                "Unexpected '$forbidden' method on BridgeSymmetricCrypto: $allNames",
+            )
+        }
     }
 
     @Test

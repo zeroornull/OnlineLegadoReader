@@ -832,4 +832,122 @@ class BookSourceRunnerTest {
             }
         }
     }
+
+    @Test
+    fun `supports allowlisted symmetric crypto helpers and blocks unsafe transforms keys inputs and reflection`() {
+        val fetcher = HttpFetcher { req ->
+            HttpResponseData(finalUrl = req.url, statusCode = 200, body = "<div class='seed'>ok</div>")
+        }
+        val cryptoSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    div.seed@text
+                    <js>
+                        var plain = "hello 世界 123!";
+                        var desKey = "12345678";
+                        var desIv = "87654321";
+                        var aesKey = "0123456789abcdef";
+                        var aesIv = "fedcba9876543210";
+                        var desedeKey16 = "0123456789abcdef";
+                        var desedeKey24 = "0123456789abcdef01234567";
+
+                        var desCbcB64 = java.desEncodeToBase64String(plain, desKey, "DES/CBC/PKCS5Padding", desIv);
+                        var desCbcRt = java.desDecodeToString(desCbcB64, desKey, "DES/CBC/PKCS5Padding", desIv);
+                        var desEcbB64 = java.desEncodeToBase64String(plain, desKey, "DES/ECB/PKCS5Padding", "");
+                        var desEcbRt = java.desDecodeToString(desEcbB64, desKey, "DES/ECB/PKCS5Padding", null);
+                        var desDefB64 = java.desEncodeToBase64String(plain, desKey);
+                        var desDefRt = java.desDecodeToString(desDefB64, desKey);
+
+                        var aes = java.createSymmetricCrypto("AES/CBC/PKCS5Padding", aesKey, aesIv);
+                        var aesB64 = aes.encryptBase64(plain);
+                        var aesHex = aes.encryptHex(plain);
+                        var aesBytes = aes.encrypt(plain);
+                        var aesByteInput = aes.encryptBase64(java.base64DecodeToByteArray("aGVsbG8="));
+
+                        var aesPkcs7 = java.createSymmetricCrypto("AES/CBC/PKCS7Padding", aesKey, aesIv);
+                        var aesZero = java.createSymmetricCrypto("AES/CBC/ZeroPadding", aesKey, aesIv);
+                        var aesNoPad = java.createSymmetricCrypto("AES/ECB/NoPadding", aesKey);
+
+                        var des = java.createSymmetricCrypto("DES/ECB/PKCS5Padding", desKey);
+                        var desB64 = des.encryptBase64(plain);
+                        var desHex = des.encryptHex(plain);
+
+                        var desede16 = java.createSymmetricCrypto("DESede/CBC/PKCS5Padding", desedeKey16, desIv);
+                        var desede24 = java.createSymmetricCrypto("DESede/ECB/PKCS5Padding", desedeKey24);
+
+                        var aesKeyBytes = java.base64DecodeToByteArray("MDEyMzQ1Njc4OWFiY2RlZg==");
+                        var aesIvBytes = java.base64DecodeToByteArray("ZmVkY2JhOTg3NjU0MzIxMA==");
+                        var aesFromBytes = java.createSymmetricCrypto("AES/CBC/PKCS5Padding", aesKeyBytes, aesIvBytes);
+
+                        [
+                            desCbcRt === plain,
+                            desEcbRt === plain,
+                            desDefRt === plain,
+                            desDefB64 === desEcbB64,
+                            aes.decryptStr(aesB64) === plain,
+                            aes.decryptBase64(aesB64) === plain,
+                            aes.decryptStr(aesHex) === plain,
+                            aes.decryptStr(aesBytes) === plain,
+                            String(aes.decrypt(aesHex).length),
+                            aesFromBytes.decryptBase64(aesB64) === plain,
+                            aes.decryptBase64(aesByteInput) === "hello",
+                            aesPkcs7.encryptBase64(plain) === aesB64,
+                            aesZero.decryptBase64(aesZero.encryptBase64(plain)) === plain,
+                            aesNoPad.decryptStr(aesNoPad.encryptHex("0123456789abcdef")) === "0123456789abcdef",
+                            des.decryptBase64(desB64) === plain,
+                            des.decryptStr(desHex) === plain,
+                            desB64 === desEcbB64,
+                            desede16.decryptBase64(desede16.encryptBase64(plain)) === plain,
+                            desede24.decryptStr(desede24.encryptHex(plain)) === plain,
+                            String(des) === "BridgeSymmetricCrypto"
+                        ].join("|");
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+
+        BookSourceRunner().use { runner ->
+            val res = runner.getChapterContent(cryptoSource, "https://synthetic.test/crypto", UserSourceContext(1L), fetcher)
+            assertEquals(
+                "true|true|true|true|true|true|true|true|17|true|true|true|true|true|true|true|true|true|true|true",
+                res.content,
+            )
+
+            // Unsupported transformations, invalid key/IV lengths, unaligned NoPadding, oversized inputs, and reflection remain blocked
+            val rejectedScripts = listOf(
+                """java.createSymmetricCrypto("RSA", "0123456789abcdef");""",
+                """java.createSymmetricCrypto("AES/GCM/BadPadding", "0123456789abcdef", "0123456789abcdef");""",
+                """java.createSymmetricCrypto("AES/CTR/NoPadding", "0123456789abcdef", "0123456789abcdef");""",
+                """java.createSymmetricCrypto("not-a-cipher", "0123456789abcdef");""",
+                """java.desEncodeToBase64String("hello", "0123456789abcdef", "AES/ECB/PKCS5Padding", null);""",
+                """java.desEncodeToBase64String("hello", "short", "DES/ECB/PKCS5Padding", null);""",
+                """java.desEncodeToBase64String("hello", "12345678", "DES/CBC/PKCS5Padding", "short");""",
+                """java.desEncodeToBase64String("hello", "12345678", "DES/CBC/PKCS5Padding", "");""",
+                """java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "shortkey", "0123456789abcdef");""",
+                """java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef", "shortiv");""",
+                """java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "0123456789abcdef");""",
+                """java.createSymmetricCrypto("DESede/ECB/PKCS5Padding", "12345678");""",
+                """java.createSymmetricCrypto("AES/ECB/NoPadding", "0123456789abcdef").encryptBase64("short");""",
+                """java.desEncodeToBase64String("A".repeat(1048577), "12345678", "DES/ECB/PKCS5Padding", null);""",
+                """java.createSymmetricCrypto("AES/ECB/PKCS5Padding", "0123456789abcdef").encryptBase64("A".repeat(1048577));""",
+                """java.createSymmetricCrypto("AES/ECB/PKCS5Padding", "A".repeat(1048577));""",
+                """java.createSymmetricCrypto("AES/ECB/PKCS5Padding", "0123456789abcdef").decryptBase64("A".repeat(1048577));""",
+                """java.createSymmetricCrypto("AES/ECB/PKCS5Padding", "0123456789abcdef").getClass();""",
+                """java.createSymmetricCrypto("AES/ECB/PKCS5Padding", "0123456789abcdef").getClass().forName("java.lang.Runtime");""",
+                """javax.crypto.Cipher.getInstance("AES/ECB/PKCS5Padding");""",
+                """javax.crypto.Mac.getInstance("HmacSHA256");""",
+                """JavaImporter(Packages.javax.crypto.Cipher);""",
+                """Packages.java.io.File("/etc/passwd").exists();""",
+                """org.jsoup.Jsoup.connect("http://127.0.0.1").get();""",
+            )
+            for ((idx, js) in rejectedScripts.withIndex()) {
+                val badSource = syntheticHtmlSource.copy(
+                    ruleContent = ContentRule(content = "div.seed@text\n<js>$js</js>"),
+                )
+                assertFailsWith<RhinoExecutionException>("Expected rejection for script #$idx: $js") {
+                    runner.getChapterContent(badSource, "https://synthetic.test/crypto-reject/$idx", UserSourceContext(10L + idx), fetcher)
+                }
+            }
+        }
+    }
 }
