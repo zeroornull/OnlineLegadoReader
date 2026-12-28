@@ -57,28 +57,41 @@ cp .env.example .env
 
 ### 2. Local Development
 
-#### 本地开发模式（重启不掉登录）
+#### 本地开发模式（前后端热重载 + 重启不掉登录）
 
 使用 [`scripts/dev.ps1`](scripts/dev.ps1) 启动本地开发实例，避免每次重启生成新的随机密钥导致浏览器登录态失效或加密书源状态无法解密：
 
 ```powershell
-# 首次或修改前后端代码后，先构建再启动
-.\scripts\dev.ps1 -Build
-
-# 后续直接重启（复用持久化密钥，不掉登录）
+# 默认：真前后端热重载开发模式
+#   Frontend (Vite HMR) : http://127.0.0.1:5173/
+#   Backend  (Ktor dev) : http://127.0.0.1:8080/（/api 含 SSE 自动代理，server/ 源码变更自动重编重启）
 .\scripts\dev.ps1
 
-# 仅生成/校验 data\.dev-env 并打印非敏感配置，不启动服务
+# 仅启动后端或仅启动前端
+.\scripts\dev.ps1 -BackendOnly
+.\scripts\dev.ps1 -FrontendOnly
+
+# 单进程 shadowJar 预览模式（构建 web\dist + shadowJar 后用 java -jar 启动）
+.\scripts\dev.ps1 -Jar -Build
+
+# 后续直接重启单进程预览（不重新构建）
+.\scripts\dev.ps1 -Jar
+
+# 仅生成/校验 data\.dev-env、检查依赖工具并打印非敏感配置，不启动服务
 .\scripts\dev.ps1 -NoStart
 
-# 可选：指定其他数据目录
-.\scripts\dev.ps1 -DataDir D:\path\to\temp-data -NoStart
+# 可选：指定其他数据目录或端口
+.\scripts\dev.ps1 -DataDir D:\path\to\temp-data -BackendPort 18180 -FrontendPort 18173 -NoStart
 ```
 
+- **热重载策略**：
+  - 前端使用 Vite HMR（`http://127.0.0.1:5173/`），`vite-plugin-pwa` 的 `devOptions.enabled` 保持 `false` 避免旧 Service Worker 拦截开发资源；`/api`（含 SSE `/api/search/stream`）通过 Vite 代理转发至后端（`changeOrigin: false`、关闭代理超时）。
+  - 后端使用 `server\gradlew.bat :app-api:run --no-daemon -Pdev`（仅开发运行传 `-Dio.ktor.development=true`，不打入生产 `shadowJar`）。由于项目采用 `embeddedServer(CIO)` 且在 Windows 上 SQLite WAL 文件锁与 OkHttp / Rhino / 调度器线程不适合进程内热替换 classloader，因此监听 `server/` 源码变化并执行防抖后的**干净重编 + 进程重启**，确保零锁泄漏、零残留进程。
+  - **首次切换到 `:5173` 需重新登录一次**：`http://127.0.0.1:5173/` 与 `http://127.0.0.1:8080/` 属于不同浏览器源（`localStorage` 按源隔离）；在 `:5173` 登录后，凭证会借助 `data\.dev-env` 在后续重启间持续有效。
 - **持久化密钥 (`data\.dev-env`)**：首次运行时使用加密安全随机数生成 `AUTH_SECRET`（64 位小写十六进制 / 32 字节）和 `SOURCE_STATE_ENC_KEY`（Base64 / 32 字节），以 UTF-8（无 BOM）写入 `data\.dev-env`；之后每次启动原样复用，重启不会让现有会话或加密的 `user_source_state` 失效。
-- **保密与忽略**：`/data/` 已在 `.gitignore` 中忽略，`scripts/dev.ps1` 绝不会向终端打印密钥内容（共享设备请注意收紧 `data\.dev-env` 文件权限）。
-- **本地默认参数**：默认设置 `HOST=127.0.0.1`、`PORT=8080`、`DB_TYPE=sqlite`、`DATA_DIR=<repo>\data`、`STATIC_WEB_DIR=<repo>\web\dist`、`REQUIRE_INVITE_CODE=true`、`SSRF_ALLOW_FAKE_IP=true`、`AUTO_SUBSCRIPTION_SYNC_ENABLED=true`、`AUTO_PROBE_ENABLED=false`，并在 `data\.dev-env` 未设置时默认 `TOKEN_TTL_SECONDS=2592000`（30 天）。非密钥配置可在 `data\.dev-env` 或调用方环境变量中覆盖。
-- **不影响生产安全默认**：生产环境仍强制要求显式 `AUTH_SECRET`、`ALLOW_DEV_EPHEMERAL_SECRET=false`、`allowPrivateHosts=false`，且仓库不提交任何密钥。
+- **保密与忽略**：`/data/` 已在 `.gitignore` 中忽略，`scripts/dev.ps1` 绝不会向终端打印密钥内容（且不会将密钥传给 Vite 前端进程；共享设备请注意收紧 `data\.dev-env` 文件权限）。
+- **本地默认参数**：默认设置 `HOST=127.0.0.1`、`PORT=8080`、`DB_TYPE=sqlite`、`DATA_DIR=<repo>\data`、`STATIC_WEB_DIR=<repo>\web\dist`、`REQUIRE_INVITE_CODE=true`、`SSRF_ALLOW_FAKE_IP=true`、`AUTO_SUBSCRIPTION_SYNC_ENABLED=true`、`AUTO_PROBE_ENABLED=false`，并在 `data\.dev-env` 未设置时默认 `TOKEN_TTL_SECONDS=2592000`（30 天）。非密钥配置可在 `data\.dev-env` 或调用方环境变量中覆盖（显式传入 `-BackendPort` 时以参数为准）。
+- **不影响生产安全默认**：生产环境仍强制要求显式 `AUTH_SECRET`、`ALLOW_DEV_EPHEMERAL_SECRET=false`、`allowPrivateHosts=false`，且生产 `shadowJar` 保持严格的 CSP/CORS 默认值与关闭 `io.ktor.development`。
 
 **Backend (JDK 25+):**
 
@@ -112,7 +125,7 @@ npm install
 npm run dev
 ```
 
-Vite dev server proxies `/api` to `http://127.0.0.1:8080`.
+Vite dev server listens on `http://127.0.0.1:5173/` and proxies `/api` (including SSE `/api/search/stream`) to `VITE_API_PROXY_TARGET` (default `http://127.0.0.1:8080`).
 
 ### 3. Docker Compose
 
