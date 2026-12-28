@@ -57,6 +57,29 @@ cp .env.example .env
 
 ### 2. Local Development
 
+#### 本地开发模式（重启不掉登录）
+
+使用 [`scripts/dev.ps1`](scripts/dev.ps1) 启动本地开发实例，避免每次重启生成新的随机密钥导致浏览器登录态失效或加密书源状态无法解密：
+
+```powershell
+# 首次或修改前后端代码后，先构建再启动
+.\scripts\dev.ps1 -Build
+
+# 后续直接重启（复用持久化密钥，不掉登录）
+.\scripts\dev.ps1
+
+# 仅生成/校验 data\.dev-env 并打印非敏感配置，不启动服务
+.\scripts\dev.ps1 -NoStart
+
+# 可选：指定其他数据目录
+.\scripts\dev.ps1 -DataDir D:\path\to\temp-data -NoStart
+```
+
+- **持久化密钥 (`data\.dev-env`)**：首次运行时使用加密安全随机数生成 `AUTH_SECRET`（64 位小写十六进制 / 32 字节）和 `SOURCE_STATE_ENC_KEY`（Base64 / 32 字节），以 UTF-8（无 BOM）写入 `data\.dev-env`；之后每次启动原样复用，重启不会让现有会话或加密的 `user_source_state` 失效。
+- **保密与忽略**：`/data/` 已在 `.gitignore` 中忽略，`scripts/dev.ps1` 绝不会向终端打印密钥内容（共享设备请注意收紧 `data\.dev-env` 文件权限）。
+- **本地默认参数**：默认设置 `HOST=127.0.0.1`、`PORT=8080`、`DB_TYPE=sqlite`、`DATA_DIR=<repo>\data`、`STATIC_WEB_DIR=<repo>\web\dist`、`REQUIRE_INVITE_CODE=true`、`SSRF_ALLOW_FAKE_IP=true`、`AUTO_SUBSCRIPTION_SYNC_ENABLED=true`、`AUTO_PROBE_ENABLED=false`，并在 `data\.dev-env` 未设置时默认 `TOKEN_TTL_SECONDS=2592000`（30 天）。非密钥配置可在 `data\.dev-env` 或调用方环境变量中覆盖。
+- **不影响生产安全默认**：生产环境仍强制要求显式 `AUTH_SECRET`、`ALLOW_DEV_EPHEMERAL_SECRET=false`、`allowPrivateHosts=false`，且仓库不提交任何密钥。
+
 **Backend (JDK 25+):**
 
 ```bash
