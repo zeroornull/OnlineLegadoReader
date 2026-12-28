@@ -2536,6 +2536,11 @@ button:disabled {
   padding: 4px 0 8px;
 }
 
+.search-result-card-exact {
+  border-color: color-mix(in srgb, #16a34a 45%, var(--border));
+  border-left: 3px solid #16a34a;
+}
+
 .full-probe-progress-box {
   padding: 10px 12px;
   border-radius: 10px;

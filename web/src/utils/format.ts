@@ -535,6 +535,7 @@ function mergeCandidateMetadata<T extends SearchResultLike>(winner: T, other: T)
  */
 export function aggregateSearchResults<T extends SearchResultLike>(
   items: ReadonlyArray<T>,
+  query?: string | null,
 ): AggregatedSearchGroup<T>[] {
   if (items.length === 0) return []
 
@@ -579,7 +580,7 @@ export function aggregateSearchResults<T extends SearchResultLike>(
     }
   }
 
-  return groupOrder.map((groupKey) => {
+  const groups: AggregatedSearchGroup<T>[] = groupOrder.map((groupKey) => {
     const entries = [...(groupBuckets.get(groupKey)?.values() ?? [])]
     entries.sort(compareSearchCandidates)
     const sorted = entries.map((e) => e.item)
@@ -610,6 +611,208 @@ export function aggregateSearchResults<T extends SearchResultLike>(
       sourceCount: sorted.length,
     }
   })
+
+  return query ? sortAggregatedSearchGroups(groups, query) : groups
+}
+
+export const SEARCH_MAX_AUTO_BATCHES = 5
+export const SEARCH_AUTO_TIME_BUDGET_MS = 10_000
+
+const WRAPPING_TITLE_BRACKETS: ReadonlyArray<readonly [string, string]> = [
+  ['《', '》'],
+  ['「', '」'],
+  ['【', '】'],
+  ['『', '』'],
+]
+
+function hasWrappingBracketPair(value: string, open: string, close: string): boolean {
+  if (!value.startsWith(open) || !value.endsWith(close) || value.length <= open.length + close.length) {
+    return false
+  }
+  let depth = 0
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]
+    if (ch === open) depth += 1
+    else if (ch === close) depth -= 1
+    if (depth === 0 && i < value.length - 1) {
+      return false
+    }
+  }
+  return depth === 0
+}
+
+/**
+ * Normalizes a book title or search query for exact/prefix/substring matching:
+ * NFKC normalization, control/zero-width stripping, whitespace collapsing,
+ * lowercasing, and conservative stripping of wrapping title brackets
+ * (《》/「」/【】/『』). Subtitles and suffixes remain intact so fanfics are not
+ * misclassified as exact title hits.
+ */
+export function normalizeSearchTitle(value: string | null | undefined): string {
+  let normalized = normalizeBookIdentityPart(value)
+  while (normalized.length > 0) {
+    let stripped = false
+    for (const [open, close] of WRAPPING_TITLE_BRACKETS) {
+      if (hasWrappingBracketPair(normalized, open, close)) {
+        const inner = normalized.slice(open.length, normalized.length - close.length).trim()
+        if (inner.length > 0) {
+          normalized = inner
+          stripped = true
+          break
+        }
+      }
+    }
+    if (!stripped) break
+  }
+  return normalized
+}
+
+/**
+ * Ranks how closely a book title matches a search query (lower is better):
+ * 0 = exact normalized title match
+ * 1 = normalized title starts with normalized query
+ * 2 = normalized title includes normalized query
+ * 3 = other (or blank title/query)
+ */
+export function titleMatchRank(
+  bookName: string | null | undefined,
+  query: string | null | undefined,
+): number {
+  const normQuery = normalizeSearchTitle(query)
+  const normTitle = normalizeSearchTitle(bookName)
+  if (!normQuery || !normTitle) return 3
+  if (normTitle === normQuery) return 0
+  if (normTitle.startsWith(normQuery)) return 1
+  if (normTitle.includes(normQuery)) return 2
+  return 3
+}
+
+/**
+ * True only when the normalized book title (never author) matches the normalized query verbatim.
+ */
+export function isExactTitleMatch(
+  bookName: string | null | undefined,
+  query: string | null | undefined,
+): boolean {
+  return titleMatchRank(bookName, query) === 0
+}
+
+/**
+ * Counts entries whose title (never author) is an exact normalized match for query.
+ * Works for both raw search result items and aggregated title+author groups.
+ */
+export function countExactTitleMatches(
+  items: ReadonlyArray<{ name: string }>,
+  query: string | null | undefined,
+): number {
+  if (!normalizeSearchTitle(query) || items.length === 0) return 0
+  let count = 0
+  for (const item of items) {
+    if (titleMatchRank(item.name, query) === 0) {
+      count += 1
+    }
+  }
+  return count
+}
+
+/**
+ * Returns a new array of flat search results sorted by titleMatchRank ascending,
+ * then existing candidate ordering (healthScore desc, latencyMs asc, original order).
+ */
+export function sortSearchResults<T extends SearchResultLike>(
+  items: ReadonlyArray<T>,
+  query?: string | null,
+): T[] {
+  if (items.length <= 1 || !normalizeSearchTitle(query)) {
+    return [...items]
+  }
+  return items
+    .map((item, order) => ({
+      item,
+      order,
+      rank: titleMatchRank(item.name, query),
+    }))
+    .sort((a, b) => a.rank - b.rank || compareSearchCandidates(a, b))
+    .map((entry) => entry.item)
+}
+
+/**
+ * Returns a new array of aggregated search groups sorted by titleMatchRank ascending,
+ * then sourceCount descending, then primary candidate ordering (healthScore desc,
+ * latencyMs asc, original order).
+ */
+export function sortAggregatedSearchGroups<T extends SearchResultLike>(
+  groups: ReadonlyArray<AggregatedSearchGroup<T>>,
+  query?: string | null,
+): AggregatedSearchGroup<T>[] {
+  if (groups.length <= 1 || !normalizeSearchTitle(query)) {
+    return [...groups]
+  }
+  return groups
+    .map((group, order) => ({
+      group,
+      order,
+      rank: titleMatchRank(group.name, query),
+    }))
+    .sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        b.group.sourceCount - a.group.sourceCount ||
+        compareSearchCandidates(
+          { item: a.group.primary, order: a.order },
+          { item: b.group.primary, order: b.order },
+        ),
+    )
+    .map((entry) => entry.group)
+}
+
+export interface AutoContinueSearchDecisionInput {
+  query: string
+  exactMatchCount: number
+  hasMore: boolean
+  nextOffset: number | null
+  batchesCompleted: number
+  maxAutoBatches?: number
+  elapsedMs: number
+  softTimeBudgetMs?: number
+  cancelled: boolean
+  hadError?: boolean
+  previousOffset?: number | null
+}
+
+/**
+ * Decides whether a fresh search (offset=0) should automatically continue scanning
+ * the next batch because zero exact title hits have appeared so far.
+ * `batchesCompleted` includes the initial batch (default cap: 5 batches total = 1 + 4 extra).
+ */
+export function shouldAutoContinueSearch(input: AutoContinueSearchDecisionInput): boolean {
+  if (input.cancelled || input.hadError) return false
+  if (!normalizeSearchTitle(input.query)) return false
+  if (input.exactMatchCount > 0) return false
+  if (!input.hasMore) return false
+  if (
+    typeof input.nextOffset !== 'number' ||
+    !Number.isFinite(input.nextOffset) ||
+    input.nextOffset < 0
+  ) {
+    return false
+  }
+  if (
+    typeof input.previousOffset === 'number' &&
+    Number.isFinite(input.previousOffset) &&
+    input.nextOffset <= input.previousOffset
+  ) {
+    return false
+  }
+  const maxBatches = input.maxAutoBatches ?? SEARCH_MAX_AUTO_BATCHES
+  if (!Number.isFinite(maxBatches) || maxBatches <= 1 || input.batchesCompleted >= maxBatches) {
+    return false
+  }
+  const budgetMs = input.softTimeBudgetMs ?? SEARCH_AUTO_TIME_BUDGET_MS
+  if (!Number.isFinite(budgetMs) || input.elapsedMs >= budgetMs) {
+    return false
+  }
+  return true
 }
 
 export interface ProbeJobProgressInput {

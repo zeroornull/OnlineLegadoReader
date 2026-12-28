@@ -21,11 +21,17 @@ import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
 import {
   aggregateSearchResults,
+  countExactTitleMatches,
   formatProbeJobProgress,
   formatRelativeTime,
   getProbeStatusMeta,
+  isExactTitleMatch,
   matchesProbeFilter,
   parseSourceImportJson,
+  SEARCH_AUTO_TIME_BUDGET_MS,
+  SEARCH_MAX_AUTO_BATCHES,
+  shouldAutoContinueSearch,
+  sortSearchResults,
   type ProbeFilterValue,
 } from '../utils/format'
 
@@ -51,6 +57,14 @@ const manageScope = ref<SourceScope>(
 const SEARCH_BATCH_SIZE = 30
 const SEARCH_BUDGET_MS = 8000
 
+type AutoScanStopReason =
+  | 'exact_hit'
+  | 'exhausted'
+  | 'max_batches'
+  | 'time_budget'
+  | 'cancelled'
+  | 'error'
+
 const query = ref('')
 const activeSearchQuery = ref('')
 const searching = ref(false)
@@ -66,11 +80,53 @@ const expandedGroupKeys = ref<Set<string>>(new Set())
 const addingKey = ref<string | null>(null)
 const addedKeys = ref<Set<string>>(new Set())
 const searchFeedback = ref('')
+const autoScanActive = ref(false)
+const autoScanBatch = ref(0)
+const autoScanBatchesCompleted = ref(0)
+const autoScanScannedSources = ref(0)
+const autoScanPoolTotal = ref<number | null>(null)
+const autoScanElapsedMs = ref(0)
+const autoScanStopReason = ref<AutoScanStopReason | null>(null)
 let searchAbort: AbortController | null = null
+let searchGeneration = 0
 let seenSearchKeys = new Set<string>()
 let seenSearchFailures = new Set<string>()
 
-const aggregatedResults = computed(() => aggregateSearchResults(searchResults.value))
+const sortedSearchResults = computed(() =>
+  sortSearchResults(searchResults.value, activeSearchQuery.value),
+)
+const aggregatedResults = computed(() =>
+  aggregateSearchResults(searchResults.value, activeSearchQuery.value),
+)
+const exactMatchCount = computed(() =>
+  countExactTitleMatches(searchResults.value, activeSearchQuery.value),
+)
+const exactGroupCount = computed(() =>
+  countExactTitleMatches(aggregatedResults.value, activeSearchQuery.value),
+)
+
+const autoScanScannedLabel = computed(() =>
+  autoScanPoolTotal.value !== null
+    ? `${autoScanScannedSources.value}/${autoScanPoolTotal.value}`
+    : `${autoScanScannedSources.value}`,
+)
+
+function resolveNextSearchOffset(done: SearchDoneEvent | null): number | null {
+  if (!done) return null
+  if (typeof done.nextOffset === 'number' && Number.isFinite(done.nextOffset) && done.nextOffset >= 0) {
+    return Math.trunc(done.nextOffset)
+  }
+  if (
+    done.hasMore === true &&
+    typeof done.offset === 'number' &&
+    typeof done.totalSources === 'number' &&
+    Number.isFinite(done.offset) &&
+    Number.isFinite(done.totalSources)
+  ) {
+    return Math.max(0, Math.trunc(done.offset + done.totalSources))
+  }
+  return null
+}
 
 const remainingSourcesCount = computed<number | null>(() => {
   const done = searchDone.value
@@ -89,23 +145,7 @@ const remainingSourcesCount = computed<number | null>(() => {
   return null
 })
 
-const nextSearchOffset = computed<number | null>(() => {
-  const done = searchDone.value
-  if (!done) return null
-  if (typeof done.nextOffset === 'number' && Number.isFinite(done.nextOffset) && done.nextOffset >= 0) {
-    return Math.trunc(done.nextOffset)
-  }
-  if (
-    done.hasMore === true &&
-    typeof done.offset === 'number' &&
-    typeof done.totalSources === 'number' &&
-    Number.isFinite(done.offset) &&
-    Number.isFinite(done.totalSources)
-  ) {
-    return Math.max(0, Math.trunc(done.offset + done.totalSources))
-  }
-  return null
-})
+const nextSearchOffset = computed<number | null>(() => resolveNextSearchOffset(searchDone.value))
 
 const canContinueSearch = computed(() => {
   const done = searchDone.value
@@ -130,17 +170,24 @@ const searchSummaryText = computed(() => {
   const done = searchDone.value
   if (!done) return ''
   const parts: string[] = []
-  if (typeof done.elapsedMs === 'number' && Number.isFinite(done.elapsedMs)) {
-    parts.push(`用时 ${(Math.max(0, done.elapsedMs) / 1000).toFixed(1)}s`)
-  }
-  if (typeof done.totalSources === 'number' && Number.isFinite(done.totalSources)) {
-    const poolPart =
-      typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)
-        ? `（源池共 ${done.poolTotal}）`
-        : ''
-    parts.push(`本轮 ${done.totalSources} 源${poolPart}`)
-  } else if (typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)) {
-    parts.push(`源池共 ${done.poolTotal} 源`)
+  if (autoScanBatchesCompleted.value > 1) {
+    parts.push(`用时 ${(Math.max(0, autoScanElapsedMs.value) / 1000).toFixed(1)}s`)
+    parts.push(
+      `已自动续扫至 ${autoScanScannedLabel.value} 个源（${autoScanBatchesCompleted.value} 批）`,
+    )
+  } else {
+    if (typeof done.elapsedMs === 'number' && Number.isFinite(done.elapsedMs)) {
+      parts.push(`用时 ${(Math.max(0, done.elapsedMs) / 1000).toFixed(1)}s`)
+    }
+    if (typeof done.totalSources === 'number' && Number.isFinite(done.totalSources)) {
+      const poolPart =
+        typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)
+          ? `（源池共 ${done.poolTotal}）`
+          : ''
+      parts.push(`本轮 ${done.totalSources} 源${poolPart}`)
+    } else if (typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)) {
+      parts.push(`源池共 ${done.poolTotal} 源`)
+    }
   }
   parts.push(`命中 ${searchResults.value.length} 条`)
   return parts.join(' · ')
@@ -183,34 +230,43 @@ const failedSummaryMessage = computed(() => {
     : `${counts.join(' · ')}。请点击「事件日志」查看失败原因（如 SSRF 拦截、超时或规则异常）。`
 })
 
-async function executeSearch(q: string, offset: number, append: boolean) {
-  stopSearch()
-  if (!append) {
-    activeSearchQuery.value = q
-    searchResults.value = []
-    searchLogs.value = []
-    failedSourceDetails.value = []
-    searchDone.value = null
-    expandedGroupKeys.value = new Set()
-    seenSearchKeys = new Set()
-    seenSearchFailures = new Set()
-  }
-  searchStatus.value = null
-  searchError.value = ''
-  searchFeedback.value = ''
-  searching.value = true
+interface SearchBatchOutcome {
+  done: SearchDoneEvent | null
+  fatalError: boolean
+  aborted: boolean
+}
 
-  const controller = new AbortController()
-  searchAbort = controller
+function resetAutoScanState() {
+  autoScanActive.value = false
+  autoScanBatch.value = 0
+  autoScanBatchesCompleted.value = 0
+  autoScanScannedSources.value = 0
+  autoScanPoolTotal.value = null
+  autoScanElapsedMs.value = 0
+  autoScanStopReason.value = null
+}
+
+async function runSearchBatch(
+  q: string,
+  offset: number,
+  controller: AbortController,
+  gen: number,
+): Promise<SearchBatchOutcome> {
+  let doneEvent: SearchDoneEvent | null = null
+  let fatalError = false
+  let aborted = false
+  const isStale = () => gen !== searchGeneration || controller.signal.aborted
 
   try {
     await api.streamSearch(
       q,
       {
         onRawEvent: (evName, data) => {
+          if (isStale()) return
           searchLogs.value.push(`[${evName}] ${data}`)
         },
         onStatus: (status) => {
+          if (isStale()) return
           searchStatus.value = status
           if (status.error) {
             const label = status.sourceName ? `${status.sourceName}: ${status.error}` : status.error
@@ -221,14 +277,17 @@ async function executeSearch(q: string, offset: number, append: boolean) {
           }
         },
         onResult: (item) => {
-          if (seenSearchKeys.has(item.key)) return
+          if (isStale() || seenSearchKeys.has(item.key)) return
           seenSearchKeys.add(item.key)
           searchResults.value.push(item)
         },
         onDone: (summary) => {
+          if (isStale()) return
+          doneEvent = summary
           searchDone.value = summary
         },
         onError: (msg) => {
+          if (isStale()) return
           searchError.value = msg
         },
       },
@@ -240,14 +299,127 @@ async function executeSearch(q: string, offset: number, append: boolean) {
       },
     )
   } catch (e) {
-    if (!(e instanceof DOMException && e.name === 'AbortError')) {
+    if (e instanceof DOMException && e.name === 'AbortError') {
+      aborted = true
+    } else if (!isStale()) {
+      fatalError = true
       searchError.value = e instanceof Error ? e.message : '搜索流连接失败'
     }
-  } finally {
-    if (searchAbort === controller) {
-      searchAbort = null
+  }
+
+  return {
+    done: doneEvent,
+    fatalError,
+    aborted: aborted || controller.signal.aborted,
+  }
+}
+
+async function executeSearch(q: string, offset: number, append: boolean) {
+  stopSearch(false)
+  const gen = ++searchGeneration
+  if (!append) {
+    activeSearchQuery.value = q
+    searchResults.value = []
+    searchLogs.value = []
+    failedSourceDetails.value = []
+    searchDone.value = null
+    expandedGroupKeys.value = new Set()
+    seenSearchKeys = new Set()
+    seenSearchFailures = new Set()
+  }
+  resetAutoScanState()
+  searchStatus.value = null
+  searchError.value = ''
+  searchFeedback.value = ''
+  searching.value = true
+
+  const controller = new AbortController()
+  searchAbort = controller
+  const allowAutoScan = !append && offset === 0
+  const startedAt = Date.now()
+  let currentOffset = offset
+  let batchesCompleted = 0
+  let scannedSources = 0
+
+  try {
+    while (gen === searchGeneration && !controller.signal.aborted) {
+      if (batchesCompleted > 0) {
+        autoScanActive.value = true
+        autoScanBatch.value = batchesCompleted + 1
+      }
+
+      const batch = await runSearchBatch(q, currentOffset, controller, gen)
+      if (gen !== searchGeneration || controller.signal.aborted || batch.aborted) {
+        break
+      }
+
+      batchesCompleted += 1
+      const elapsedMs = Math.max(0, Date.now() - startedAt)
+      if (allowAutoScan && batch.done) {
+        const nextOff = resolveNextSearchOffset(batch.done)
+        if (nextOff !== null) {
+          scannedSources = Math.max(scannedSources, nextOff)
+        } else if (
+          typeof batch.done.totalSources === 'number' &&
+          Number.isFinite(batch.done.totalSources)
+        ) {
+          scannedSources += Math.max(0, Math.trunc(batch.done.totalSources))
+        }
+        if (typeof batch.done.poolTotal === 'number' && Number.isFinite(batch.done.poolTotal)) {
+          const poolTotal = Math.max(0, Math.trunc(batch.done.poolTotal))
+          autoScanPoolTotal.value = poolTotal
+          scannedSources = Math.min(scannedSources, poolTotal)
+        }
+        autoScanBatchesCompleted.value = batchesCompleted
+        autoScanScannedSources.value = scannedSources
+        autoScanElapsedMs.value = elapsedMs
+      }
+
+      if (!allowAutoScan) break
+
+      const nextOffset = resolveNextSearchOffset(batch.done)
+      const exactHits = countExactTitleMatches(searchResults.value, q)
+      const hasMore = batch.done?.hasMore === true
+      const shouldContinue = shouldAutoContinueSearch({
+        query: q,
+        exactMatchCount: exactHits,
+        hasMore,
+        nextOffset,
+        batchesCompleted,
+        maxAutoBatches: SEARCH_MAX_AUTO_BATCHES,
+        elapsedMs,
+        softTimeBudgetMs: SEARCH_AUTO_TIME_BUDGET_MS,
+        cancelled: gen !== searchGeneration || controller.signal.aborted,
+        hadError: batch.fatalError,
+        previousOffset: currentOffset,
+      })
+
+      if (!shouldContinue || nextOffset === null) {
+        if (batch.fatalError) {
+          autoScanStopReason.value = 'error'
+        } else if (exactHits > 0) {
+          autoScanStopReason.value = 'exact_hit'
+        } else if (!hasMore || nextOffset === null) {
+          autoScanStopReason.value = 'exhausted'
+        } else if (batchesCompleted >= SEARCH_MAX_AUTO_BATCHES) {
+          autoScanStopReason.value = 'max_batches'
+        } else if (elapsedMs >= SEARCH_AUTO_TIME_BUDGET_MS) {
+          autoScanStopReason.value = 'time_budget'
+        }
+        break
+      }
+
+      currentOffset = nextOffset
+      searchStatus.value = null
     }
-    searching.value = false
+  } finally {
+    if (gen === searchGeneration) {
+      if (searchAbort === controller) {
+        searchAbort = null
+      }
+      searching.value = false
+      autoScanActive.value = false
+    }
   }
 }
 
@@ -262,10 +434,16 @@ async function continueSearch() {
   await executeSearch(activeSearchQuery.value, nextSearchOffset.value, true)
 }
 
-function stopSearch() {
+function stopSearch(userCancelled = false) {
+  searchGeneration += 1
+  const wasSearching = searching.value
   searchAbort?.abort()
   searchAbort = null
   searching.value = false
+  autoScanActive.value = false
+  if (userCancelled && wasSearching) {
+    autoScanStopReason.value = 'cancelled'
+  }
 }
 
 async function addResultToBookshelf(item: SearchResultItem) {
@@ -748,13 +926,19 @@ onBeforeUnmount(() => {
             style="flex: 1; min-width: 220px"
           />
           <button v-if="!searching" type="submit" :disabled="!query.trim()">流式搜索</button>
-          <button v-else type="button" class="btn-danger" @click="stopSearch">取消搜索</button>
+          <button v-else type="button" class="btn-danger" @click="stopSearch(true)">取消搜索</button>
         </form>
 
         <div class="row" style="justify-content: space-between; font-size: 0.84rem">
           <div class="row" style="gap: 8px">
             <span class="muted">
-              <template v-if="searching">
+              <template v-if="searching && autoScanActive">
+                <span class="pulse-dot" /> 未命中同名，自动续扫第 {{ autoScanBatch }}/{{ SEARCH_MAX_AUTO_BATCHES }} 批…（已扫 {{ autoScanScannedLabel }}）
+                <template v-if="searchStatus?.activeSources !== undefined">
+                  （本批可用源 {{ searchStatus.activeSources }}）
+                </template>
+              </template>
+              <template v-else-if="searching">
                 <span class="pulse-dot" /> 正在并发查询本批书源（Top {{ SEARCH_BATCH_SIZE }}）...
                 <template v-if="searchStatus?.activeSources !== undefined">
                   （本批可用源 {{ searchStatus.activeSources }}）
@@ -766,16 +950,50 @@ onBeforeUnmount(() => {
                   （聚合为 {{ aggregatedResults.length }} 本）
                 </template>
               </template>
+              <template v-else-if="autoScanStopReason === 'cancelled'">
+                已取消搜索。
+              </template>
               <template v-else-if="searchStatus?.message">
                 {{ searchStatus.message }}
               </template>
               <template v-else>
-                默认快速检索前 {{ SEARCH_BATCH_SIZE }} 个高健康度书源（预算 {{ SEARCH_BUDGET_MS / 1000 }}s），可按需继续搜下一批。
+                默认快速检索前 {{ SEARCH_BATCH_SIZE }} 个高健康度书源（预算 {{ SEARCH_BUDGET_MS / 1000 }}s），未命中同名时自动续扫最多 {{ SEARCH_MAX_AUTO_BATCHES }} 批。
               </template>
             </span>
-            <span v-if="!searching && searchDone?.cached === true" class="badge badge-ok">缓存秒回</span>
+            <span v-if="!searching && searchDone && exactMatchCount > 0" class="badge badge-ok">
+              <template v-if="aggregateByTitleAuthor && exactGroupCount !== exactMatchCount">
+                精确匹配 {{ exactGroupCount }} 本（{{ exactMatchCount }} 条）
+              </template>
+              <template v-else>
+                精确匹配 {{ exactMatchCount }} 条
+              </template>
+            </span>
+            <span
+              v-if="!searching && searchDone?.cached === true && autoScanBatchesCompleted <= 1"
+              class="badge badge-ok"
+            >
+              缓存秒回
+            </span>
             <span v-if="!searching && searchDone?.timedOutBudget" class="badge badge-warn">
               已达本轮时间预算，可继续搜下一批
+            </span>
+            <span
+              v-if="!searching && searchDone && autoScanStopReason === 'max_batches'"
+              class="badge badge-muted"
+            >
+              已达自动续扫上限，可继续搜下一批
+            </span>
+            <span
+              v-if="!searching && searchDone && autoScanStopReason === 'time_budget'"
+              class="badge badge-warn"
+            >
+              已达续扫时间预算，可继续搜下一批
+            </span>
+            <span
+              v-if="!searching && searchDone && autoScanStopReason === 'cancelled' && autoScanScannedSources > 0"
+              class="badge badge-muted"
+            >
+              已取消续扫（已扫 {{ autoScanScannedLabel }}）
             </span>
           </div>
           <div class="row" style="gap: 10px">
@@ -809,7 +1027,12 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="searchResults.length > 0 && aggregateByTitleAuthor" class="stack">
-        <article v-for="group in aggregatedResults" :key="group.key" class="card search-result-card">
+        <article
+          v-for="group in aggregatedResults"
+          :key="group.key"
+          class="card search-result-card"
+          :class="{ 'search-result-card-exact': isExactTitleMatch(group.name, activeSearchQuery) }"
+        >
           <div class="search-result-cover">
             <BookCoverCard
               :name="group.name"
@@ -822,6 +1045,12 @@ onBeforeUnmount(() => {
           <div class="search-result-body">
             <div class="row" style="gap: 8px">
               <strong style="font-size: 1rem">{{ group.name }}</strong>
+              <span
+                v-if="isExactTitleMatch(group.name, activeSearchQuery)"
+                class="badge badge-ok"
+              >
+                精确匹配
+              </span>
               <span
                 class="badge"
                 :class="group.sourceCount > 1 ? 'badge-public' : 'badge-muted'"
@@ -912,7 +1141,12 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-else-if="searchResults.length > 0" class="stack">
-        <article v-for="item in searchResults" :key="item.key" class="card search-result-card">
+        <article
+          v-for="item in sortedSearchResults"
+          :key="item.key"
+          class="card search-result-card"
+          :class="{ 'search-result-card-exact': isExactTitleMatch(item.name, activeSearchQuery) }"
+        >
           <div class="search-result-cover">
             <BookCoverCard
               :name="item.name"
@@ -925,6 +1159,12 @@ onBeforeUnmount(() => {
           <div class="search-result-body">
             <div class="row" style="gap: 8px">
               <strong style="font-size: 1rem">{{ item.name }}</strong>
+              <span
+                v-if="isExactTitleMatch(item.name, activeSearchQuery)"
+                class="badge badge-ok"
+              >
+                精确匹配
+              </span>
               <span v-if="item.sourceScope" class="badge" :class="item.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
                 {{ item.sourceScope }}
               </span>
