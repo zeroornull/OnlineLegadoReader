@@ -36,6 +36,7 @@ class SourceProbeRepositoryTest {
             lastCheckStatus: String? = null,
             lastCheckLatencyMs: Int? = null,
             consecutiveCheckFailures: Int = 0,
+            autoDisabledAt: Long? = null,
         ): Long =
             transaction(handle.database) {
                 BookSourcesTable.insert {
@@ -53,6 +54,7 @@ class SourceProbeRepositoryTest {
                     it[BookSourcesTable.lastCheckStatus] = lastCheckStatus
                     it[BookSourcesTable.lastCheckLatencyMs] = lastCheckLatencyMs
                     it[BookSourcesTable.consecutiveCheckFailures] = consecutiveCheckFailures
+                    it[BookSourcesTable.autoDisabledAt] = autoDisabledAt
                     it[BookSourcesTable.updatedAt] = 1_000L
                 }[BookSourcesTable.id]
             }
@@ -132,7 +134,7 @@ class SourceProbeRepositoryTest {
     }
 
     @Test
-    fun `OK resets failure streak, clears autoDisabledAt and error, and does not re-enable disabled source`() {
+    fun `OK auto-reenables auto-disabled source and keeps manually disabled source disabled`() {
         createFixture().use { fx ->
             val sourceId = fx.insertSource(
                 url = "https://disabled-after-fail.example.com",
@@ -154,6 +156,7 @@ class SourceProbeRepositoryTest {
             assertNotNull(f1)
             assertEquals(1, f1.consecutiveFailures)
             assertFalse(f1.autoDisabled)
+            assertFalse(f1.autoReenabled)
             assertTrue(f1.enabled)
             assertNull(f1.autoDisabledAt)
 
@@ -168,13 +171,14 @@ class SourceProbeRepositoryTest {
             assertNotNull(f2)
             assertEquals(2, f2.consecutiveFailures)
             assertTrue(f2.autoDisabled)
+            assertFalse(f2.autoReenabled)
             assertFalse(f2.enabled)
             assertEquals(2_000L, f2.autoDisabledAt)
 
             val rowAfterDisable = fx.readSourceRow(sourceId)
             assertEquals(SourceProbeRepository.MAX_ERROR_LENGTH, rowAfterDisable[BookSourcesTable.lastCheckError]?.length)
 
-            // Probing OK clears failure state & autoDisabledAt, but leaves enabled = false.
+            // Probing OK on an auto-disabled source resurrects it and resets consecutiveCheckFailures & failStreak.
             val ok = fx.repo.recordProbeResult(
                 sourceId = sourceId,
                 status = SourceProbeStatus.OK,
@@ -187,7 +191,8 @@ class SourceProbeRepositoryTest {
             assertEquals(95, ok.latencyMs)
             assertEquals(0, ok.consecutiveFailures)
             assertFalse(ok.autoDisabled)
-            assertFalse(ok.enabled)
+            assertTrue(ok.autoReenabled)
+            assertTrue(ok.enabled)
             assertEquals(3_000L, ok.lastCheckedAt)
             assertNull(ok.autoDisabledAt)
 
@@ -196,17 +201,42 @@ class SourceProbeRepositoryTest {
             assertNull(rowAfterOk[BookSourcesTable.lastCheckError])
             assertEquals(95, rowAfterOk[BookSourcesTable.lastCheckLatencyMs])
             assertEquals(0, rowAfterOk[BookSourcesTable.consecutiveCheckFailures])
-            assertFalse(rowAfterOk[BookSourcesTable.enabled])
+            assertEquals(0, rowAfterOk[BookSourcesTable.failStreak])
+            assertTrue(rowAfterOk[BookSourcesTable.enabled])
             assertNull(rowAfterOk[BookSourcesTable.autoDisabledAt])
-            // Runtime tracker columns remain untouched.
+            // Other runtime tracker columns remain untouched.
             assertEquals(180, rowAfterOk[BookSourcesTable.avgLatencyMs])
-            assertEquals(4, rowAfterOk[BookSourcesTable.failStreak])
             assertEquals(62.5, rowAfterOk[BookSourcesTable.healthScore])
 
-            // Manually disabled source must also stay disabled on OK.
+            // OK on an already-enabled source preserves runtime failStreak and returns autoReenabled = false.
+            val alreadyEnabledId = fx.insertSource(
+                url = "https://already-enabled.example.com",
+                enabled = true,
+                avgLatencyMs = 120,
+                failStreak = 3,
+                healthScore = 70.0,
+            )
+            val enabledOk = fx.repo.recordProbeResult(
+                sourceId = alreadyEnabledId,
+                status = SourceProbeStatus.OK,
+                latencyMs = 60,
+                error = null,
+                nowMs = 3_500L,
+            )
+            assertNotNull(enabledOk)
+            assertTrue(enabledOk.enabled)
+            assertFalse(enabledOk.autoReenabled)
+            val enabledRow = fx.readSourceRow(alreadyEnabledId)
+            assertEquals(3, enabledRow[BookSourcesTable.failStreak])
+            assertEquals(120, enabledRow[BookSourcesTable.avgLatencyMs])
+            assertEquals(70.0, enabledRow[BookSourcesTable.healthScore])
+
+            // Manually disabled source (autoDisabledAt == null) must stay disabled on OK.
             val manualDisabledId = fx.insertSource(
                 url = "https://manual-disabled.example.com",
                 enabled = false,
+                failStreak = 2,
+                autoDisabledAt = null,
             )
             val manualOk = fx.repo.recordProbeResult(
                 sourceId = manualDisabledId,
@@ -217,13 +247,126 @@ class SourceProbeRepositoryTest {
             )
             assertNotNull(manualOk)
             assertFalse(manualOk.enabled)
+            assertFalse(manualOk.autoReenabled)
             assertEquals(0, manualOk.consecutiveFailures)
             assertNull(manualOk.autoDisabledAt)
+            assertEquals(2, fx.readSourceRow(manualDisabledId)[BookSourcesTable.failStreak])
         }
     }
 
     @Test
-    fun `consecutive failures across error types auto-disable exactly once at threshold`() {
+    fun `EMPTY does not increment consecutive failures or auto-disable by default`() {
+        createFixture().use { fx ->
+            val sourceId = fx.insertSource(url = "https://niche-empty.example.com", enabled = true)
+
+            // Record one real error first so we verify EMPTY preserves existing failure count and clears stale error on null.
+            val errRes = fx.repo.recordProbeResult(
+                sourceId = sourceId,
+                status = SourceProbeStatus.ERROR,
+                latencyMs = 400,
+                error = "502 Bad Gateway",
+                nowMs = 1_000L,
+                autoDisableThreshold = 2,
+            )!!
+            assertEquals(1, errRes.consecutiveFailures)
+            assertTrue(errRes.enabled)
+
+            for (attempt in 1..5) {
+                val res = fx.repo.recordProbeResult(
+                    sourceId = sourceId,
+                    status = SourceProbeStatus.EMPTY,
+                    latencyMs = 100 + attempt,
+                    error = if (attempt == 1) null else "no hits for keyword",
+                    nowMs = 1_000L + attempt * 1_000L,
+                    autoDisableThreshold = 2,
+                )!!
+                assertEquals(1, res.consecutiveFailures)
+                assertFalse(res.autoDisabled)
+                assertFalse(res.autoReenabled)
+                assertTrue(res.enabled)
+                assertNull(res.autoDisabledAt)
+                assertEquals(100 + attempt, res.latencyMs)
+                assertEquals(1_000L + attempt * 1_000L, res.lastCheckedAt)
+                if (attempt == 1) {
+                    assertNull(fx.readSourceRow(sourceId)[BookSourcesTable.lastCheckError])
+                }
+            }
+
+            val row = fx.readSourceRow(sourceId)
+            assertTrue(row[BookSourcesTable.enabled])
+            assertEquals("EMPTY", row[BookSourcesTable.lastCheckStatus])
+            assertEquals(105, row[BookSourcesTable.lastCheckLatencyMs])
+            assertEquals(6_000L, row[BookSourcesTable.lastCheckedAt])
+            assertEquals(1, row[BookSourcesTable.consecutiveCheckFailures])
+            assertNull(row[BookSourcesTable.autoDisabledAt])
+
+            // Even if consecutiveCheckFailures is already at or above threshold, EMPTY must not auto-disable.
+            val alreadyAtThreshold = fx.insertSource(
+                url = "https://empty-at-threshold.example.com",
+                enabled = true,
+                consecutiveCheckFailures = 3,
+            )
+            val emptyAtThreshold = fx.repo.recordProbeResult(
+                sourceId = alreadyAtThreshold,
+                status = SourceProbeStatus.EMPTY,
+                latencyMs = 80,
+                error = null,
+                nowMs = 7_000L,
+                autoDisableThreshold = 3,
+            )!!
+            assertTrue(emptyAtThreshold.enabled)
+            assertFalse(emptyAtThreshold.autoDisabled)
+            assertEquals(3, emptyAtThreshold.consecutiveFailures)
+            assertNull(emptyAtThreshold.autoDisabledAt)
+        }
+    }
+
+    @Test
+    fun `consecutive TIMEOUT, ERROR, and SSRF_BLOCKED failures auto-disable at threshold by default`() {
+        createFixture().use { fx ->
+            val sourceId = fx.insertSource(url = "https://genuinely-failing.example.com", enabled = true)
+
+            val r1 = fx.repo.recordProbeResult(
+                sourceId = sourceId,
+                status = SourceProbeStatus.TIMEOUT,
+                latencyMs = 4_000,
+                error = "read timeout",
+                nowMs = 1_000L,
+                autoDisableThreshold = 3,
+            )!!
+            assertEquals(1, r1.consecutiveFailures)
+            assertFalse(r1.autoDisabled)
+            assertTrue(r1.enabled)
+
+            val r2 = fx.repo.recordProbeResult(
+                sourceId = sourceId,
+                status = SourceProbeStatus.ERROR,
+                latencyMs = 300,
+                error = "503 unavailable",
+                nowMs = 2_000L,
+                autoDisableThreshold = 3,
+            )!!
+            assertEquals(2, r2.consecutiveFailures)
+            assertFalse(r2.autoDisabled)
+            assertTrue(r2.enabled)
+
+            val r3 = fx.repo.recordProbeResult(
+                sourceId = sourceId,
+                status = SourceProbeStatus.SSRF_BLOCKED,
+                latencyMs = 5,
+                error = "blocked private ip",
+                nowMs = 3_000L,
+                autoDisableThreshold = 3,
+            )!!
+            assertEquals(3, r3.consecutiveFailures)
+            assertTrue(r3.autoDisabled)
+            assertFalse(r3.enabled)
+            assertEquals(3_000L, r3.autoDisabledAt)
+        }
+    }
+
+    @Test
+    fun `legacy autoDisableOnEmpty true counts EMPTY toward consecutive failures and auto-disable`() {
         createFixture().use { fx ->
             val sourceId = fx.insertSource(url = "https://flaky.example.com", enabled = true)
 
@@ -241,6 +384,7 @@ class SourceProbeRepositoryTest {
                 error = "empty catalog",
                 nowMs = 10_000L,
                 autoDisableThreshold = 3,
+                autoDisableOnEmpty = true,
             )!!
             assertEquals(1, r1.consecutiveFailures)
             assertFalse(r1.autoDisabled)
@@ -254,6 +398,7 @@ class SourceProbeRepositoryTest {
                 error = "bad gateway",
                 nowMs = 20_000L,
                 autoDisableThreshold = 3,
+                autoDisableOnEmpty = true,
             )!!
             assertEquals(2, r2.consecutiveFailures)
             assertEquals(0, r2.latencyMs)
@@ -268,6 +413,7 @@ class SourceProbeRepositoryTest {
                 error = "connect timeout",
                 nowMs = 30_000L,
                 autoDisableThreshold = 3,
+                autoDisableOnEmpty = true,
             )!!
             assertEquals(3, r3.consecutiveFailures)
             assertTrue(r3.autoDisabled)
@@ -282,6 +428,7 @@ class SourceProbeRepositoryTest {
                 error = "blocked private address",
                 nowMs = 40_000L,
                 autoDisableThreshold = 3,
+                autoDisableOnEmpty = true,
             )!!
             assertEquals(4, r4.consecutiveFailures)
             assertFalse(r4.autoDisabled)
@@ -861,6 +1008,214 @@ class SourceProbeRepositoryTest {
             assertEquals(
                 listOf(userBUnchecked),
                 fx.repo.listEnabledSourceIdsForFullProbe("PRIVATE", ownerId = fx.userB),
+            )
+        }
+    }
+
+    @Test
+    fun `listAutoDisabledSourceIdsForRecovery returns only auto-disabled sources oldest first and isolates scopes`() {
+        createFixture().use { fx ->
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PRIVATE", limit = 10)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PRIVATE:abc", limit = 10)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listAutoDisabledSourceIdsForRecovery("GLOBAL", limit = 10)
+            }
+
+            // Excluded: manually disabled (autoDisabledAt == null)
+            fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-manual-disabled.example.com",
+                enabled = false,
+                lastCheckedAt = null,
+                autoDisabledAt = null,
+            )
+            // Excluded: enabled even if stale autoDisabledAt exists
+            fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-enabled-stale.example.com",
+                enabled = true,
+                lastCheckedAt = 100L,
+                autoDisabledAt = 50L,
+            )
+
+            // Eligible PUBLIC auto-disabled rows
+            val pubRecent = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-auto-recent.example.com",
+                enabled = false,
+                lastCheckedAt = 5_000L,
+                autoDisabledAt = 5_000L,
+            )
+            val pubNullFirst = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-auto-null-1.example.com",
+                enabled = false,
+                lastCheckedAt = null,
+                autoDisabledAt = 1_000L,
+            )
+            val pubOldest = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-auto-oldest.example.com",
+                enabled = false,
+                lastCheckedAt = 2_000L,
+                autoDisabledAt = 1_500L,
+            )
+            val pubNullSecond = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-auto-null-2.example.com",
+                enabled = false,
+                lastCheckedAt = null,
+                autoDisabledAt = 1_200L,
+            )
+            val pubMiddle = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-auto-middle.example.com",
+                enabled = false,
+                lastCheckedAt = 3_000L,
+                autoDisabledAt = 2_000L,
+            )
+
+            // PRIVATE pools
+            val userAAuto = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-auto.example.com",
+                enabled = false,
+                lastCheckedAt = 1_000L,
+                autoDisabledAt = 900L,
+            )
+            fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-manual.example.com",
+                enabled = false,
+                lastCheckedAt = 500L,
+                autoDisabledAt = null,
+            )
+            val userBAuto = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userB,
+                url = "https://b-auto.example.com",
+                enabled = false,
+                lastCheckedAt = 500L,
+                autoDisabledAt = 400L,
+            )
+
+            assertEquals(
+                listOf(pubNullFirst, pubNullSecond, pubOldest, pubMiddle, pubRecent),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PUBLIC", limit = 20),
+            )
+            assertEquals(
+                listOf(pubNullFirst, pubNullSecond, pubOldest),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PUBLIC", limit = 3),
+            )
+            assertEquals(
+                emptyList(),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PUBLIC", limit = 0),
+            )
+            assertEquals(
+                listOf(pubNullFirst, pubNullSecond, pubOldest, pubMiddle),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PUBLIC", limit = 20, checkedBeforeMs = 3_000L),
+            )
+            assertEquals(
+                listOf(userAAuto),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("private:${fx.userA}", limit = 10),
+            )
+            assertEquals(
+                listOf(userBAuto),
+                fx.repo.listAutoDisabledSourceIdsForRecovery("PRIVATE:${fx.userB}", limit = 10),
+            )
+        }
+    }
+
+    @Test
+    fun `listEnabledSourceIdsByStatuses returns only matching enabled sources ordered oldest first`() {
+        createFixture().use { fx ->
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listEnabledSourceIdsByStatuses("PRIVATE", statuses = setOf("TIMEOUT"), limit = 10)
+            }
+            assertEquals(
+                emptyList(),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = emptySet(), limit = 10),
+            )
+            assertEquals(
+                emptyList(),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = setOf("  "), limit = 10),
+            )
+            assertEquals(
+                emptyList(),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = setOf("TIMEOUT"), limit = 0),
+            )
+
+            // Excluded: OK, EMPTY, NULL status, and disabled TIMEOUT
+            fx.insertSource(scope = "PUBLIC", url = "https://pub-ok.example.com", lastCheckStatus = "OK", lastCheckedAt = 100L)
+            fx.insertSource(scope = "PUBLIC", url = "https://pub-empty.example.com", lastCheckStatus = "EMPTY", lastCheckedAt = 100L)
+            fx.insertSource(scope = "PUBLIC", url = "https://pub-null.example.com", lastCheckStatus = null, lastCheckedAt = 100L)
+            fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-disabled-timeout.example.com",
+                enabled = false,
+                lastCheckStatus = "TIMEOUT",
+                lastCheckedAt = 100L,
+                autoDisabledAt = 100L,
+            )
+
+            // Matching PUBLIC rows
+            val pubSsrfRecent = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-ssrf.example.com",
+                lastCheckStatus = "SSRF_BLOCKED",
+                lastCheckedAt = 4_000L,
+            )
+            val pubTimeoutNull = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-timeout-null.example.com",
+                lastCheckStatus = "TIMEOUT",
+                lastCheckedAt = null,
+            )
+            val pubErrorOld = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://pub-error-old.example.com",
+                lastCheckStatus = "ERROR",
+                lastCheckedAt = 2_000L,
+            )
+
+            // PRIVATE pools
+            val userATimeout = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-timeout.example.com",
+                lastCheckStatus = "TIMEOUT",
+                lastCheckedAt = 1_500L,
+            )
+            fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userB,
+                url = "https://b-error.example.com",
+                lastCheckStatus = "ERROR",
+                lastCheckedAt = 1_000L,
+            )
+
+            val targetStatuses = setOf("timeout", " ERROR ", "SSRF_BLOCKED")
+            assertEquals(
+                listOf(pubTimeoutNull, pubErrorOld, pubSsrfRecent),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = targetStatuses, limit = 10),
+            )
+            assertEquals(
+                listOf(pubTimeoutNull, pubErrorOld),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = targetStatuses, limit = 2),
+            )
+            assertEquals(
+                listOf(pubErrorOld),
+                fx.repo.listEnabledSourceIdsByStatuses("PUBLIC", statuses = setOf("ERROR"), limit = 10),
+            )
+            assertEquals(
+                listOf(userATimeout),
+                fx.repo.listEnabledSourceIdsByStatuses("PRIVATE:${fx.userA}", statuses = targetStatuses, limit = 10),
             )
         }
     }

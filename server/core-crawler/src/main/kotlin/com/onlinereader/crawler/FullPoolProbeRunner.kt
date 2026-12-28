@@ -77,20 +77,25 @@ class FullPoolProbeRunner(
     private val scopes = ConcurrentHashMap<String, ActiveScopeState>()
 
     /**
-     * Starts a chunked probe job for [scopeKey] over the distinct IDs in [sourceIds].
-     * Returns `null` if the runner is closed or if a job is already active for [scopeKey].
+     * Starts a chunked probe job for [scopeKey] over distinct source IDs.
+     *
+     * When [targetSourceIds] is non-null, probes `targetSourceIds.distinct()` directly
+     * (ignoring [sourceIds]; an empty [targetSourceIds] probes 0 sources). Otherwise probes
+     * `sourceIds.distinct()`. Returns `null` if the runner is closed or if a job is already
+     * active for [scopeKey].
      */
     fun start(
         scopeKey: String,
         sourceIds: List<Long>,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        targetSourceIds: List<Long>? = null,
         chunkRunner: suspend (chunkIds: List<Long>) -> ChunkProbeCounts,
     ): FullPoolProbeStatus? {
         require(scopeKey.isNotBlank()) { "scopeKey must not be blank" }
         require(chunkSize >= 1) { "chunkSize must be >= 1" }
         if (closed.get()) return null
 
-        val dedupedIds = sourceIds.distinct()
+        val dedupedIds = (targetSourceIds ?: sourceIds).distinct()
         val jobId = UUID.randomUUID().toString()
         val startedAt = clockMs()
         val initialStatus = FullPoolProbeStatus(
@@ -229,6 +234,47 @@ class FullPoolProbeRunner(
         }
 
         return initialStatus
+    }
+
+    /**
+     * Resolves target source IDs for a chunked probe run. When [targetSourceIds] is
+     * non-null, returns its distinct IDs without invoking [loadTargetSourceIds] (an empty
+     * list stays empty). Otherwise invokes [loadTargetSourceIds] and returns its distinct IDs.
+     */
+    suspend fun resolveTargetSourceIds(
+        targetSourceIds: List<Long>? = null,
+        loadTargetSourceIds: suspend () -> List<Long>,
+    ): List<Long> = (targetSourceIds ?: loadTargetSourceIds()).distinct()
+
+    /**
+     * Resolves target IDs via [resolveTargetSourceIds] and launches [start], skipping
+     * [loadTargetSourceIds] when the runner is closed, a job is already active for
+     * [scopeKey], or [targetSourceIds] is explicitly provided.
+     */
+    suspend fun startWithLoader(
+        scopeKey: String,
+        targetSourceIds: List<Long>? = null,
+        chunkSize: Int = DEFAULT_CHUNK_SIZE,
+        loadTargetSourceIds: suspend () -> List<Long>,
+        chunkRunner: suspend (chunkIds: List<Long>) -> ChunkProbeCounts,
+    ): FullPoolProbeStatus? {
+        require(scopeKey.isNotBlank()) { "scopeKey must not be blank" }
+        require(chunkSize >= 1) { "chunkSize must be >= 1" }
+        if (closed.get() || isScopeBusy(scopeKey)) return null
+        val resolvedIds = resolveTargetSourceIds(targetSourceIds, loadTargetSourceIds)
+        return start(
+            scopeKey = scopeKey,
+            sourceIds = resolvedIds,
+            chunkSize = chunkSize,
+            chunkRunner = chunkRunner,
+        )
+    }
+
+    private fun isScopeBusy(scopeKey: String): Boolean {
+        val existing = scopes[scopeKey] ?: return false
+        return synchronized(existing.lock) {
+            existing.status.running || existing.job?.isActive == true
+        }
     }
 
     fun status(scopeKey: String): FullPoolProbeStatus? = scopes[scopeKey]?.status

@@ -203,4 +203,119 @@ class FullPoolProbeRunnerTest {
             runner.closeAndJoin()
         }
     }
+
+    @Test
+    fun `start with targetSourceIds probes only distinct targeted IDs including empty list`() = runBlocking {
+        val runner = FullPoolProbeRunner()
+        try {
+            val seenIds = CopyOnWriteArrayList<Long>()
+            val targeted = runner.start(
+                scopeKey = "PUBLIC",
+                sourceIds = listOf(1L, 2L, 3L, 4L),
+                chunkSize = 2,
+                targetSourceIds = listOf(10L, 20L, 10L, 30L),
+            ) { chunk ->
+                seenIds.addAll(chunk)
+                ChunkProbeCounts(ok = chunk.size)
+            }
+            assertNotNull(targeted)
+            assertEquals(3, targeted.total)
+            val targetedDone = awaitFinished(runner, "PUBLIC")
+            assertEquals(listOf(10L, 20L, 30L), seenIds.toList())
+            assertEquals(3, targetedDone.processed)
+            assertEquals(3, targetedDone.ok)
+
+            // Explicitly empty targetSourceIds must probe 0 sources instead of falling back to sourceIds.
+            var chunkInvoked = false
+            val emptyRun = runner.start(
+                scopeKey = "PUBLIC",
+                sourceIds = listOf(1L, 2L, 3L),
+                chunkSize = 2,
+                targetSourceIds = emptyList(),
+            ) {
+                chunkInvoked = true
+                ChunkProbeCounts(ok = it.size)
+            }
+            assertNotNull(emptyRun)
+            assertEquals(0, emptyRun.total)
+            val emptyDone = awaitFinished(runner, "PUBLIC")
+            assertFalse(chunkInvoked)
+            assertEquals(0, emptyDone.processed)
+            assertFalse(emptyDone.running)
+        } finally {
+            runner.closeAndJoin()
+        }
+    }
+
+    @Test
+    fun `startWithLoader skips loader when targetSourceIds provided or scope is busy`() = runBlocking {
+        val runner = FullPoolProbeRunner()
+        try {
+            var loaderCalls = 0
+            val targetedIds = CopyOnWriteArrayList<Long>()
+
+            // Explicit targetSourceIds bypasses loadTargetSourceIds.
+            val targeted = runner.startWithLoader(
+                scopeKey = "PUBLIC",
+                targetSourceIds = listOf(9L, 9L, 12L),
+                chunkSize = 10,
+                loadTargetSourceIds = {
+                    loaderCalls++
+                    listOf(1L, 2L, 3L)
+                },
+            ) { chunk ->
+                targetedIds.addAll(chunk)
+                ChunkProbeCounts(ok = chunk.size)
+            }
+            assertNotNull(targeted)
+            val targetedDone = awaitFinished(runner, "PUBLIC")
+            assertEquals(0, loaderCalls)
+            assertEquals(listOf(9L, 12L), targetedIds.toList())
+            assertEquals(2, targetedDone.ok)
+
+            // Null targetSourceIds invokes loadTargetSourceIds.
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            val loadedIds = CopyOnWriteArrayList<Long>()
+            val loaded = runner.startWithLoader(
+                scopeKey = "PUBLIC",
+                targetSourceIds = null,
+                chunkSize = 2,
+                loadTargetSourceIds = {
+                    loaderCalls++
+                    listOf(5L, 6L, 5L)
+                },
+            ) { chunk ->
+                loadedIds.addAll(chunk)
+                entered.complete(Unit)
+                gate.await()
+                ChunkProbeCounts(ok = chunk.size)
+            }
+            assertNotNull(loaded)
+            entered.await()
+            assertEquals(1, loaderCalls)
+
+            // Busy scope returns null without invoking loadTargetSourceIds again.
+            val busy = runner.startWithLoader(
+                scopeKey = "PUBLIC",
+                targetSourceIds = null,
+                chunkSize = 2,
+                loadTargetSourceIds = {
+                    loaderCalls++
+                    listOf(99L)
+                },
+            ) {
+                ChunkProbeCounts(ok = it.size)
+            }
+            assertNull(busy)
+            assertEquals(1, loaderCalls)
+
+            gate.complete(Unit)
+            val loadedDone = awaitFinished(runner, "PUBLIC")
+            assertEquals(listOf(5L, 6L), loadedIds.toList())
+            assertEquals(2, loadedDone.ok)
+        } finally {
+            runner.closeAndJoin()
+        }
+    }
 }

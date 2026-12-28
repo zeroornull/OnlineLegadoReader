@@ -74,8 +74,9 @@ data class SourceProbeBatchResult(
  *   [ProbeOutcomeKind.SSRF_BLOCKED] with a clean message (no `"canceled due to ..."` prefix).
  * - Leaves [ProbeOutcomeKind.EMPTY] unpenalized by default ([penalizeEmpty] = `false`) so
  *   an obscure keyword returning zero hits does not trip circuit breakers.
- * - Supports a single non-overlapping periodic loop via [startPeriodic], cleaned up by
- *   [close] or [closeAndJoin].
+ * - Supports a single non-overlapping periodic loop via [startPeriodic] and an optional
+ *   low-frequency recovery loop via [startRecoveryPeriodic] + [runRecoveryBatch] (disabled
+ *   by default with [recoveryEnabled] = `false`), cleaned up by [close] or [closeAndJoin].
  */
 class SourceProbeScheduler(
     private val healthTracker: SourceHealthTracker = SourceHealthTracker(),
@@ -84,17 +85,23 @@ class SourceProbeScheduler(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val penalizeEmpty: Boolean = false,
+    private val recoveryEnabled: Boolean = false,
+    private val recoveryBatchSize: Int = DEFAULT_RECOVERY_BATCH_SIZE,
+    private val loadAutoDisabledSourceIds: (suspend (limit: Int) -> List<Long>)? = null,
 ) : AutoCloseable {
 
     init {
         require(maxConcurrency >= 1) { "maxConcurrency must be >= 1" }
         require(perSourceTimeoutMs >= 1L) { "perSourceTimeoutMs must be >= 1" }
+        require(recoveryBatchSize >= 1) { "recoveryBatchSize must be >= 1" }
     }
 
     private val supervisor = SupervisorJob()
     private val scope = CoroutineScope(supervisor + dispatcher)
     private val closed = AtomicBoolean(false)
     private val periodicJobRef = AtomicReference<Job?>(null)
+    private val recoveryJobRef = AtomicReference<Job?>(null)
+    private val recoveryInFlight = AtomicBoolean(false)
 
     /**
      * Probes every target in [targets] once with bounded concurrency and per-source timeouts.
@@ -105,16 +112,7 @@ class SourceProbeScheduler(
         probeFn: suspend (SourceProbeTarget<S>) -> SourceProbeExecution,
     ): SourceProbeBatchResult {
         if (closed.get() || targets.isEmpty()) {
-            return SourceProbeBatchResult(
-                total = 0,
-                ok = 0,
-                empty = 0,
-                timeout = 0,
-                ssrfBlocked = 0,
-                error = 0,
-                elapsedMs = 0L,
-                items = emptyList(),
-            )
+            return emptyBatchResult()
         }
 
         val startedAt = clockMs()
@@ -244,6 +242,47 @@ class SourceProbeScheduler(
     }
 
     /**
+     * Loads up to [limit] auto-disabled source IDs via [loadAutoDisabledSourceIds] and
+     * invokes [runner] with the distinct candidate IDs.
+     *
+     * Returns `null` if [recoveryEnabled] is `false`, the scheduler is closed, no
+     * [loadAutoDisabledSourceIds] callback is configured, or another recovery batch is
+     * currently in flight. Returns an empty [SourceProbeBatchResult] without invoking
+     * [runner] when [limit] `<= 0` or the loader returns no IDs.
+     */
+    suspend fun runRecoveryBatch(
+        limit: Int = recoveryBatchSize,
+        runner: suspend (sourceIds: List<Long>) -> SourceProbeBatchResult,
+    ): SourceProbeBatchResult? {
+        if (!recoveryEnabled || closed.get()) return null
+        val loader = loadAutoDisabledSourceIds ?: return null
+        if (limit <= 0) return emptyBatchResult()
+        if (!recoveryInFlight.compareAndSet(false, true)) return null
+        return try {
+            val candidateIds = loader(limit).distinct().take(limit)
+            if (candidateIds.isEmpty() || closed.get()) {
+                emptyBatchResult()
+            } else {
+                runner(candidateIds)
+            }
+        } finally {
+            recoveryInFlight.set(false)
+        }
+    }
+
+    /**
+     * Convenience overload of [runRecoveryBatch] that resolves candidate auto-disabled
+     * IDs into targets with [resolveTargets] and probes them through [probeBatch].
+     */
+    suspend fun <S> runRecoveryBatch(
+        limit: Int = recoveryBatchSize,
+        resolveTargets: suspend (sourceIds: List<Long>) -> List<SourceProbeTarget<S>>,
+        probeFn: suspend (SourceProbeTarget<S>) -> SourceProbeExecution,
+    ): SourceProbeBatchResult? = runRecoveryBatch(limit = limit) { candidateIds ->
+        probeBatch(resolveTargets(candidateIds), probeFn)
+    }
+
+    /**
      * Starts a single sequential periodic probe loop on this scheduler's managed scope.
      * Throws [IllegalStateException] if the scheduler is closed or a loop is already active.
      */
@@ -252,6 +291,40 @@ class SourceProbeScheduler(
         initialDelayMs: Long = intervalMs,
         runOnce: suspend () -> Unit,
         onError: ((Throwable) -> Unit)? = null,
+    ): Job = startManagedPeriodicLoop(
+        jobRef = periodicJobRef,
+        alreadyRunningMessage = "Periodic probe loop is already running",
+        intervalMs = intervalMs,
+        initialDelayMs = initialDelayMs,
+        runOnce = runOnce,
+        onError = onError,
+    )
+
+    /**
+     * Starts a single sequential low-frequency recovery loop independent of [startPeriodic].
+     * Throws [IllegalStateException] if the scheduler is closed or a recovery loop is already active.
+     */
+    fun startRecoveryPeriodic(
+        intervalMs: Long,
+        initialDelayMs: Long = intervalMs,
+        runOnce: suspend () -> Unit,
+        onError: ((Throwable) -> Unit)? = null,
+    ): Job = startManagedPeriodicLoop(
+        jobRef = recoveryJobRef,
+        alreadyRunningMessage = "Recovery probe loop is already running",
+        intervalMs = intervalMs,
+        initialDelayMs = initialDelayMs,
+        runOnce = runOnce,
+        onError = onError,
+    )
+
+    private fun startManagedPeriodicLoop(
+        jobRef: AtomicReference<Job?>,
+        alreadyRunningMessage: String,
+        intervalMs: Long,
+        initialDelayMs: Long,
+        runOnce: suspend () -> Unit,
+        onError: ((Throwable) -> Unit)?,
     ): Job {
         require(intervalMs >= 1L) { "intervalMs must be >= 1" }
         require(initialDelayMs >= 0L) { "initialDelayMs must be >= 0" }
@@ -275,16 +348,16 @@ class SourceProbeScheduler(
             }
         }
 
-        if (!periodicJobRef.compareAndSet(null, job)) {
+        if (!jobRef.compareAndSet(null, job)) {
             job.cancel()
-            throw IllegalStateException("Periodic probe loop is already running")
+            throw IllegalStateException(alreadyRunningMessage)
         }
         job.invokeOnCompletion {
-            periodicJobRef.compareAndSet(job, null)
+            jobRef.compareAndSet(job, null)
         }
         if (closed.get()) {
             job.cancel()
-            periodicJobRef.compareAndSet(job, null)
+            jobRef.compareAndSet(job, null)
             throw IllegalStateException("SourceProbeScheduler is closed")
         }
         job.start()
@@ -295,31 +368,47 @@ class SourceProbeScheduler(
 
     fun isPeriodicRunning(): Boolean = periodicJobRef.get()?.isActive == true
 
+    fun isRecoveryPeriodicRunning(): Boolean = recoveryJobRef.get()?.isActive == true
+
     /**
-     * Marks the scheduler closed, cancels any active periodic loop, and waits until
-     * all managed coroutines have exited cleanly.
+     * Marks the scheduler closed, cancels any active periodic or recovery loops, and waits
+     * until all managed coroutines have exited cleanly.
      */
     suspend fun closeAndJoin() {
         closed.set(true)
         periodicJobRef.getAndSet(null)?.cancel()
+        recoveryJobRef.getAndSet(null)?.cancel()
         supervisor.cancelAndJoin()
         scope.cancel()
     }
 
     /**
-     * Immediately marks the scheduler closed and cancels any active periodic loop.
+     * Immediately marks the scheduler closed and cancels any active periodic or recovery loops.
      */
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             periodicJobRef.getAndSet(null)?.cancel()
+            recoveryJobRef.getAndSet(null)?.cancel()
             scope.cancel()
         }
     }
 
     companion object {
         const val MAX_ERROR_LENGTH: Int = 400
+        const val DEFAULT_RECOVERY_BATCH_SIZE: Int = 10
         private const val DEFAULT_SSRF_MESSAGE: String = "Blocked by SSRF guard"
         private const val OKHTTP_CANCEL_PREFIX: String = "canceled due to "
+
+        private fun emptyBatchResult(): SourceProbeBatchResult = SourceProbeBatchResult(
+            total = 0,
+            ok = 0,
+            empty = 0,
+            timeout = 0,
+            ssrfBlocked = 0,
+            error = 0,
+            elapsedMs = 0L,
+            items = emptyList(),
+        )
 
         private fun truncateError(message: String?): String? {
             val trimmed = message?.trim()?.takeIf { it.isNotEmpty() } ?: return null
