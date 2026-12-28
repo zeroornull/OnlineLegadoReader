@@ -683,4 +683,153 @@ class BookSourceRunnerTest {
             assertEquals("csrf-42|https://compat.synthetic.test#tag-v1|true", content.content)
         }
     }
+
+    @Test
+    fun `search resolves multiline bookUrl rule to first non-blank link without newline concatenation`() {
+        val source = BookSource(
+            bookSourceUrl = "https://multi.synthetic.test",
+            bookSourceName = "Multi Link Source",
+            searchUrl = "/search?k={{key}}",
+            ruleSearch = SearchRule(
+                bookList = "div.item",
+                name = "h3@text",
+                bookUrl = "a@href",
+            ),
+        )
+        val fetcher = HttpFetcher { req ->
+            HttpResponseData(
+                finalUrl = req.url,
+                statusCode = 200,
+                body = """
+                    <html><body>
+                        <div class="item">
+                            <h3>示例书</h3>
+                            <a href="http://multi.synthetic.test/yt7561/">图</a>
+                            <a href="/yt7561/">示例书</a>
+                            <a href="/yt7561/9110445.html">最新章</a>
+                        </div>
+                    </body></html>
+                """.trimIndent(),
+            )
+        }
+        BookSourceRunner().use { runner ->
+            val results = runner.search(source, "剑", 1, UserSourceContext(1L), fetcher)
+            assertEquals(1, results.size)
+            assertEquals("http://multi.synthetic.test/yt7561/", results[0].bookUrl)
+            assertFalse(results[0].bookUrl.contains('\n'))
+        }
+    }
+
+    @Test
+    fun `supports safe Legado JS helpers getWebViewUA toast longToast randomUUID base64DecodeToByteArray and HMAC`() {
+        val fetcher = HttpFetcher { req ->
+            HttpResponseData(finalUrl = req.url, statusCode = 200, body = "<div class='seed'>ok</div>")
+        }
+        val helperSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    div.seed@text
+                    <js>
+                        java.toast("hello toast");
+                        java.longToast("hello long toast");
+                        java.toast(null);
+                        var ua = java.getWebViewUA();
+                        var id1 = java.randomUUID();
+                        var id2 = java.randomUUID();
+                        var bStd = java.base64DecodeToByteArray("aGVsbG8=");
+                        var bUrl = java.base64DecodeToByteArray("aGVsbG8-_w");
+                        var bEmpty = java.base64DecodeToByteArray("");
+                        var bNull = java.base64DecodeToByteArray(null);
+                        var hmacHex = java.HMacHex("The quick brown fox jumps over the lazy dog", "HmacSHA256", "key");
+                        var hmacAlias = java.HMacHex("The quick brown fox jumps over the lazy dog", "sha-256", "key");
+                        var hmacB64 = java.HMacBase64("The quick brown fox jumps over the lazy dog", "HmacSHA256", "key");
+                        var hmacSha1 = java.HMacHex("The quick brown fox jumps over the lazy dog", "HmacSHA1", "key");
+                        var rawLogs = java.getLogs();
+                        var logArr = [];
+                        for (var i = 0; i < rawLogs.size(); i++) { logArr.push(String(rawLogs.get(i))); }
+                        var logs = logArr.join(",");
+                        [
+                            ua.indexOf("Chrome/") >= 0,
+                            id1 !== id2,
+                            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id1),
+                            bStd.length,
+                            bStd[0],
+                            bUrl.length,
+                            bEmpty.length,
+                            bNull.length,
+                            hmacHex,
+                            hmacAlias === hmacHex,
+                            hmacB64,
+                            hmacSha1,
+                            logs.indexOf("hello toast") >= 0,
+                            logs.indexOf("hello long toast") >= 0
+                        ].join("|");
+                    </js>
+                """.trimIndent(),
+            ),
+        )
+
+        BookSourceRunner().use { runner ->
+            val res = runner.getChapterContent(helperSource, "https://synthetic.test/helpers", UserSourceContext(1L), fetcher)
+            assertEquals(
+                "true|true|true|5|104|7|0|0|" +
+                    "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8|" +
+                    "true|" +
+                    "97yD9DBThCSxMpjmqm+xQ+9NWaFJRhdZl0edvC0aPNg=|" +
+                    "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9|" +
+                    "true|true",
+                res.content,
+            )
+
+            // Invalid HMAC algorithm rejected safely
+            val badAlgoSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>java.HMacHex("data", "PBKDF2WithHmacSHA256", "key");</js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(badAlgoSource, "https://synthetic.test/bad-hmac", UserSourceContext(2L), fetcher)
+            }
+
+            // Oversized base64DecodeToByteArray and HMAC inputs rejected by codec caps
+            val oversizedB64Source = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>java.base64DecodeToByteArray("A".repeat(1048577));</js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(oversizedB64Source, "https://synthetic.test/big-b64", UserSourceContext(3L), fetcher)
+            }
+            val oversizedHmacSource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>java.HMacHex("A".repeat(1048577), "HmacSHA256", "key");</js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(oversizedHmacSource, "https://synthetic.test/big-hmac", UserSourceContext(4L), fetcher)
+            }
+
+            // ByteArray returned from base64DecodeToByteArray must not reopen reflection via getClass()
+            val reflectByteArraySource = syntheticHtmlSource.copy(
+                ruleContent = ContentRule(
+                    content = """
+                        div.seed@text
+                        <js>java.base64DecodeToByteArray("aGVsbG8=").getClass().forName("java.lang.Runtime");</js>
+                    """.trimIndent(),
+                ),
+            )
+            assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(reflectByteArraySource, "https://synthetic.test/reflect-bytes", UserSourceContext(5L), fetcher)
+            }
+        }
+    }
 }

@@ -433,4 +433,34 @@ class RuleEvaluatorTest {
             eval.getString("a#openBtn@href##$##,{'webView': true}", html, isUrl = true),
         )
     }
+
+    @Test
+    fun `picks first non-blank href for single-URL extraction and preserves curly-quote options`() {
+        val multiHrefHtml = """
+            <html><body>
+                <div class="row">
+                    <a href="http://synthetic.test/yt7561/">封面</a>
+                    <a href="/yt7561/">书名</a>
+                    <a href="/yt7561/9110445.html">最新章</a>
+                </div>
+                <div class="rel">
+                    <a href="/book/10">甲</a>
+                    <a href="/book/20">乙</a>
+                </div>
+            </body></html>
+        """.trimIndent()
+        val eval = newEvaluator()
+        assertEquals(
+            "http://synthetic.test/yt7561/",
+            eval.getString("div.row a@href", multiHrefHtml, isUrl = true),
+        )
+        assertEquals(
+            "https://example.com/book/10",
+            eval.getString("div.rel a@href", multiHrefHtml, isUrl = true),
+        )
+        assertEquals(
+            "https://example.com/book/10,{webView:\u201Ctrue\u201D}",
+            eval.getString("div.rel a.0@href##$##,{webView:\u201Ctrue\u201D}", multiHrefHtml, isUrl = true),
+        )
+    }
 }

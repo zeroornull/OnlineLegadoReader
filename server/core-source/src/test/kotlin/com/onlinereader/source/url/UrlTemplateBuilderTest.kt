@@ -7,6 +7,7 @@ import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -236,5 +237,224 @@ class UrlTemplateBuilderTest {
         assertEquals("https://example.com/s?k=test", jsPrefixReq.url)
         assertEquals("POST", jsPrefixReq.method)
         assertEquals("p=2", jsPrefixReq.body)
+    }
+
+    @Test
+    fun `handles missing comma angle bracket curly quote unbraced and malformed-typo option blocks`() {
+        val ctx = UserSourceContext(userId = 1L)
+        val noJs: (String, Map<String, Any?>) -> Any? = { _, _ -> throw AssertionError("JS must not be invoked") }
+
+        // Missing comma before multiline JSON options block
+        val missingComma = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/Content/Search?k=%E5%89%91&q=0{\n  \"charset\": \"UTF-8\"\n}",
+            source = source,
+            userCtx = ctx,
+            keyword = "剑",
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/Content/Search?k=%E5%89%91&q=0", missingComma.url)
+        assertEquals("UTF-8", missingComma.charset)
+        assertEquals("GET", missingComma.method)
+
+        // Angle-bracket option block `,<...>`
+        val angleReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/search.html?name=%E5%89%91,<\n  \"charset\": \"utf-8\"\n>",
+            source = source,
+            userCtx = ctx,
+            keyword = "剑",
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/search.html?name=%E5%89%91", angleReq.url)
+        assertEquals("utf-8", angleReq.charset)
+        assertEquals(
+            "https://example.com/search.html,<\n  \"charset\": \"utf-8\"\n>",
+            UrlTemplateBuilder.resolveUrl("https://example.com", "/search.html,<\n  \"charset\": \"utf-8\"\n>"),
+        )
+
+        // Curly-quote option block `{webView:“true”}` (absolute and relative resolution)
+        val curlyReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/73/73549/21356938.html,{webView:\u201Ctrue\u201D}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/73/73549/21356938.html", curlyReq.url)
+        assertTrue(curlyReq.webView)
+        assertEquals(
+            "https://example.com/73/73549/21356938.html,{webView:\u201Ctrue\u201D}",
+            UrlTemplateBuilder.resolveUrl("https://example.com", "/73/73549/21356938.html,{webView:\u201Ctrue\u201D}"),
+        )
+
+        // Unbraced trailing `,"method": "POST"`
+        val unbracedReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = """https://synthetic.test/read/search/,"method": "POST"""",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/read/search/", unbracedReq.url)
+        assertEquals("POST", unbracedReq.method)
+
+        // Multiline trailing options block with `"id"="search-form"` typo
+        val typoBodyReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/plus/search.php?q=%E5%89%91,\n{\"body\": \"id\"=\"search-form\"}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/plus/search.php?q=%E5%89%91", typoBodyReq.url)
+        assertEquals("id=search-form", typoBodyReq.body)
+
+        // Multiline trailing options block missing comma between lines
+        val missingLineComma = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/s,\n{\n  \"method\": \"POST\"\n  \"charset\": \"gbk\"\n}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://synthetic.test/s", missingLineComma.url)
+        assertEquals("POST", missingLineComma.method)
+        assertEquals("gbk", missingLineComma.charset)
+
+        // Genuinely corrupted trailing Legado options block throws IllegalArgumentException
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = """https://synthetic.test/search,{"method": broken""",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = noJs,
+            )
+        }
+    }
+
+    @Test
+    fun `encodes raw JSON and spaces in query string without stripping data param or double encoding`() {
+        val ctx = UserSourceContext(userId = 1L)
+        val noJs: (String, Map<String, Any?>) -> Any? = { _, _ -> throw AssertionError("JS must not be invoked") }
+
+        val jsonQueryReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = """https://synthetic.test/boxnovel/cors?t=1&data={"word":"%E5%89%91","fromaction":"search","pageNum":1}""",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals(
+            "https://synthetic.test/boxnovel/cors?t=1&data=%7B%22word%22:%22%E5%89%91%22,%22fromaction%22:%22search%22,%22pageNum%22:1%7D",
+            jsonQueryReq.url,
+        )
+
+        // Even when a raw JSON query value mentions "method", it must not be split as an option block
+        val jsonMethodReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = """https://synthetic.test/api?data={"word":"ok","method":"search"}""",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals(
+            "https://synthetic.test/api?data=%7B%22word%22:%22ok%22,%22method%22:%22search%22%7D",
+            jsonMethodReq.url,
+        )
+        assertEquals("GET", jsonMethodReq.method)
+
+        // Spaces in query string are percent-encoded cleanly
+        val spaceQueryReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://synthetic.test/web/sl?keyword=%E5%89%91 site:sub.synthetic.test",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals(
+            "https://synthetic.test/web/sl?keyword=%E5%89%91%20site:sub.synthetic.test",
+            spaceQueryReq.url,
+        )
+        // Host spaces must NOT be silently encoded
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = "https://bad host.synthetic.test/search?q=1",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = noJs,
+            )
+        }
+    }
+
+    @Test
+    fun `rejects unexpanded templates and malformed http URLs while leaving data scheme and private IPs to SSRF guard`() {
+        val ctx = UserSourceContext(userId = 1L)
+        val noJs: (String, Map<String, Any?>) -> Any? = { _, _ -> throw AssertionError("JS must not be invoked") }
+
+        // Unexpanded {{$.id}} throws clear IllegalArgumentException without invoking JS
+        val jsonPathErr = assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = "https://synthetic.test/web/books/detail?id={{$.id}}",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = noJs,
+            )
+        }
+        assertTrue(jsonPathErr.message.orEmpty().contains("{{$.id}}"))
+
+        // Unexpanded {{...}} returned by JS evaluator also throws clear IllegalArgumentException
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = "https://synthetic.test/web/books/detail?id={{customExpr()}}",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = { _, _ -> "{{$.id}}" },
+            )
+        }
+
+        // Control chars, missing host, and blank URL throw IllegalArgumentException (distinct from SSRF)
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest("https://synthetic.test/a\nb", source, ctx, jsEvaluator = noJs)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest("http:///missing-host", source, ctx, jsEvaluator = noJs)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest("   ", source, ctx, jsEvaluator = noJs)
+        }
+
+        // data: scheme and non-public IP literals pass through untouched so SsrfGuard still blocks them
+        val dataReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "data:text/html,<p>synthetic</p>",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("data:text/html,<p>synthetic</p>", dataReq.url)
+
+        val loopbackReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "http://127.0.0.1:8080/internal",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("http://127.0.0.1:8080/internal", loopbackReq.url)
+    }
+
+    @Test
+    fun `selects first non-blank line for multiline URLs while preserving multiline option suffixes`() {
+        assertEquals(
+            "http://synthetic.test/yt7561/",
+            UrlTemplateBuilder.resolveUrl(
+                "http://synthetic.test",
+                "http://synthetic.test/yt7561/\n/yt7561/\n/yt7561/9110445.html",
+            ),
+        )
+        assertEquals(
+            "https://example.com/yt7561/9110445.html",
+            UrlTemplateBuilder.resolveUrl(
+                "https://example.com",
+                "\n  \n/yt7561/9110445.html\n/yt7561/other.html",
+            ),
+        )
+        assertEquals(
+            "https://example.com/book/42,{\n  \"webView\": true\n}",
+            UrlTemplateBuilder.resolveUrl(
+                "https://example.com",
+                "/book/42,{\n  \"webView\": true\n}",
+            ),
+        )
     }
 }

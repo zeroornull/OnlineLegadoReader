@@ -210,6 +210,10 @@ class SandboxedRhinoEngineTest {
                 "Packages.org.jsoup.Jsoup.parse('<p>x</p>')",
                 "Packages.org.jsoup.Jsoup.connect('http://127.0.0.1')",
                 "new java.io.File('/etc/passwd').exists()",
+                "new JavaImporter(Packages.java.io)",
+                "JavaImporter(Packages.javax.crypto.Mac)",
+                "javax.crypto.Mac.getInstance('HmacSHA256')",
+                "java.lang.reflect.Array.newInstance(java.lang.Byte.TYPE, 10)",
             )
             for (script in blockedScripts) {
                 assertFailsWith<RhinoExecutionException>("Expected blocked script: $script") {
