@@ -21,6 +21,7 @@ import {
   buildLocalBookDownloadName,
   buildSwitchedReaderQuery,
   clampDebugPage,
+  countExactTitleMatches,
   formatArchiveSummary,
   formatCharCount,
   formatFallbackBadge,
@@ -31,11 +32,19 @@ import {
   formatReadingDuration,
   formatSize,
   getProbeStatusMeta,
+  isExactTitleMatch,
   matchesProbeFilter,
+  normalizeSearchTitle,
   parseSourceImportJson,
   sanitizeImageUrl,
+  SEARCH_AUTO_TIME_BUDGET_MS,
+  SEARCH_MAX_AUTO_BATCHES,
+  shouldAutoContinueSearch,
+  sortAggregatedSearchGroups,
+  sortSearchResults,
   splitParagraphs,
   stripLeadingDuplicateHeading,
+  titleMatchRank,
 } from '../src/utils/format.ts'
 import { computeScrollTopForIndex, computeVirtualWindow } from '../src/utils/virtualList.ts'
 
@@ -914,4 +923,191 @@ test('formatProbeJobProgress handles null, total=0, running, stopping, cancelled
   })
   assert.equal(failed.pct, 20)
   assert.ok(failed.summaryText.startsWith('体检异常（10/50，20%）：执行器异常 · 正常 9'))
+})
+
+test('normalizeSearchTitle trims, collapses whitespace, lowercases, and strips wrapping brackets conservatively', () => {
+  assert.equal(normalizeSearchTitle('  蛊真人  '), '蛊真人')
+  assert.equal(normalizeSearchTitle('《蛊真人》'), '蛊真人')
+  assert.equal(normalizeSearchTitle('「  蛊真人  」'), '蛊真人')
+  assert.equal(normalizeSearchTitle('【蛊真人】'), '蛊真人')
+  assert.equal(normalizeSearchTitle('『蛊真人』'), '蛊真人')
+  assert.equal(normalizeSearchTitle('《【蛊真人】》'), '蛊真人')
+  assert.equal(normalizeSearchTitle('  Ｓｔａｒ\u3000Ｏｄｙｓｓｅｙ  '), 'star odyssey')
+  assert.equal(normalizeSearchTitle('蛊真人野史'), '蛊真人野史')
+  assert.equal(normalizeSearchTitle('《蛊真人》前传'), '《蛊真人》前传')
+  assert.equal(normalizeSearchTitle('《甲》与《乙》'), '《甲》与《乙》')
+  assert.equal(normalizeSearchTitle('《》'), '《》')
+  assert.equal(normalizeSearchTitle('   '), '')
+  assert.equal(normalizeSearchTitle(null), '')
+})
+
+test('titleMatchRank and countExactTitleMatches exclude fanfics and author-only matches', () => {
+  assert.equal(titleMatchRank('蛊真人', '蛊真人'), 0)
+  assert.equal(titleMatchRank('《蛊真人》', '蛊真人'), 0)
+  assert.equal(titleMatchRank('「蛊真人」', '《蛊真人》'), 0)
+  assert.equal(titleMatchRank('蛊真人野史', '蛊真人'), 1)
+  assert.equal(titleMatchRank('蛊真人前传', '蛊真人'), 1)
+  assert.equal(titleMatchRank('大爱仙尊之蛊真人', '蛊真人'), 2)
+  assert.equal(titleMatchRank('捉蛊记', '蛊真人'), 3)
+  assert.equal(titleMatchRank('', '蛊真人'), 3)
+  assert.equal(titleMatchRank('蛊真人', '   '), 3)
+
+  assert.equal(isExactTitleMatch('《蛊真人》', '蛊真人'), true)
+  assert.equal(isExactTitleMatch('蛊真人野史', '蛊真人'), false)
+
+  const hits = [
+    { name: '蛊真人野史', author: '甲' },
+    { name: '蛊真人前传', author: '乙' },
+    { name: '捉蛊记', author: '蛊真人' }, // author matches, title does NOT
+    { name: '《蛊真人》', author: '蛊真人' },
+    { name: '蛊真人', author: '佚名' },
+  ]
+  assert.equal(countExactTitleMatches(hits, '蛊真人'), 2)
+  assert.equal(countExactTitleMatches(hits.slice(0, 3), '蛊真人'), 0)
+  assert.equal(countExactTitleMatches(hits, ''), 0)
+  assert.equal(countExactTitleMatches([], '蛊真人'), 0)
+})
+
+test('sortSearchResults and aggregateSearchResults/sortAggregatedSearchGroups pin exact title hits first with secondary tie-breaks', () => {
+  const flatItems = [
+    {
+      key: 'unrelated-top-health',
+      sourceId: 1,
+      bookUrl: 'https://s1.example/a',
+      name: '捉蛊记',
+      author: '蛊真人',
+      healthScore: 99,
+      latencyMs: 50,
+    },
+    {
+      key: 'fanfic-prefix',
+      sourceId: 2,
+      bookUrl: 'https://s2.example/b',
+      name: '蛊真人野史',
+      author: '作者B',
+      healthScore: 95,
+      latencyMs: 80,
+    },
+    {
+      key: 'includes-hit',
+      sourceId: 3,
+      bookUrl: 'https://s3.example/c',
+      name: '大爱仙尊之蛊真人',
+      author: '作者C',
+      healthScore: 98,
+      latencyMs: 40,
+    },
+    {
+      key: 'exact-lower-health',
+      sourceId: 4,
+      bookUrl: 'https://s4.example/d',
+      name: '蛊真人',
+      author: '蛊真人',
+      healthScore: 70,
+      latencyMs: 250,
+    },
+    {
+      key: 'exact-high-health-slow',
+      sourceId: 5,
+      bookUrl: 'https://s5.example/e',
+      name: '《蛊真人》',
+      author: '蛊真人',
+      healthScore: 90,
+      latencyMs: 300,
+    },
+    {
+      key: 'exact-high-health-fast',
+      sourceId: 6,
+      bookUrl: 'https://s6.example/f',
+      name: '蛊真人',
+      author: '蛊真人',
+      healthScore: 90,
+      latencyMs: 120,
+    },
+  ]
+
+  assert.deepEqual(
+    sortSearchResults(flatItems, '蛊真人').map((item) => item.key),
+    [
+      'exact-high-health-fast',
+      'exact-high-health-slow',
+      'exact-lower-health',
+      'fanfic-prefix',
+      'includes-hit',
+      'unrelated-top-health',
+    ],
+  )
+  // Blank query preserves original order
+  assert.deepEqual(
+    sortSearchResults(flatItems, '   ').map((item) => item.key),
+    flatItems.map((item) => item.key),
+  )
+
+  const aggregatedInput = [
+    // Unrelated group with 3 sources and highest health
+    { key: 'u1', sourceId: 10, bookUrl: 'https://a/1', name: '捉蛊记', author: '蛊真人', healthScore: 99, latencyMs: 50 },
+    { key: 'u2', sourceId: 11, bookUrl: 'https://a/2', name: '捉蛊记', author: '蛊真人', healthScore: 98, latencyMs: 60 },
+    { key: 'u3', sourceId: 12, bookUrl: 'https://a/3', name: '捉蛊记', author: '蛊真人', healthScore: 97, latencyMs: 70 },
+    // Fanfic group with 2 sources
+    { key: 'f1', sourceId: 20, bookUrl: 'https://b/1', name: '蛊真人野史', author: '乙', healthScore: 95, latencyMs: 60 },
+    { key: 'f2', sourceId: 21, bookUrl: 'https://b/2', name: '蛊真人野史', author: '乙', healthScore: 94, latencyMs: 70 },
+    // Exact group A: 1 source, higher health
+    { key: 'ea1', sourceId: 30, bookUrl: 'https://c/1', name: '蛊真人', author: '作者A', healthScore: 96, latencyMs: 100 },
+    // Exact group B: 2 sources, lower health (wins tie on rank 0 by sourceCount desc)
+    { key: 'eb1', sourceId: 40, bookUrl: 'https://d/1', name: '蛊真人', author: '蛊真人', healthScore: 70, latencyMs: 300 },
+    { key: 'eb2', sourceId: 41, bookUrl: 'https://d/2', name: '蛊真人', author: '蛊真人', healthScore: 65, latencyMs: 400 },
+  ]
+
+  const rankedGroups = aggregateSearchResults(aggregatedInput, '蛊真人')
+  assert.deepEqual(
+    rankedGroups.map((g) => g.primary.key),
+    ['eb1', 'ea1', 'f1', 'u1'],
+  )
+  assert.equal(countExactTitleMatches(rankedGroups, '蛊真人'), 2)
+
+  // Calling sortAggregatedSearchGroups directly matches aggregateSearchResults(..., query)
+  const unrankedGroups = aggregateSearchResults(aggregatedInput)
+  assert.equal(unrankedGroups[0]?.primary.key, 'u1')
+  assert.deepEqual(
+    sortAggregatedSearchGroups(unrankedGroups, '蛊真人').map((g) => g.primary.key),
+    ['eb1', 'ea1', 'f1', 'u1'],
+  )
+})
+
+test('shouldAutoContinueSearch respects exact hits, hasMore, batch cap, time budget, offset progress, and cancellation', () => {
+  const base = {
+    query: '蛊真人',
+    exactMatchCount: 0,
+    hasMore: true,
+    nextOffset: 30,
+    previousOffset: 0,
+    batchesCompleted: 1,
+    elapsedMs: 1200,
+    cancelled: false,
+  }
+
+  assert.equal(SEARCH_MAX_AUTO_BATCHES, 5)
+  assert.equal(SEARCH_AUTO_TIME_BUDGET_MS, 10_000)
+
+  assert.equal(shouldAutoContinueSearch(base), true)
+  assert.equal(shouldAutoContinueSearch({ ...base, batchesCompleted: 4, nextOffset: 120, previousOffset: 90 }), true)
+  // Stops immediately when an exact title match is found
+  assert.equal(shouldAutoContinueSearch({ ...base, exactMatchCount: 1 }), false)
+  // Stops when no more sources remain
+  assert.equal(shouldAutoContinueSearch({ ...base, hasMore: false }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, nextOffset: null }), false)
+  // Stops if backend fails to advance offset
+  assert.equal(shouldAutoContinueSearch({ ...base, nextOffset: 0, previousOffset: 0 }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, nextOffset: 30, previousOffset: 60 }), false)
+  // Stops at maxAutoBatches (1 initial + 4 extra = 5 total)
+  assert.equal(shouldAutoContinueSearch({ ...base, batchesCompleted: 5 }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, batchesCompleted: 2, maxAutoBatches: 2 }), false)
+  // Stops at soft wall-clock time budget
+  assert.equal(shouldAutoContinueSearch({ ...base, elapsedMs: 10_000 }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, elapsedMs: 10_500 }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, elapsedMs: 2_500, softTimeBudgetMs: 2_000 }), false)
+  // Stops when cancelled, errored, or query is blank
+  assert.equal(shouldAutoContinueSearch({ ...base, cancelled: true }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, hadError: true }), false)
+  assert.equal(shouldAutoContinueSearch({ ...base, query: '   ' }), false)
 })
