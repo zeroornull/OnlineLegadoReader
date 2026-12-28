@@ -571,8 +571,8 @@ class RuleEvaluator internal constructor(
         prebuiltJsVars: Map<String, Any?>?,
     ): String = when {
         inner.startsWith("@get:{", ignoreCase = true) -> replaceGetDirectives(inner)
-        extraVars.containsKey(inner) -> extraVars[inner]?.toString().orEmpty()
         inner == "baseUrl" -> baseUrl
+        inner != "result" && extraVars.containsKey(inner) -> extraVars[inner]?.toString().orEmpty()
         !RuleParser.templateExpressionMayUseJs(inner) &&
             (inner.startsWith("@css:", ignoreCase = true) ||
                 inner.startsWith("@xpath:", ignoreCase = true) ||

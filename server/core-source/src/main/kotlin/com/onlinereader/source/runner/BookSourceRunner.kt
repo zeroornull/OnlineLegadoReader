@@ -408,6 +408,7 @@ class BookSourceRunner internal constructor(
         userCtx: UserSourceContext,
         fetcher: HttpFetcher,
         indentParagraphs: Boolean = false,
+        chapterTitle: String? = null,
     ): ChapterContentResult {
         val rule = source.ruleContent
         if (rule == null || rule.content.isNullOrBlank()) {
@@ -425,6 +426,7 @@ class BookSourceRunner internal constructor(
         val pageContents = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         var extractedTitle: String? = null
+        val fallbackTitle = chapterTitle?.takeIf { it.isNotBlank() }?.trim().orEmpty()
         var nextUrl: String? = chapterUrl
 
         var pageCount = 0
@@ -432,12 +434,25 @@ class BookSourceRunner internal constructor(
             val currentTemplate = nextUrl
             nextUrl = null
 
+            val requestTitle = extractedTitle ?: fallbackTitle
+            val requestVars = mapOf(
+                "title" to requestTitle,
+                "chapter" to linkedMapOf("title" to requestTitle, "url" to currentTemplate),
+            )
             val request = UrlTemplateBuilder.buildRequest(
                 rawTemplate = currentTemplate,
                 source = source,
                 userCtx = userCtx,
                 baseUrl = source.bookSourceUrl,
-                jsEvaluator = createJsEvaluator(source, sourceHash, userCtx, fetcher, bridgeBook, source.bookSourceUrl),
+                jsEvaluator = createJsEvaluator(
+                    source = source,
+                    sourceHash = sourceHash,
+                    userCtx = userCtx,
+                    fetcher = fetcher,
+                    book = bridgeBook,
+                    baseUrl = source.bookSourceUrl,
+                    extraDefaults = requestVars,
+                ),
             )
             val key = normalizePageKey(request.url)
             if (!visitedPages.add(key)) {
@@ -460,32 +475,66 @@ class BookSourceRunner internal constructor(
             val body = response.decodedBody(request.charset)
             val baseUrl = response.finalUrl.ifBlank { request.url }
 
+            val initialTitle = extractedTitle ?: fallbackTitle
+            val initialTitleVars = mapOf(
+                "title" to initialTitle,
+                "chapter" to linkedMapOf("title" to initialTitle, "url" to chapterUrl),
+            )
             val evaluator = RuleEvaluator(
                 sourceHash = sourceHash,
                 userCtx = userCtx,
                 compilerCache = compilerCache,
-                jsEvaluator = createJsEvaluator(source, sourceHash, userCtx, fetcher, bridgeBook, baseUrl, mapOf("src" to body)),
+                jsEvaluator = createJsEvaluator(
+                    source = source,
+                    sourceHash = sourceHash,
+                    userCtx = userCtx,
+                    fetcher = fetcher,
+                    book = bridgeBook,
+                    baseUrl = baseUrl,
+                    extraDefaults = mapOf(
+                        "src" to body,
+                        "title" to initialTitle,
+                        "chapter" to linkedMapOf("title" to initialTitle, "url" to chapterUrl),
+                    ),
+                ),
                 baseUrl = baseUrl,
                 book = bridgeBook,
                 jsBudgetRunner = sharedJsBudgetRunner(),
             )
 
             if (extractedTitle == null && !rule.title.isNullOrBlank()) {
-                extractedTitle = evaluator.getString(rule.title, body, baseUrl).ifBlank { null }
+                extractedTitle = evaluator.getString(
+                    ruleStr = rule.title,
+                    content = body,
+                    baseUrl = baseUrl,
+                    extraVars = initialTitleVars,
+                ).ifBlank { null }
             }
+
+            val effectiveTitle = extractedTitle ?: fallbackTitle
+            val contentVars = mapOf(
+                "title" to effectiveTitle,
+                "chapter" to linkedMapOf("title" to effectiveTitle, "url" to chapterUrl),
+            )
 
             val rawContent = evaluator.getString(
                 ruleStr = rule.content,
                 content = body,
                 baseUrl = baseUrl,
-                extraVars = mapOf("title" to extractedTitle.orEmpty()),
+                extraVars = contentVars,
             )
             if (rawContent.isNotBlank()) {
                 pageContents.add(rawContent)
             }
 
             if (!rule.nextContentUrl.isNullOrBlank()) {
-                val candidate = evaluator.getString(rule.nextContentUrl, body, baseUrl, isUrl = true)
+                val candidate = evaluator.getString(
+                    ruleStr = rule.nextContentUrl,
+                    content = body,
+                    baseUrl = baseUrl,
+                    isUrl = true,
+                    extraVars = contentVars,
+                )
                 if (candidate.isNotBlank()) {
                     val candidateKey = normalizePageKey(candidate)
                     if (candidateKey in visitedPages) {
@@ -569,73 +618,51 @@ class BookSourceRunner internal constructor(
         book: BridgeBook?,
         baseUrl: String,
         extraDefaults: Map<String, Any?> = emptyMap(),
-    ): (String, Map<String, Any?>) -> Any? = { script, vars ->
-        // Rhino is ONLY initialized the first time this lambda is actually invoked.
-        val engine = getOrCreateRhino()
-        val effectiveBaseUrl = (vars["baseUrl"] as? String)?.takeIf { it.isNotBlank() } ?: baseUrl
+    ): (String, Map<String, Any?>) -> Any? {
+        fun buildEvaluator(
+            parentBaseUrl: String,
+            parentDefaults: Map<String, Any?>,
+        ): (String, Map<String, Any?>) -> Any? = { script, vars ->
+            // Rhino is ONLY initialized the first time this lambda is actually invoked.
+            val engine = getOrCreateRhino()
+            val effectiveBaseUrl = (vars["baseUrl"] as? String)?.takeIf { it.isNotBlank() } ?: parentBaseUrl
 
-        val mergedVars = LinkedHashMap<String, Any?>(extraDefaults.size + vars.size + 2)
-        mergedVars.putAll(extraDefaults)
-        mergedVars.putAll(vars)
-        mergedVars.putIfAbsent("baseUrl", effectiveBaseUrl)
-        if (book != null) mergedVars.putIfAbsent("book", book)
+            val mergedVars = LinkedHashMap<String, Any?>(parentDefaults.size + vars.size + 2)
+            mergedVars.putAll(parentDefaults)
+            mergedVars.putAll(vars)
+            mergedVars["baseUrl"] = effectiveBaseUrl
+            if (book != null) mergedVars.putIfAbsent("book", book)
 
-        lateinit var selfJsEvaluator: (String, Map<String, Any?>) -> Any?
-        selfJsEvaluator = { nestedScript, nestedVars ->
-            val nestedCtx = SourceExecutionContext(
-                java = DefaultJavaBridge(
-                    bookSource = source,
-                    userCtx = userCtx,
-                    fetcher = fetcher,
-                    compilerCache = compilerCache,
-                    sourceHash = sourceHash,
-                    currentContent = nestedVars["result"],
-                    currentBaseUrl = (nestedVars["baseUrl"] as? String) ?: effectiveBaseUrl,
-                    book = book,
-                    jsEvaluator = selfJsEvaluator,
-                    maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
-                    logListener = jsLogListener,
-                ),
+            val selfJsEvaluator = buildEvaluator(effectiveBaseUrl, mergedVars)
+            val javaBridge = DefaultJavaBridge(
+                bookSource = source,
+                userCtx = userCtx,
+                fetcher = fetcher,
+                compilerCache = compilerCache,
+                sourceHash = sourceHash,
+                currentContent = mergedVars["result"],
+                currentBaseUrl = effectiveBaseUrl,
+                book = book,
+                jsEvaluator = selfJsEvaluator,
+                maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
+                logListener = jsLogListener,
+            )
+            val execCtx = SourceExecutionContext(
+                java = javaBridge,
                 source = DefaultSourceBridge(source, userCtx),
                 cookie = DefaultCookieBridge(userCtx),
                 cache = userCtx.cacheBridge,
-                variables = nestedVars,
+                variables = mergedVars,
             )
+
             engine.evaluate(
-                script = nestedScript,
-                context = nestedCtx,
+                script = script,
+                context = execCtx,
                 sourceHash = sourceHash,
                 jsLib = source.jsLib,
             )
         }
-
-        val javaBridge = DefaultJavaBridge(
-            bookSource = source,
-            userCtx = userCtx,
-            fetcher = fetcher,
-            compilerCache = compilerCache,
-            sourceHash = sourceHash,
-            currentContent = mergedVars["result"],
-            currentBaseUrl = effectiveBaseUrl,
-            book = book,
-            jsEvaluator = selfJsEvaluator,
-            maxHttpCallsPerScript = engine.maxHttpCallsPerScript,
-            logListener = jsLogListener,
-        )
-        val execCtx = SourceExecutionContext(
-            java = javaBridge,
-            source = DefaultSourceBridge(source, userCtx),
-            cookie = DefaultCookieBridge(userCtx),
-            cache = userCtx.cacheBridge,
-            variables = mergedVars,
-        )
-
-        engine.evaluate(
-            script = script,
-            context = execCtx,
-            sourceHash = sourceHash,
-            jsLib = source.jsLib,
-        )
+        return buildEvaluator(baseUrl, extraDefaults)
     }
 
     private fun createBridgeBook(source: BookSource, bookUrl: String, userCtx: UserSourceContext): BridgeBook {

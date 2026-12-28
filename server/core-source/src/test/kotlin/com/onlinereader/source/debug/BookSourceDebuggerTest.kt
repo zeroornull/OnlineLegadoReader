@@ -397,4 +397,78 @@ class BookSourceDebuggerTest {
             assertFalse(step.jsLogs.any { secret in it }, "jsLogs leaked '$secret': ${step.jsLogs}")
         }
     }
+
+    @Test
+    fun `debugChain and debugChapterContent pass chapter title into nested js mustache content rule`() {
+        val nestedTitleRule = """
+            @js:
+            var lr = String(result);
+            lr.replace(/({{n=(t=title.match(/\S+$/)[0].replace(/[*$|?+\\\^\[\](){}/]/g,".?")).replace(/^(正文[^\u4e00-\u9fa5A-Za-z]*|第?[一二三四五六七八九十百千万〇零0-9]+[章节回話话\s：:.．,，、]*)+/,""),n!=t&&/\S/.test(n)?"(?:第?\\s*[一二三四五六七八九十百千万〇零0-9]+\\s*[章节回話话：:.．,，、]*\\s*"+n+"|"+t+")":t}})/g, "⚙️$1⚙️");
+        """.trimIndent()
+
+        val source = chainSource.copy(
+            ruleContent = ContentRule(
+                title = null,
+                content = nestedTitleRule,
+            ),
+        )
+        val fetcher = HttpFetcher { req ->
+            when {
+                req.url.contains("/search?") -> HttpResponseData(
+                    req.url,
+                    200,
+                    body = """<div class="book"><a class="title" href="/book/1">现代拂晓</a></div>""",
+                )
+                req.url.endsWith("/book/1") -> HttpResponseData(
+                    req.url,
+                    200,
+                    body = """<h1>现代拂晓</h1><a class="toc" href="/book/1/toc">目录</a>""",
+                )
+                req.url.endsWith("/book/1/toc") -> HttpResponseData(
+                    req.url,
+                    200,
+                    body = """<ul class="toc"><li><a href="/ch/1">免费 自序 一个站在近代门槛上的王朝</a></li></ul>""",
+                )
+                req.url.endsWith("/ch/1") -> HttpResponseData(
+                    req.url,
+                    200,
+                    body = """<html><body><p>一个站在近代门槛上的王朝</p><p>正文开始。</p></body></html>""",
+                )
+                req.url.endsWith("/ch/0") -> HttpResponseData(
+                    req.url,
+                    200,
+                    body = """<html><body><p>版权信息</p><p>出版说明。</p></body></html>""",
+                )
+                else -> HttpResponseData(req.url, 404, body = "missing")
+            }
+        }
+
+        val debugger = BookSourceDebugger()
+        val chainTrace = debugger.debugChain(
+            source = source,
+            keyword = "现代拂晓",
+            userCtx = UserSourceContext(userId = 1L),
+            fetcher = fetcher,
+        )
+        assertTrue(chainTrace.ok, "Expected chain trace ok, steps: ${chainTrace.steps}")
+        val contentStep = chainTrace.steps.last()
+        assertEquals(DebugStage.CONTENT, contentStep.stage)
+        assertTrue(
+            contentStep.sampleItems.any { it.contains("⚙️一个站在近代门槛上的王朝⚙️") },
+            "Expected matched chapter title in samples: ${contentStep.sampleItems}",
+        )
+
+        val singleTrace = debugger.debugChapterContent(
+            source = source,
+            chapterUrl = "https://debug.synthetic.test/ch/0",
+            userCtx = UserSourceContext(userId = 2L),
+            fetcher = fetcher,
+            chapterTitle = "免费 版权信息",
+        )
+        assertTrue(singleTrace.ok, "Expected single content trace ok, steps: ${singleTrace.steps}")
+        assertTrue(
+            singleTrace.steps.single().sampleItems.any { it.contains("⚙️版权信息⚙️") },
+            "Expected matched chapter title in single trace samples: ${singleTrace.steps.single().sampleItems}",
+        )
+    }
 }

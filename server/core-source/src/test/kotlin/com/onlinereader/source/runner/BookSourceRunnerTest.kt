@@ -1098,4 +1098,116 @@ class BookSourceRunnerTest {
             }
         }
     }
+
+    @Test
+    fun `getChapterContent binds chapterTitle into nested js mustache regex templates nested java getString and nextContentUrl`() {
+        val nestedLine62Rule = """
+            @js:
+            var lr = String(result);
+            lr = lr.replace(/({{n=(t=title.match(/\S+$/)[0].replace(/[*$|?+\\\^\[\](){}/]/g,".?")).replace(/^(正文[^\u4e00-\u9fa5A-Za-z]*|第?[一二三四五六七八九十百千万〇零0-9]+[章节回話话\s：:.．,，、]*)+/,""),n!=t&&/\S/.test(n)?"(?:第?\\s*[一二三四五六七八九十百千万〇零0-9]+\\s*[章节回話话：:.．,，、]*\\s*"+n+"|"+t+")":t}})/g, "⚙️$1⚙️");
+            var innerTitle = java.getString("@js:/{{title.match(/\\S+$/)[0]}}/.source");
+            var innerChapterTitle = java.getString("@js:String(chapter.title) + '|' + String(chapter.url)");
+            lr + "\nINNER=" + innerTitle + "\nCH=" + innerChapterTitle;
+        """.trimIndent()
+
+        val baseContentRule = ContentRule(
+            title = null,
+            content = nestedLine62Rule,
+            nextContentUrl = """@js:result.indexOf("page=1") >= 0 ? (baseUrl + "?seen=" + encodeURIComponent(title) + "&ch=" + encodeURIComponent(chapter.title)) : "" """,
+        )
+        val sourceWithoutTitleRule = syntheticHtmlSource.copy(ruleContent = baseContentRule)
+        val sourceWithBlankTitleRule = sourceWithoutTitleRule.copy(
+            ruleContent = baseContentRule.copy(title = "h1.missing@text"),
+        )
+        val sourceWithMatchingTitleRule = sourceWithoutTitleRule.copy(
+            ruleContent = baseContentRule.copy(title = "h1.page-title@text", nextContentUrl = null),
+        )
+
+        val seenUrls = mutableListOf<String>()
+        val fetcher = HttpFetcher { req ->
+            seenUrls.add(req.url)
+            when {
+                req.url.endsWith("/ch/1") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body><p>一个站在近代门槛上的王朝</p><p>page=1</p></body></html>""",
+                )
+                req.url.contains("?seen=") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body><p>第二页正文</p></body></html>""",
+                )
+                req.url.endsWith("/ch/0") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body><p>版权信息</p><p>示例正文</p></body></html>""",
+                )
+                req.url.endsWith("/ch/override") -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body><h1 class="page-title">HTML标题</h1><p>HTML标题正文</p></body></html>""",
+                )
+                else -> HttpResponseData(req.url, statusCode = 404, body = "")
+            }
+        }
+
+        BookSourceRunner().use { runner ->
+            val prefaceTitle = "免费 自序 一个站在近代门槛上的王朝"
+            val res1 = runner.getChapterContent(
+                source = sourceWithoutTitleRule,
+                chapterUrl = "https://synthetic.test/ch/1",
+                userCtx = UserSourceContext(userId = 1L),
+                fetcher = fetcher,
+                chapterTitle = prefaceTitle,
+            )
+            assertEquals(2, res1.pageCount)
+            assertTrue(res1.content.contains("⚙️一个站在近代门槛上的王朝⚙️"), "Actual content: ${res1.content}")
+            assertTrue(res1.content.contains("INNER=一个站在近代门槛上的王朝"), "Actual content: ${res1.content}")
+            assertTrue(res1.content.contains("CH=$prefaceTitle|https://synthetic.test/ch/1"), "Actual content: ${res1.content}")
+            assertTrue(
+                seenUrls.any { it.contains("seen=") && it.contains("ch=") },
+                "Expected nextContentUrl to receive title and chapter.title, got: $seenUrls",
+            )
+            val nextUrl = seenUrls.first { it.contains("seen=") }
+            assertTrue(nextUrl.contains("%E5%85%8D%E8%B4%B9"), "Expected encoded chapterTitle in nextUrl: $nextUrl")
+
+            // ruleContent.title present but matching blank ("") still falls back to chapterTitle
+            val res0 = runner.getChapterContent(
+                source = sourceWithBlankTitleRule,
+                chapterUrl = "https://synthetic.test/ch/0",
+                userCtx = UserSourceContext(userId = 2L),
+                fetcher = fetcher,
+                chapterTitle = "免费 版权信息",
+            )
+            assertTrue(res0.content.contains("⚙️版权信息⚙️"), "Actual content: ${res0.content}")
+            assertTrue(res0.content.contains("INNER=版权信息"), "Actual content: ${res0.content}")
+
+            // Non-blank extracted ruleContent.title takes precedence over chapterTitle
+            val resOverride = runner.getChapterContent(
+                source = sourceWithMatchingTitleRule,
+                chapterUrl = "https://synthetic.test/ch/override",
+                userCtx = UserSourceContext(userId = 3L),
+                fetcher = fetcher,
+                chapterTitle = "TOC标题",
+            )
+            assertEquals("HTML标题", resOverride.title)
+            assertTrue(resOverride.content.contains("⚙️HTML标题⚙️"), "Actual content: ${resOverride.content}")
+            assertTrue(resOverride.content.contains("INNER=HTML标题"), "Actual content: ${resOverride.content}")
+
+            // Genuinely empty title must NOT swallow the nested Rhino TypeError
+            val err = assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(
+                    source = sourceWithBlankTitleRule,
+                    chapterUrl = "https://synthetic.test/ch/0",
+                    userCtx = UserSourceContext(userId = 4L),
+                    fetcher = fetcher,
+                    chapterTitle = "",
+                )
+            }
+            assertTrue(
+                err.message.orEmpty().contains("Nested Rhino evaluation failed"),
+                "Expected Nested Rhino evaluation failed, got: ${err.message}",
+            )
+        }
+    }
 }
