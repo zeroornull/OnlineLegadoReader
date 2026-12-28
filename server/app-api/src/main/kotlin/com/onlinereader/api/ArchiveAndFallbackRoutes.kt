@@ -928,7 +928,18 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 val count = (req.count ?: DEFAULT_CACHE_AFTER_COUNT).coerceIn(1, MAX_CACHE_CHAPTERS)
                 readableEntries.filter { it.index >= startIdx }.take(count)
             }
-            "ALL_UNCACHED" -> readableEntries.take(MAX_CACHE_CHAPTERS)
+            "ALL_UNCACHED" -> {
+                val startIdx = req.startIndex.coerceAtLeast(0)
+                val dedupedSorted = readableEntries
+                    .distinctBy { it.index }
+                    .sortedBy { it.index }
+                if (startIdx == 0) {
+                    dedupedSorted.take(MAX_CACHE_CHAPTERS)
+                } else {
+                    val (fromStart, beforeStart) = dedupedSorted.partition { it.index >= startIdx }
+                    (fromStart + beforeStart).take(MAX_CACHE_CHAPTERS)
+                }
+            }
             "RETRY_FAILED" -> {
                 val readableByIndex = readableEntries.associateBy { it.index }
                 val seen = LinkedHashSet<Int>()
@@ -1029,6 +1040,9 @@ internal fun Route.registerArchiveAndFallbackRoutes(
         val tocKey = buildTocCacheKey(ctx, principal.userId)
         // Never trigger a live network crawl on status polling; read cached TOC only.
         val cachedToc = services.chapterCache.getToc(tocKey)
+        // Snapshot job status before scanning cache entries so observing running=false
+        // guarantees all writes/pins from that job are already visible in the counts.
+        val jobStatus = services.bookCacheJobRunner.status(jobKey)?.toDto()
 
         val cachedCount: Int
         val pinnedCount: Int
@@ -1043,8 +1057,20 @@ internal fun Route.registerArchiveAndFallbackRoutes(
             for (entry in readableEntries) {
                 uniqueChapterKeys.add(buildChapterCacheKey(ctx, entry.url, principal.userId))
             }
-            cachedCount = services.chapterCache.countCachedChapters(uniqueChapterKeys)
-            pinnedCount = uniqueChapterKeys.count { services.chapterCache.isPinned(it, pinOwner) }
+            // Single pass per key checks isPinned first so a chapter written+pinned mid-poll
+            // cannot be counted as pinned without also being counted as cached (TOCTOU race).
+            var cached = 0
+            var pinned = 0
+            for (key in uniqueChapterKeys) {
+                if (services.chapterCache.isPinned(key, pinOwner)) {
+                    pinned++
+                    cached++
+                } else if (services.chapterCache.hasChapter(key)) {
+                    cached++
+                }
+            }
+            cachedCount = cached
+            pinnedCount = pinned
             totalCount = readableEntries.size
         }
 
@@ -1055,7 +1081,7 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 cachedCount = cachedCount,
                 pinnedCount = pinnedCount,
                 totalCount = totalCount,
-                job = services.bookCacheJobRunner.status(jobKey)?.toDto(),
+                job = jobStatus,
             ),
         )
     }
