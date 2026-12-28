@@ -167,6 +167,18 @@ class BridgeElement internal constructor(
 
     fun parent(): BridgeElement? = element?.parent()?.let { BridgeNodeRegistry.create(it) }
 
+    fun parents(): ArrayList<BridgeElement> {
+        val el = element ?: return ArrayList()
+        return el.parents().mapTo(ArrayList()) { BridgeNodeRegistry.create(it) }
+    }
+
+    fun sameNode(other: Any?): Boolean {
+        if (other !is BridgeElement) return false
+        val selfRaw = BridgeNodeRegistry.unwrap(this) ?: return false
+        val otherRaw = BridgeNodeRegistry.unwrap(other) ?: return false
+        return selfRaw === otherRaw
+    }
+
     override fun toString(): String = when {
         element != null -> element.outerHtml()
         rawNode is Elements -> rawNode.outerHtml()

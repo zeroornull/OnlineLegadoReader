@@ -11,6 +11,9 @@ import com.onlinereader.source.bridge.BridgeNodeRegistry
 import com.onlinereader.source.bridge.RuleCompilerCache
 import com.onlinereader.source.bridge.SourceExecutionContext
 import com.onlinereader.source.http.UserSourceContext
+import com.onlinereader.source.rhino.RhinoExecutionException
+import com.onlinereader.source.rhino.RhinoExecutionState
+import com.onlinereader.source.rhino.RhinoTimeoutException
 import com.onlinereader.source.url.UrlTemplateBuilder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,20 +27,38 @@ import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import org.seimicrawler.xpath.JXDocument
 import org.seimicrawler.xpath.JXNode
+import java.util.concurrent.TimeUnit
 import java.util.regex.Matcher
 
 /**
  * Evaluates Legado 3.0 rules against HTML, JSON, Elements, or Regex match nodes.
  * Pure CSS/XPath/JSONPath/Regex rules short-circuit completely without instantiating Rhino.
  */
-class RuleEvaluator(
+class RuleEvaluator internal constructor(
     private val sourceHash: String,
     private val userCtx: UserSourceContext,
-    private val compilerCache: RuleCompilerCache = RuleCompilerCache(),
-    private val jsEvaluator: ((script: String, vars: Map<String, Any?>) -> Any?)? = null,
-    private val baseUrl: String = "",
-    private val book: BridgeBook? = null,
+    private val compilerCache: RuleCompilerCache,
+    private val jsEvaluator: ((script: String, vars: Map<String, Any?>) -> Any?)?,
+    private val baseUrl: String,
+    private val book: BridgeBook?,
+    private val jsBudgetRunner: ((() -> Any?) -> Any?)?,
 ) {
+    constructor(
+        sourceHash: String,
+        userCtx: UserSourceContext,
+        compilerCache: RuleCompilerCache = RuleCompilerCache(),
+        jsEvaluator: ((script: String, vars: Map<String, Any?>) -> Any?)? = null,
+        baseUrl: String = "",
+        book: BridgeBook? = null,
+    ) : this(
+        sourceHash = sourceHash,
+        userCtx = userCtx,
+        compilerCache = compilerCache,
+        jsEvaluator = jsEvaluator,
+        baseUrl = baseUrl,
+        book = book,
+        jsBudgetRunner = null,
+    )
     /**
      * Wraps a single matched item (Jsoup Element, JSON value, or Regex match groups).
      */
@@ -194,7 +215,32 @@ class RuleEvaluator(
                     vars["result"] = wrapForJs(current)
                     vars["baseUrl"] = baseUrl
                     if (book != null) vars.putIfAbsent("book", book)
-                    evaluator(stage.script, vars)
+                    val spans = if (stage.script.contains("{{")) {
+                        RuleParser.findJsInlineTemplates(stage.script)
+                    } else {
+                        emptyList()
+                    }
+                    if (spans.isEmpty()) {
+                        evaluator(stage.script, vars)
+                    } else {
+                        val runWithTemplates: () -> Any? = {
+                            val expanded = expandJsInlineTemplates(
+                                script = stage.script,
+                                spans = spans,
+                                content = current,
+                                baseUrl = baseUrl,
+                                extraVars = extraVars,
+                                jsVars = vars,
+                                evaluator = evaluator,
+                            )
+                            evaluator(expanded, vars)
+                        }
+                        if (jsBudgetRunner != null) {
+                            jsBudgetRunner.invoke(runWithTemplates)
+                        } else {
+                            runWithTemplates()
+                        }
+                    }
                 }
             }
         }
@@ -432,6 +478,62 @@ class RuleEvaluator(
         return true
     }
 
+    private fun expandJsInlineTemplates(
+        script: String,
+        spans: List<RuleParser.TemplateSpan>,
+        content: Any?,
+        baseUrl: String,
+        extraVars: Map<String, Any?>,
+        jsVars: Map<String, Any?>,
+        evaluator: (String, Map<String, Any?>) -> Any?,
+    ): String {
+        if (spans.size > MAX_JS_TEMPLATES) {
+            throw RhinoExecutionException("JS rule exceeds maximum inline template count ($MAX_JS_TEMPLATES)")
+        }
+        val prevDepth = jsTemplateDepth.get()
+        if (prevDepth >= MAX_JS_TEMPLATE_DEPTH) {
+            throw RhinoExecutionException("Maximum nested JS template expansion depth ($MAX_JS_TEMPLATE_DEPTH) exceeded")
+        }
+        val localDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DEFAULT_JS_TEMPLATE_TIMEOUT_MS)
+        val effectiveDeadline = RhinoExecutionState.currentDeadlineNanos()?.let { minOf(it, localDeadline) } ?: localDeadline
+
+        jsTemplateDepth.set(prevDepth + 1)
+        try {
+            val sb = StringBuilder(script.length + 32)
+            var cursor = 0
+            for (span in spans) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw RhinoTimeoutException("JS inline template expansion interrupted")
+                }
+                if (System.nanoTime() > effectiveDeadline) {
+                    throw RhinoTimeoutException("JS inline template expansion timed out")
+                }
+                sb.append(script, cursor, span.start)
+                val value = evalTemplateSpan(
+                    inner = span.inner.trim(),
+                    content = content,
+                    baseUrl = baseUrl,
+                    extraVars = extraVars,
+                    evaluator = evaluator,
+                    prebuiltJsVars = jsVars,
+                )
+                if (sb.length + value.length + (script.length - span.endExclusive) > MAX_EXPANDED_JS_SCRIPT_LENGTH) {
+                    throw RhinoExecutionException("Expanded JS rule exceeds maximum length ($MAX_EXPANDED_JS_SCRIPT_LENGTH)")
+                }
+                sb.append(value)
+                cursor = span.endExclusive
+            }
+            sb.append(script, cursor, script.length)
+            return sb.toString()
+        } finally {
+            if (prevDepth == 0) {
+                jsTemplateDepth.remove()
+            } else {
+                jsTemplateDepth.set(prevDepth)
+            }
+        }
+    }
+
     private fun renderInlineTemplates(
         pattern: String,
         content: Any?,
@@ -445,40 +547,56 @@ class RuleEvaluator(
         var cursor = 0
         for (span in spans) {
             sb.append(pattern, cursor, span.start)
-            val inner = span.inner.trim()
-            val value = when {
-                inner.startsWith("@get:{", ignoreCase = true) -> replaceGetDirectives(inner)
-                extraVars.containsKey(inner) -> extraVars[inner]?.toString().orEmpty()
-                inner == "baseUrl" -> baseUrl
-                !RuleParser.templateExpressionMayUseJs(inner) &&
-                    (inner.startsWith("@css:", ignoreCase = true) ||
-                        inner.startsWith("@xpath:", ignoreCase = true) ||
-                        inner.startsWith("@json:", ignoreCase = true) ||
-                        inner.startsWith("@regex:", ignoreCase = true) ||
-                        inner.startsWith("@@") ||
-                        inner.startsWith("$.") ||
-                        inner.startsWith("$[") ||
-                        inner.startsWith("//") ||
-                        inner.startsWith("./") ||
-                        inner.contains('@')) -> {
-                    getString(inner, content, baseUrl, isUrl = false, extraVars = extraVars)
-                }
-                jsEvaluator != null -> {
-                    val code = if (inner.startsWith("js:", ignoreCase = true)) inner.substring(3) else inner
-                    val vars = LinkedHashMap<String, Any?>(extraVars.size + 4)
-                    vars.putAll(extraVars)
-                    vars["result"] = wrapForJs(content)
-                    vars["baseUrl"] = baseUrl
-                    if (book != null) vars.putIfAbsent("book", book)
-                    jsEvaluator(code, vars)?.toString().orEmpty()
-                }
-                else -> ""
-            }
+            val value = evalTemplateSpan(
+                inner = span.inner.trim(),
+                content = content,
+                baseUrl = baseUrl,
+                extraVars = extraVars,
+                evaluator = jsEvaluator,
+                prebuiltJsVars = null,
+            )
             sb.append(value)
             cursor = span.endExclusive
         }
         sb.append(pattern, cursor, pattern.length)
         return sb.toString()
+    }
+
+    private fun evalTemplateSpan(
+        inner: String,
+        content: Any?,
+        baseUrl: String,
+        extraVars: Map<String, Any?>,
+        evaluator: ((String, Map<String, Any?>) -> Any?)?,
+        prebuiltJsVars: Map<String, Any?>?,
+    ): String = when {
+        inner.startsWith("@get:{", ignoreCase = true) -> replaceGetDirectives(inner)
+        extraVars.containsKey(inner) -> extraVars[inner]?.toString().orEmpty()
+        inner == "baseUrl" -> baseUrl
+        !RuleParser.templateExpressionMayUseJs(inner) &&
+            (inner.startsWith("@css:", ignoreCase = true) ||
+                inner.startsWith("@xpath:", ignoreCase = true) ||
+                inner.startsWith("@json:", ignoreCase = true) ||
+                inner.startsWith("@regex:", ignoreCase = true) ||
+                inner.startsWith("@@") ||
+                inner.startsWith("$.") ||
+                inner.startsWith("$[") ||
+                inner.startsWith("//") ||
+                inner.startsWith("./") ||
+                inner.contains('@')) -> {
+            getString(inner, content, baseUrl, isUrl = false, extraVars = extraVars)
+        }
+        evaluator != null -> {
+            val code = if (inner.startsWith("js:", ignoreCase = true)) inner.substring(3) else inner
+            val vars = prebuiltJsVars ?: LinkedHashMap<String, Any?>(extraVars.size + 4).apply {
+                putAll(extraVars)
+                this["result"] = wrapForJs(content)
+                this["baseUrl"] = baseUrl
+                if (book != null) putIfAbsent("book", book)
+            }
+            evaluator(code, vars)?.toString().orEmpty()
+        }
+        else -> ""
     }
 
     private fun renderJsonBraceTemplates(pattern: String, content: Any?): String {
@@ -1115,6 +1233,13 @@ class RuleEvaluator(
     }
 
     companion object {
+        const val MAX_JS_TEMPLATE_DEPTH: Int = 4
+        const val MAX_JS_TEMPLATES: Int = 64
+        const val MAX_EXPANDED_JS_SCRIPT_LENGTH: Int = 262_144
+        const val DEFAULT_JS_TEMPLATE_TIMEOUT_MS: Long = 2_000L
+
+        private val jsTemplateDepth: ThreadLocal<Int> = ThreadLocal.withInitial { 0 }
+
         private val JSON_PATH_CONFIG: Configuration = Configuration.defaultConfiguration()
             .addOptions(Option.SUPPRESS_EXCEPTIONS)
 

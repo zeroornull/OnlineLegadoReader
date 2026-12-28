@@ -130,6 +130,8 @@ class BookSourceRunner internal constructor(
                 extraDefaults = mapOf("key" to keyword, "page" to page, "src" to body),
             ),
             baseUrl = baseUrl,
+            book = null,
+            jsBudgetRunner = sharedJsBudgetRunner(),
         )
 
         val items = evaluator.getElements(rule.bookList, body, baseUrl, extraVars = mapOf("key" to keyword, "page" to page))
@@ -201,6 +203,8 @@ class BookSourceRunner internal constructor(
             compilerCache = compilerCache,
             jsEvaluator = createJsEvaluator(source, sourceHash, userCtx, fetcher, null, baseUrl, mapOf("page" to page, "src" to body)),
             baseUrl = baseUrl,
+            book = null,
+            jsBudgetRunner = sharedJsBudgetRunner(),
         )
 
         val items = evaluator.getElements(bookListRule, body, baseUrl)
@@ -259,6 +263,7 @@ class BookSourceRunner internal constructor(
             jsEvaluator = createJsEvaluator(source, sourceHash, userCtx, fetcher, bridgeBook, baseUrl, mapOf("src" to body)),
             baseUrl = baseUrl,
             book = bridgeBook,
+            jsBudgetRunner = sharedJsBudgetRunner(),
         )
 
         val root: Any = if (!rule.init.isNullOrBlank()) {
@@ -348,6 +353,7 @@ class BookSourceRunner internal constructor(
                 jsEvaluator = jsRunner,
                 baseUrl = baseUrl,
                 book = bridgeBook,
+                jsBudgetRunner = sharedJsBudgetRunner(),
             )
 
             val elements = evaluator.getElements(
@@ -461,6 +467,7 @@ class BookSourceRunner internal constructor(
                 jsEvaluator = createJsEvaluator(source, sourceHash, userCtx, fetcher, bridgeBook, baseUrl, mapOf("src" to body)),
                 baseUrl = baseUrl,
                 book = bridgeBook,
+                jsBudgetRunner = sharedJsBudgetRunner(),
             )
 
             if (extractedTitle == null && !rule.title.isNullOrBlank()) {
@@ -550,6 +557,9 @@ class BookSourceRunner internal constructor(
         }
         return lastResponse ?: throw (lastError ?: IllegalStateException("Fetch failed for ${request.url}"))
     }
+
+    private fun sharedJsBudgetRunner(): ((() -> Any?) -> Any?) =
+        { block -> getOrCreateRhino().runWithSharedBudget(block = block) }
 
     private fun createJsEvaluator(
         source: BookSource,

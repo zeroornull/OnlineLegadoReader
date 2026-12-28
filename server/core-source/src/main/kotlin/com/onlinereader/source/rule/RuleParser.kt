@@ -440,6 +440,11 @@ object RuleParser {
 
     data class TemplateSpan(val start: Int, val endExclusive: Int, val inner: String)
 
+    /**
+     * Finds Legado `{{...}}` inline template spans inside non-JS rule strings (URLs, CSS, JSON, etc.).
+     * Respects quotes, nested `{}`/`{{}}`, and JS regex literals (with `[...]` classes and `\` escapes)
+     * inside JS-like template bodies without misreading XPath root/wildcard selectors as comments.
+     */
     fun findInlineTemplates(input: String): List<TemplateSpan> {
         if (!input.contains("{{")) return emptyList()
         val spans = mutableListOf<TemplateSpan>()
@@ -447,67 +452,733 @@ object RuleParser {
         while (idx < input.length - 1) {
             val open = input.indexOf("{{", idx)
             if (open < 0) break
-            var cursor = open + 2
-            var depth = 1
-            var singleBraceDepth = 0
-            var inSingle = false
-            var inDouble = false
-            var escaped = false
-            while (cursor < input.length && depth > 0) {
-                val ch = input[cursor]
+            val close = findTemplateCloseIndex(input, open + 2, jsContext = false) ?: break
+            spans.add(TemplateSpan(open, close + 2, input.substring(open + 2, close)))
+            idx = close + 2
+        }
+        return spans
+    }
+
+    /**
+     * Finds Legado `{{...}}` inline template spans inside `@js:` / `<js>` script source.
+     * - Skips `{{` inside JS line/block comments and string/template literals (`'...'`, `"..."`, `` `...` ``).
+     * - Tracks outer JS regex literals `/.../` (respecting `\` escapes and `[...]` character classes) so quotes
+     *   inside regexes do not hide later templates, while STILL expanding `{{...}}` placed inside regex literals
+     *   outside `[...]` character classes (Legado 3.0 pattern).
+     * - Leaves plain JS blocks like `catch(e){}}`, `if(a){if(b){x=1}}`, and empty `{{}}` untouched.
+     */
+    fun findJsInlineTemplates(script: String): List<TemplateSpan> {
+        if (!script.contains("{{")) return emptyList()
+        val spans = mutableListOf<TemplateSpan>()
+        val len = script.length
+        var idx = 0
+
+        var inSingle = false
+        var inDouble = false
+        var inTemplate = false
+        var inLineComment = false
+        var inBlockComment = false
+        var inRegex = false
+        var inRegexCharClass = false
+        var escaped = false
+        var regexCanFollow = true
+        var afterDot = false
+        var lastControlKeyword = false
+        val controlParenStack = ArrayDeque<Boolean>()
+        val templateExprBraceDepths = ArrayDeque<Int>()
+
+        while (idx < len) {
+            val ch = script[idx]
+
+            if (inLineComment) {
+                if (ch == '\n' || ch == '\r') {
+                    inLineComment = false
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                idx++
+                continue
+            }
+
+            if (inBlockComment) {
+                if (ch == '*' && idx + 1 < len && script[idx + 1] == '/') {
+                    inBlockComment = false
+                    idx += 2
+                    continue
+                }
+                idx++
+                continue
+            }
+
+            if (inSingle) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '\'') {
+                    inSingle = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                idx++
+                continue
+            }
+
+            if (inDouble) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inDouble = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                idx++
+                continue
+            }
+
+            if (inTemplate) {
+                if (escaped) {
+                    escaped = false
+                    idx++
+                    continue
+                }
+                if (ch == '\\') {
+                    escaped = true
+                    idx++
+                    continue
+                }
+                if (ch == '`') {
+                    inTemplate = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                    idx++
+                    continue
+                }
+                if (ch == '$' && idx + 1 < len && script[idx + 1] == '{') {
+                    inTemplate = false
+                    templateExprBraceDepths.addLast(1)
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    idx += 2
+                    continue
+                }
+                idx++
+                continue
+            }
+
+            if (inRegex) {
+                if (escaped) {
+                    escaped = false
+                    idx++
+                    continue
+                }
+                if (ch == '\\') {
+                    escaped = true
+                    idx++
+                    continue
+                }
+                if (inRegexCharClass) {
+                    if (ch == ']') {
+                        inRegexCharClass = false
+                    } else if (ch == '\n' || ch == '\r') {
+                        inRegex = false
+                        inRegexCharClass = false
+                        regexCanFollow = true
+                        afterDot = false
+                        lastControlKeyword = false
+                    }
+                    idx++
+                    continue
+                }
+                if (ch == '[') {
+                    inRegexCharClass = true
+                    idx++
+                    continue
+                }
+                if (ch == '{' && idx + 1 < len && script[idx + 1] == '{') {
+                    val close = findTemplateCloseIndex(script, idx + 2, jsContext = true)
+                    if (close != null) {
+                        val inner = script.substring(idx + 2, close)
+                        if (inner.isNotBlank()) {
+                            spans.add(TemplateSpan(idx, close + 2, inner))
+                        }
+                        idx = close + 2
+                        continue
+                    }
+                    idx += 2
+                    continue
+                }
+                if (ch == '/') {
+                    inRegex = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                    idx++
+                    continue
+                }
+                if (ch == '\n' || ch == '\r') {
+                    inRegex = false
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    idx++
+                    continue
+                }
+                idx++
+                continue
+            }
+
+            // Normal JS token position (outside strings, comments, regexes)
+            if (ch.isWhitespace()) {
+                idx++
+                continue
+            }
+
+            if (ch == '/' && idx + 1 < len) {
+                val next = script[idx + 1]
+                if (next == '/') {
+                    inLineComment = true
+                    idx += 2
+                    continue
+                }
+                if (next == '*') {
+                    inBlockComment = true
+                    idx += 2
+                    continue
+                }
+            }
+
+            if (ch == '\'') {
+                inSingle = true
+                idx++
+                continue
+            }
+            if (ch == '"') {
+                inDouble = true
+                idx++
+                continue
+            }
+            if (ch == '`') {
+                inTemplate = true
+                idx++
+                continue
+            }
+
+            if (ch == '{' && idx + 1 < len && script[idx + 1] == '{' && templateExprBraceDepths.isEmpty()) {
+                val close = findTemplateCloseIndex(script, idx + 2, jsContext = true)
+                if (close != null) {
+                    val inner = script.substring(idx + 2, close)
+                    if (inner.isNotBlank()) {
+                        spans.add(TemplateSpan(idx, close + 2, inner))
+                    }
+                    idx = close + 2
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    continue
+                }
+                idx += 2
+                continue
+            }
+
+            if (ch == '/' && regexCanFollow) {
+                inRegex = true
+                inRegexCharClass = false
+                escaped = false
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == '{') {
+                if (templateExprBraceDepths.isNotEmpty()) {
+                    templateExprBraceDepths.addLast(templateExprBraceDepths.removeLast() + 1)
+                }
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == '}') {
+                if (templateExprBraceDepths.isNotEmpty()) {
+                    val remaining = templateExprBraceDepths.removeLast() - 1
+                    if (remaining == 0) {
+                        inTemplate = true
+                        idx++
+                        continue
+                    }
+                    templateExprBraceDepths.addLast(remaining)
+                }
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == '(') {
+                controlParenStack.addLast(lastControlKeyword)
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == ')') {
+                val wasControl = if (controlParenStack.isNotEmpty()) controlParenStack.removeLast() else false
+                regexCanFollow = wasControl
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == ']') {
+                regexCanFollow = false
+                afterDot = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch == '.') {
+                if (idx + 2 < len && script[idx + 1] == '.' && script[idx + 2] == '.') {
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    idx += 3
+                    continue
+                }
+                afterDot = true
+                regexCanFollow = false
+                lastControlKeyword = false
+                idx++
+                continue
+            }
+
+            if (ch.isDigit()) {
+                while (idx < len && (script[idx].isDigit() || script[idx] == '.' || script[idx] == '_' ||
+                        script[idx] == 'x' || script[idx] == 'X' ||
+                        (script[idx] in 'a'..'f') || (script[idx] in 'A'..'F'))
+                ) {
+                    idx++
+                }
+                regexCanFollow = false
+                afterDot = false
+                lastControlKeyword = false
+                continue
+            }
+
+            if (isJsIdentifierStart(ch)) {
+                val start = idx
+                idx++
+                while (idx < len && isJsIdentifierPart(script[idx])) idx++
+                val word = script.substring(start, idx)
+                if (afterDot) {
+                    regexCanFollow = false
+                    lastControlKeyword = false
+                } else {
+                    regexCanFollow = word in REGEX_PREFIX_KEYWORDS
+                    lastControlKeyword = word in CONTROL_PAREN_KEYWORDS
+                }
+                afterDot = false
+                continue
+            }
+
+            if ((ch == '+' || ch == '-') && idx + 1 < len && script[idx + 1] == ch) {
+                // Postfix ++ / -- preserves non-regex position; prefix is always followed by operand anyway.
+                afterDot = false
+                lastControlKeyword = false
+                idx += 2
+                continue
+            }
+
+            // Punctuation/operators (including `/`, `,`, `;`, `:`, `=`, `?`, `!`, `&`, `|`, `[`, `+`, `-`, `*`, `%`, `^`, `~`, `<`, `>`)
+            regexCanFollow = ch in REGEX_PREFIX_CHARS
+            afterDot = false
+            lastControlKeyword = false
+            idx++
+        }
+
+        return spans
+    }
+
+    private fun findTemplateCloseIndex(input: String, bodyStart: Int, jsContext: Boolean): Int? {
+        val len = input.length
+        var cursor = bodyStart
+        var depth = 1
+        var singleBraceDepth = 0
+        var inSingle = false
+        var inDouble = false
+        var inTemplate = false
+        var inLineComment = false
+        var inBlockComment = false
+        var inRegex = false
+        var inRegexCharClass = false
+        var escaped = false
+
+        val trackRegexAndComments = jsContext || !looksLikeNonJsSelectorTemplate(input, bodyStart)
+        var regexCanFollow = true
+        var afterDot = false
+        var lastControlKeyword = false
+        val controlParenStack = ArrayDeque<Boolean>()
+        val templateExprBraceDepths = ArrayDeque<Int>()
+
+        while (cursor < len && depth > 0) {
+            val ch = input[cursor]
+
+            if (inLineComment) {
+                if (ch == '\n' || ch == '\r') {
+                    inLineComment = false
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                cursor++
+                continue
+            }
+
+            if (inBlockComment) {
+                if (ch == '*' && cursor + 1 < len && input[cursor + 1] == '/') {
+                    inBlockComment = false
+                    cursor += 2
+                    continue
+                }
+                cursor++
+                continue
+            }
+
+            if (inSingle) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '\'') {
+                    inSingle = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                cursor++
+                continue
+            }
+
+            if (inDouble) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inDouble = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                }
+                cursor++
+                continue
+            }
+
+            if (inTemplate) {
                 if (escaped) {
                     escaped = false
                     cursor++
                     continue
                 }
-                if (ch == '\\' && (inSingle || inDouble)) {
+                if (ch == '\\') {
                     escaped = true
                     cursor++
                     continue
                 }
-                if (!inDouble && ch == '\'') {
-                    inSingle = !inSingle
+                if (ch == '`') {
+                    inTemplate = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
                     cursor++
                     continue
                 }
-                if (!inSingle && ch == '"') {
-                    inDouble = !inDouble
-                    cursor++
+                if (ch == '$' && cursor + 1 < len && input[cursor + 1] == '{') {
+                    inTemplate = false
+                    templateExprBraceDepths.addLast(1)
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor += 2
                     continue
-                }
-                if (!inSingle && !inDouble) {
-                    if (ch == '{' && cursor + 1 < input.length && input[cursor + 1] == '{') {
-                        depth++
-                        cursor += 2
-                        continue
-                    }
-                    if (ch == '{') {
-                        singleBraceDepth++
-                        cursor++
-                        continue
-                    }
-                    if (ch == '}' && singleBraceDepth > 0) {
-                        singleBraceDepth--
-                        cursor++
-                        continue
-                    }
-                    if (ch == '}' && cursor + 1 < input.length && input[cursor + 1] == '}') {
-                        depth--
-                        if (depth == 0) {
-                            spans.add(TemplateSpan(open, cursor + 2, input.substring(open + 2, cursor)))
-                            idx = cursor + 2
-                            break
-                        }
-                        cursor += 2
-                        continue
-                    }
                 }
                 cursor++
+                continue
             }
-            if (depth > 0) break
+
+            if (inRegex) {
+                if (escaped) {
+                    escaped = false
+                    cursor++
+                    continue
+                }
+                if (ch == '\\') {
+                    escaped = true
+                    cursor++
+                    continue
+                }
+                if (inRegexCharClass) {
+                    if (ch == ']') {
+                        inRegexCharClass = false
+                    } else if (ch == '\n' || ch == '\r') {
+                        inRegex = false
+                        inRegexCharClass = false
+                        regexCanFollow = true
+                        afterDot = false
+                        lastControlKeyword = false
+                    }
+                    cursor++
+                    continue
+                }
+                if (ch == '[') {
+                    inRegexCharClass = true
+                    cursor++
+                    continue
+                }
+                if (ch == '/') {
+                    inRegex = false
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (ch == '\n' || ch == '\r') {
+                    inRegex = false
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                cursor++
+                continue
+            }
+
+            if (ch.isWhitespace()) {
+                cursor++
+                continue
+            }
+
+            if (jsContext && ch == '/' && cursor + 1 < len) {
+                val next = input[cursor + 1]
+                if (next == '/') {
+                    inLineComment = true
+                    cursor += 2
+                    continue
+                }
+                if (next == '*') {
+                    inBlockComment = true
+                    cursor += 2
+                    continue
+                }
+            }
+
+            if (ch == '\'') {
+                inSingle = true
+                cursor++
+                continue
+            }
+            if (ch == '"') {
+                inDouble = true
+                cursor++
+                continue
+            }
+            if (ch == '`' && trackRegexAndComments) {
+                inTemplate = true
+                cursor++
+                continue
+            }
+
+            if (trackRegexAndComments && ch == '/' && regexCanFollow) {
+                inRegex = true
+                inRegexCharClass = false
+                escaped = false
+                afterDot = false
+                lastControlKeyword = false
+                cursor++
+                continue
+            }
+
+            if (ch == '{' && cursor + 1 < len && input[cursor + 1] == '{' && templateExprBraceDepths.isEmpty()) {
+                depth++
+                cursor += 2
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                continue
+            }
+            if (ch == '{') {
+                if (templateExprBraceDepths.isNotEmpty()) {
+                    templateExprBraceDepths.addLast(templateExprBraceDepths.removeLast() + 1)
+                } else {
+                    singleBraceDepth++
+                }
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                cursor++
+                continue
+            }
+            if (ch == '}') {
+                if (templateExprBraceDepths.isNotEmpty()) {
+                    val remaining = templateExprBraceDepths.removeLast() - 1
+                    if (remaining == 0) {
+                        inTemplate = true
+                        cursor++
+                        continue
+                    }
+                    templateExprBraceDepths.addLast(remaining)
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (singleBraceDepth > 0) {
+                    singleBraceDepth--
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (cursor + 1 < len && input[cursor + 1] == '}') {
+                    depth--
+                    if (depth == 0) {
+                        return cursor
+                    }
+                    cursor += 2
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    continue
+                }
+                regexCanFollow = true
+                afterDot = false
+                lastControlKeyword = false
+                cursor++
+                continue
+            }
+
+            if (trackRegexAndComments) {
+                if (ch == '(') {
+                    controlParenStack.addLast(lastControlKeyword)
+                    regexCanFollow = true
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (ch == ')') {
+                    val wasControl = if (controlParenStack.isNotEmpty()) controlParenStack.removeLast() else false
+                    regexCanFollow = wasControl
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (ch == ']') {
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (ch == '.') {
+                    if (cursor + 2 < len && input[cursor + 1] == '.' && input[cursor + 2] == '.') {
+                        regexCanFollow = true
+                        afterDot = false
+                        lastControlKeyword = false
+                        cursor += 3
+                        continue
+                    }
+                    afterDot = true
+                    regexCanFollow = false
+                    lastControlKeyword = false
+                    cursor++
+                    continue
+                }
+                if (ch.isDigit()) {
+                    while (cursor < len && (input[cursor].isDigit() || input[cursor] == '.' || input[cursor] == '_' ||
+                            input[cursor] == 'x' || input[cursor] == 'X' ||
+                            (input[cursor] in 'a'..'f') || (input[cursor] in 'A'..'F'))
+                    ) {
+                        cursor++
+                    }
+                    regexCanFollow = false
+                    afterDot = false
+                    lastControlKeyword = false
+                    continue
+                }
+                if (isJsIdentifierStart(ch)) {
+                    val start = cursor
+                    cursor++
+                    while (cursor < len && isJsIdentifierPart(input[cursor])) cursor++
+                    val word = input.substring(start, cursor)
+                    if (afterDot) {
+                        regexCanFollow = false
+                        lastControlKeyword = false
+                    } else {
+                        regexCanFollow = word in REGEX_PREFIX_KEYWORDS
+                        lastControlKeyword = word in CONTROL_PAREN_KEYWORDS
+                    }
+                    afterDot = false
+                    continue
+                }
+                if ((ch == '+' || ch == '-') && cursor + 1 < len && input[cursor + 1] == ch) {
+                    afterDot = false
+                    lastControlKeyword = false
+                    cursor += 2
+                    continue
+                }
+                regexCanFollow = ch in REGEX_PREFIX_CHARS
+                afterDot = false
+                lastControlKeyword = false
+            }
+
+            cursor++
         }
-        return spans
+        return null
     }
+
+    private fun looksLikeNonJsSelectorTemplate(input: String, bodyStart: Int): Boolean {
+        var i = bodyStart
+        while (i < input.length && input[i].isWhitespace()) i++
+        if (i >= input.length) return false
+        return input.startsWith("@css:", i, ignoreCase = true) ||
+            input.startsWith("@xpath:", i, ignoreCase = true) ||
+            input.startsWith("@json:", i, ignoreCase = true) ||
+            input.startsWith("@regex:", i, ignoreCase = true) ||
+            input.startsWith("@get:{", i, ignoreCase = true) ||
+            input.startsWith("@@", i) ||
+            input.startsWith("$.", i) ||
+            input.startsWith("$[", i) ||
+            input.startsWith("//", i) ||
+            input.startsWith("./", i) ||
+            input.startsWith("/*", i)
+    }
+
+    private fun isJsIdentifierStart(ch: Char): Boolean =
+        ch == '_' || ch == '$' || ch.isLetter()
+
+    private fun isJsIdentifierPart(ch: Char): Boolean =
+        ch == '_' || ch == '$' || ch.isLetterOrDigit()
 
     fun splitTopLevel(input: String, token: String): List<String> {
         val result = mutableListOf<String>()
@@ -702,5 +1373,12 @@ object RuleParser {
     }
 
     private val SIMPLE_TEMPLATE_VARS = setOf("key", "page", "baseUrl", "sourceUrl", "title")
+    private val REGEX_PREFIX_KEYWORDS = setOf(
+        "await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield",
+    )
+    private val CONTROL_PAREN_KEYWORDS = setOf("for", "if", "while", "with")
+    private val REGEX_PREFIX_CHARS = setOf(
+        '(', '[', '{', '}', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '/', '%', '^', '~', '<', '>',
+    )
     private val jsBridgeCallRegex = Regex("""\b(?:java|source|cookie|cache|book|result)\s*\.""")
 }
