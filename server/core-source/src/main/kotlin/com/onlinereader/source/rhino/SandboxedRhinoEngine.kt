@@ -1,14 +1,17 @@
 package com.onlinereader.source.rhino
 
 import com.github.benmanes.caffeine.cache.Caffeine
+import com.onlinereader.source.bridge.BridgeNodeRegistry
 import com.onlinereader.source.bridge.SafeCacheBridge
 import com.onlinereader.source.bridge.SafeCookieBridge
 import com.onlinereader.source.bridge.SafeJavaBridge
 import com.onlinereader.source.bridge.SafeSourceBridge
 import com.onlinereader.source.bridge.SourceExecutionContext
 import com.onlinereader.source.rule.RegexTimeoutException
+import org.mozilla.javascript.BaseFunction
 import org.mozilla.javascript.Context
 import org.mozilla.javascript.ContextFactory
+import org.mozilla.javascript.Function
 import org.mozilla.javascript.Script
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
@@ -155,6 +158,9 @@ class SandboxedRhinoEngine(
 
     private val executionCounter = AtomicLong(0L)
     private val compileCounter = AtomicLong(0L)
+
+    @Volatile
+    private var compiledJsoupShimFactory: Script? = null
 
     val executionCount: Long
         get() = executionCounter.get()
@@ -328,6 +334,10 @@ class SandboxedRhinoEngine(
             ScriptableObject.putProperty(scope, k, Context.javaToJS(v, scope))
         }
 
+        if (needsJsoupShim(script, jsLib)) {
+            installJsoupShim(cx, scope)
+        }
+
         if (libKey != null && !jsLib.isNullOrBlank()) {
             val compiledLib = getOrCompile(cx, libKey, jsLib, "$sourceName#jsLib")
             compiledLib.exec(cx, scope, scope)
@@ -336,6 +346,38 @@ class SandboxedRhinoEngine(
         val compiled = getOrCompile(cx, scriptKey, script, sourceName)
         val raw = compiled.exec(cx, scope, scope)
         return normalizeJsResult(raw)
+    }
+
+    private fun needsJsoupShim(script: String, jsLib: String?): Boolean =
+        script.contains("Jsoup") || (jsLib != null && jsLib.contains("Jsoup"))
+
+    private fun installJsoupShim(cx: SandboxContext, scope: Scriptable) {
+        val factoryScript = compiledJsoupShimFactory ?: synchronized(this) {
+            compiledJsoupShimFactory ?: cx.compileString(JSOUP_SHIM_FACTORY_JS, "sandbox-jsoup-shim.js", 1, null)
+                .also { compiledJsoupShimFactory = it }
+        }
+        val factoryFn = factoryScript.exec(cx, scope, scope) as Function
+        val parseHtmlFn = object : BaseFunction() {
+            override fun call(
+                callCx: Context,
+                callScope: Scriptable,
+                thisObj: Scriptable?,
+                args: Array<out Any?>,
+            ): Any {
+                if (Thread.currentThread().isInterrupted || System.nanoTime() > cx.deadlineNanos) {
+                    throw SandboxAbortError("Rhino script execution timed out before Jsoup.parse")
+                }
+                val html = args.getOrNull(0)?.let { Context.toString(it) }.orEmpty()
+                val baseUri = args.getOrNull(1)?.let { Context.toString(it) }.orEmpty()
+                val parsed = try {
+                    BridgeNodeRegistry.parseHtml(html, baseUri, MAX_JSOUP_HTML_LENGTH)
+                } catch (e: IllegalArgumentException) {
+                    throw RhinoExecutionException(e.message ?: "Jsoup.parse rejected input", e)
+                }
+                return Context.javaToJS(parsed, callScope)
+            }
+        }
+        factoryFn.call(cx, scope, scope, arrayOf(parseHtmlFn))
     }
 
     fun invalidateCompiledScripts() {
@@ -386,6 +428,158 @@ class SandboxedRhinoEngine(
     companion object {
         const val DEFAULT_MAX_NESTING_DEPTH: Int = 4
         const val DEFAULT_MAX_HTTP_CALLS: Int = 6
+        const val MAX_JSOUP_HTML_LENGTH: Int = 2 * 1024 * 1024
         private const val HEX_DIGITS = "0123456789abcdef"
+
+        // Safe minimal org.jsoup.Jsoup.parse shim backed by BridgeElement with zero network/file I/O.
+        private val JSOUP_SHIM_FACTORY_JS = """
+            (function(__parseHtml) {
+                var MAX_ELEMENTS = 10000;
+                function wrapSingle(el) {
+                    var obj = Object.create(proto);
+                    obj._els = [el];
+                    obj.length = 1;
+                    obj[0] = obj;
+                    return obj;
+                }
+                function wrapRaw(raw) {
+                    var obj = Object.create(proto);
+                    obj._els = raw;
+                    obj.length = raw.length;
+                    for (var i = 0; i < raw.length; i++) {
+                        obj[i] = wrapSingle(raw[i]);
+                    }
+                    return obj;
+                }
+                var proto = {
+                    select: function(css) {
+                        var query = String(css);
+                        var out = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            var found = this._els[i].select(query);
+                            var n = found ? found.size() : 0;
+                            for (var j = 0; j < n && out.length < MAX_ELEMENTS; j++) {
+                                out.push(found.get(j));
+                            }
+                            if (out.length >= MAX_ELEMENTS) break;
+                        }
+                        return wrapRaw(out);
+                    },
+                    selectFirst: function(css) {
+                        var query = String(css);
+                        for (var i = 0; i < this._els.length; i++) {
+                            var hit = this._els[i].selectFirst(query);
+                            if (hit !== null && hit !== undefined) return wrapSingle(hit);
+                        }
+                        return null;
+                    },
+                    text: function() {
+                        var parts = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            var t = this._els[i].text();
+                            if (t) parts.push(t);
+                        }
+                        return parts.join(' ');
+                    },
+                    ownText: function() {
+                        var parts = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            var t = this._els[i].ownText();
+                            if (t) parts.push(t);
+                        }
+                        return parts.join(' ');
+                    },
+                    html: function() {
+                        var parts = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            parts.push(this._els[i].html());
+                        }
+                        return parts.join('\n');
+                    },
+                    outerHtml: function() {
+                        var parts = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            parts.push(this._els[i].outerHtml());
+                        }
+                        return parts.join('\n');
+                    },
+                    attr: function(name) {
+                        if (this._els.length === 0) return '';
+                        return this._els[0].attr(String(name));
+                    },
+                    hasAttr: function(name) {
+                        var key = String(name);
+                        for (var i = 0; i < this._els.length; i++) {
+                            if (this._els[i].hasAttr(key)) return true;
+                        }
+                        return false;
+                    },
+                    tagName: function() {
+                        return this._els.length > 0 ? this._els[0].tagName() : '';
+                    },
+                    children: function() {
+                        var out = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            var kids = this._els[i].children();
+                            var n = kids ? kids.size() : 0;
+                            for (var j = 0; j < n && out.length < MAX_ELEMENTS; j++) {
+                                out.push(kids.get(j));
+                            }
+                            if (out.length >= MAX_ELEMENTS) break;
+                        }
+                        return wrapRaw(out);
+                    },
+                    parent: function() {
+                        if (this._els.length === 0) return null;
+                        var p = this._els[0].parent();
+                        return (p !== null && p !== undefined) ? wrapSingle(p) : null;
+                    },
+                    size: function() {
+                        return this._els.length;
+                    },
+                    isEmpty: function() {
+                        return this._els.length === 0;
+                    },
+                    get: function(i) {
+                        var idx = Number(i);
+                        if (idx >= 0 && idx < this._els.length) return wrapSingle(this._els[idx]);
+                        return null;
+                    },
+                    first: function() {
+                        return this._els.length > 0 ? wrapSingle(this._els[0]) : null;
+                    },
+                    last: function() {
+                        return this._els.length > 0 ? wrapSingle(this._els[this._els.length - 1]) : null;
+                    },
+                    toArray: function() {
+                        var arr = [];
+                        for (var i = 0; i < this._els.length; i++) {
+                            arr.push(wrapSingle(this._els[i]));
+                        }
+                        return arr;
+                    },
+                    toString: function() {
+                        return this.outerHtml();
+                    }
+                };
+                var shim = {
+                    parse: function(html, baseUri) {
+                        var s = (html === null || html === undefined) ? '' : String(html);
+                        var b = (baseUri === null || baseUri === undefined) ? '' : String(baseUri);
+                        return wrapSingle(__parseHtml(s, b));
+                    },
+                    parseBodyFragment: function(html, baseUri) {
+                        var s = (html === null || html === undefined) ? '' : String(html);
+                        var b = (baseUri === null || baseUri === undefined) ? '' : String(baseUri);
+                        return wrapSingle(__parseHtml(s, b));
+                    },
+                    connect: function() {
+                        throw new Error('Jsoup.connect is blocked in sandbox');
+                    }
+                };
+                this.Jsoup = shim;
+                this.org = { jsoup: { Jsoup: shim } };
+            });
+        """.trimIndent()
     }
 }

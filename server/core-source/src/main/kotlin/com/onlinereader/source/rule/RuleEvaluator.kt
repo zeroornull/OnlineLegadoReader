@@ -336,21 +336,36 @@ class RuleEvaluator(
         }
 
         if (leaf.hasInlineTemplate) {
-            val rendered = renderInlineTemplates(pattern, content, baseUrl, extraVars)
+            var rendered = renderInlineTemplates(pattern, content, baseUrl, extraVars)
             // If the entire leaf was inline templates (e.g. `{{$.name}} - {{$.author}}`) and not a selector directive,
-            // return the rendered string directly!
+            // return the rendered string directly after resolving any remaining `@get:{...}` or `{$.field}` tokens.
             if (shouldReturnTemplateDirectly(pattern, target)) {
+                if (rendered.contains("@get:{", ignoreCase = true)) {
+                    rendered = replaceGetDirectives(rendered)
+                }
+                if (rendered.contains("{$.") || rendered.contains("{$[")) {
+                    rendered = renderJsonBraceTemplates(rendered, content)
+                }
                 return applyOptionalRegex(rendered, leaf.regexReplacement, target)
             }
             pattern = rendered
         }
 
         if (leaf.hasGetDirective && pattern.contains("@get:{", ignoreCase = true)) {
+            val returnDirectly = shouldReturnTemplateDirectly(pattern, target)
             pattern = replaceGetDirectives(pattern)
+            if (returnDirectly) {
+                val rendered = if (pattern.contains("{$.") || pattern.contains("{$[")) {
+                    renderJsonBraceTemplates(pattern, content)
+                } else {
+                    pattern
+                }
+                return applyOptionalRegex(rendered, leaf.regexReplacement, target)
+            }
         }
 
-        // Support Legado JSONPath `{$.a} - {$.b}` template shorthand.
-        if (pattern.contains("{$.") && target != StageTarget.ELEMENTS) {
+        // Support Legado JSONPath `{$.a} - {$.b}` and `{$[0]}` template shorthand.
+        if ((pattern.contains("{$.") || pattern.contains("{$[")) && target != StageTarget.ELEMENTS) {
             val rendered = renderJsonBraceTemplates(pattern, content)
             return applyOptionalRegex(rendered, leaf.regexReplacement, target)
         }
@@ -368,10 +383,33 @@ class RuleEvaluator(
             RuleMode.XPATH -> evalXPath(pattern, content, target)
             RuleMode.REGEX -> evalRegex(pattern, content, target)
             RuleMode.CSS -> evalCssSelector(pattern, content, target)
-            RuleMode.DEFAULT -> evalDefault(pattern, content, target)
+            RuleMode.DEFAULT -> {
+                if (shouldEvalBareJsonKey(pattern, content)) {
+                    evalJsonPath("$.$pattern", content, target)
+                } else {
+                    evalDefault(pattern, content, target)
+                }
+            }
         }
 
         return applyOptionalRegex(raw, leaf.regexReplacement, target)
+    }
+
+    private fun shouldEvalBareJsonKey(pattern: String, content: Any?): Boolean {
+        if (!JSON_BARE_KEY_REGEX.matches(pattern)) return false
+        if (pattern.startsWith("class.") ||
+            pattern.startsWith("id.") ||
+            pattern.startsWith("tag.") ||
+            pattern.startsWith("text.")
+        ) {
+            return false
+        }
+        return when (content) {
+            is RuleItem.JsonValue -> content.value is Map<*, *>
+            is Map<*, *> -> true
+            is String -> content.trimStart().startsWith('{')
+            else -> false
+        }
     }
 
     private fun applyOptionalRegex(raw: Any?, rep: RegexReplacement?, target: StageTarget): Any? =
@@ -674,6 +712,7 @@ class RuleEvaluator(
         val roots = toJsoupElements(content)
         if (roots.isEmpty()) return emptyForTarget(target)
 
+        val startsWithAt = pattern.trimStart().startsWith('@')
         val segments = splitTopLevelAt(pattern).map { it.trim() }.filter { it.isNotEmpty() }
         if (segments.isEmpty()) return emptyForTarget(target)
 
@@ -682,7 +721,7 @@ class RuleEvaluator(
 
         for ((idx, segment) in segments.withIndex()) {
             val isLast = idx == segments.lastIndex
-            if (isLast && isExtractorSegment(segment, segments.size)) {
+            if (isLast && isExtractorSegment(segment, segments.size, startsWithAt, target, current)) {
                 extractor = segment
                 break
             }
@@ -693,7 +732,13 @@ class RuleEvaluator(
         return extractFromElements(current, extractor, target)
     }
 
-    private fun isExtractorSegment(segment: String, totalSegments: Int): Boolean {
+    private fun isExtractorSegment(
+        segment: String,
+        totalSegments: Int,
+        startsWithAt: Boolean,
+        target: StageTarget,
+        roots: List<Element>,
+    ): Boolean {
         if (segment.startsWith("class.") ||
             segment.startsWith("id.") ||
             segment.startsWith("tag.") ||
@@ -702,8 +747,15 @@ class RuleEvaluator(
         ) {
             return false
         }
+        val lower = segment.lowercase()
+        if (target == StageTarget.ELEMENTS) {
+            if (lower in PURE_NODE_EXTRACTORS) return true
+            return startsWithAt && totalSegments == 1 && ATTR_NAME_REGEX.matches(segment) &&
+                (lower in STANDALONE_EXTRACTORS || roots.any { it.hasAttr(segment) })
+        }
         if (totalSegments == 1) {
-            return segment.lowercase() in STANDALONE_EXTRACTORS
+            if (lower in STANDALONE_EXTRACTORS) return true
+            return startsWithAt && ATTR_NAME_REGEX.matches(segment) && roots.any { it.hasAttr(segment) }
         }
         return ATTR_NAME_REGEX.matches(segment)
     }
@@ -783,11 +835,11 @@ class RuleEvaluator(
             }
         }
 
-        // 2. Check trailing Legado `!0:-1` exclusion syntax.
+        // 2. Check trailing Legado `!0:-1` / `!0,1` exclusion syntax.
         val bangIdx = segment.lastIndexOf('!')
         if (bangIdx > 0 && EXCLUDE_LIST_REGEX.matches(segment.substring(bangIdx + 1).trim())) {
             val indices = segment.substring(bangIdx + 1).trim()
-                .split(':')
+                .split(':', ',')
                 .mapNotNull { it.trim().toIntOrNull() }
                 .toSet()
             return segment.substring(0, bangIdx).trim() to IndexSpec.Exclude(indices)
@@ -1067,11 +1119,15 @@ class RuleEvaluator(
             .addOptions(Option.SUPPRESS_EXCEPTIONS)
 
         private val ATTR_NAME_REGEX = Regex("""^[A-Za-z][A-Za-z0-9_-]*$""")
+        private val JSON_BARE_KEY_REGEX = Regex("""^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$""")
+        private val PURE_NODE_EXTRACTORS = setOf(
+            "text", "owntext", "textnodes", "html", "outerhtml", "all", "tagname",
+        )
         private val STANDALONE_EXTRACTORS = setOf(
             "text", "owntext", "textnodes", "html", "outerhtml", "all",
-            "tagname", "href", "src", "data-src", "data-original", "title", "alt", "content", "value",
+            "tagname", "href", "src", "data-src", "data-original", "title", "alt", "content", "value", "onclick",
         )
-        private val EXCLUDE_LIST_REGEX = Regex("""^-?\d+(?::-?\d+)*$""")
+        private val EXCLUDE_LIST_REGEX = Regex("""^-?\d+(?:[:,]-?\d+)*$""")
         private val TRAILING_DOT_INDEX_REGEX = Regex("""\.(-?\d+)$""")
         private val REGEX_GROUP_REF = Regex("""\$(\d+)""")
         private val GET_DIRECTIVE_REGEX = Regex("""@get:\{([^}]+)\}""", RegexOption.IGNORE_CASE)

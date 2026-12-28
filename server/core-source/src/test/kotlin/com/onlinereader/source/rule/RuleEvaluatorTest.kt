@@ -286,4 +286,151 @@ class RuleEvaluatorTest {
             Thread.interrupted()
         }
     }
+
+    @Test
+    fun `supports inline single-brace jsonpath lenient @put bare JSON keys and @get templates`() {
+        val json = """
+            {
+              "data": {
+                "list": [
+                  {
+                    "bookId": "B100",
+                    "book_id": 77,
+                    "book_name": "<em>示例书名</em>",
+                    "title": "备用书名",
+                    "description": "这是合成简介",
+                    "creation_status": 1,
+                    "tagList": ["玄幻", "热血"]
+                  },
+                  {
+                    "bookId": "B101",
+                    "book_id": 88,
+                    "title": "第二本书",
+                    "description": "第二段简介",
+                    "creation_status": 0,
+                    "tagList": ["科幻"]
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val ctx = UserSourceContext(userId = 1L)
+        val eval = newEvaluator(ctx)
+        val items = eval.getElements("$.data.list[*]", json)
+        assertEquals(2, items.size)
+
+        // Single-brace JSONPath URL interpolation
+        assertEquals(
+            "https://api.synthetic.test/chapterList?bookid=B100&pageNum=1",
+            eval.getString("https://api.synthetic.test/chapterList?bookid={$.bookId}&pageNum=1", items[0], isUrl = true),
+        )
+        // Double-brace JSONPath arrays and mixed literals
+        assertEquals("连载1完本", eval.getString("连载{{$.creation_status}}完本", items[0]))
+        assertEquals(listOf("玄幻", "热血"), eval.getStringList("{{$.tagList}}", items[0]))
+
+        // Lenient single-quoted and unquoted @put with bare JSON field names
+        assertEquals("这是合成简介", eval.getString("description@put:{'intro':'description'}", items[0]))
+        assertEquals("这是合成简介", eval.getString("{{@get:{intro}}}", items[0]))
+        assertEquals(
+            "示例书名",
+            eval.getString("book_name||title@put:{book_id: book_id}##<em>|</em>|《|》", items[0]),
+        )
+        assertEquals("77", eval.getString("@get:{book_id}", items[0]))
+        assertEquals("第二本书", eval.getString("book_name||title@put:{book_id: book_id}##<em>|</em>|《|》", items[1]))
+        assertEquals("88", eval.getString("@get:{book_id}", items[1]))
+
+        // Mixed {{@get:{...}}} and {$.field} inside the same URL template
+        assertEquals(
+            "https://api.synthetic.test/detail?bookid=B101&bid=88",
+            eval.getString("https://api.synthetic.test/detail?bookid={$.bookId}&bid={{@get:{book_id}}}", items[1], isUrl = true),
+        )
+        // Bare @get:{...} inside a URL rule
+        assertEquals(
+            "https://api.synthetic.test/toc/88",
+            eval.getString("https://api.synthetic.test/toc/@get:{book_id}", items[1], isUrl = true),
+        )
+        // Bare @get:{...} combined with single-brace {$.field}
+        assertEquals(
+            "https://api.synthetic.test/detail?bookid=B101&bid=88",
+            eval.getString("https://api.synthetic.test/detail?bookid={$.bookId}&bid=@get:{book_id}", items[1], isUrl = true),
+        )
+    }
+
+    @Test
+    fun `supports table exclusions txt-list shorthand onclick amp-img odd and webView regex suffix`() {
+        val html = """
+            <html><body>
+                <table id="author">
+                    <tbody>
+                        <tr><th>标题</th><th>作者</th></tr>
+                        <tr><td>书一</td><td>甲</td></tr>
+                        <tr><td>书二</td><td>乙</td></tr>
+                    </tbody>
+                </table>
+                <div class="txt-list">
+                    <ul>
+                        <li>条目一</li>
+                        <li>条目二</li>
+                        <li>条目三</li>
+                    </ul>
+                </div>
+                <div class="txt-list">
+                    <ul>
+                        <li>忽略列表</li>
+                    </ul>
+                </div>
+                <table class="grid">
+                    <tr class="odd"><td>奇数行内容</td></tr>
+                    <tr class="even"><td>偶数行内容</td></tr>
+                </table>
+                <odd>自定义标签内容</odd>
+                <div class="actions">
+                    <a id="openBtn" onclick="openBook('9527', '', '')" href="/fallback">打开</a>
+                </div>
+                <div class="cover">
+                    <amp-img src="/img/cover.webp"></amp-img>
+                </div>
+                <ul class="items">
+                    <li>第一项</li>
+                    <li>第二项</li>
+                    <li>第三项</li>
+                    <li>第四项</li>
+                </ul>
+            </body></html>
+        """.trimIndent()
+        val eval = newEvaluator()
+
+        // #author@tbody@tr!0 skips header row 0; without !0 returns all 3 rows as elements
+        assertEquals(3, eval.getElements("#author@tbody@tr", html).size)
+        val rows = eval.getElements("#author@tbody@tr!0", html)
+        assertEquals(2, rows.size)
+        assertEquals("书一 甲", rows[0].asText())
+        assertEquals("书二 乙", rows[1].asText())
+
+        // Comma-separated exclusion !0,2
+        assertEquals(listOf("第二项", "第四项"), eval.getStringList("ul.items li!0,2@text", html))
+
+        // class.txt-list.0@tag.li selects items only from the first .txt-list
+        assertEquals(3, eval.getElements("class.txt-list.0@tag.li", html).size)
+        assertEquals(listOf("条目一", "条目二", "条目三"), eval.getStringList("class.txt-list.0@tag.li@text", html))
+
+        // odd.0@text matches <odd>, class.odd.0@text / tr.odd.0@text match class="odd"
+        assertEquals("自定义标签内容", eval.getString("odd.0@text", html))
+        assertEquals("奇数行内容", eval.getString("class.odd.0@text", html))
+        assertEquals("奇数行内容", eval.getString("tr.odd.0@text", html))
+
+        // @onclick extracts attribute cleanly on the element itself
+        val btn = eval.getElements("#openBtn", html).single()
+        assertEquals("openBook('9527', '', '')", eval.getString("@onclick", btn))
+
+        // amp-img@src and class.cover@amp-img
+        assertEquals(1, eval.getElements("class.cover@amp-img", html).size)
+        assertEquals("https://example.com/img/cover.webp", eval.getString("amp-img@src", html, isUrl = true))
+
+        // Trailing ##$##,{'webView': true} appends options cleanly and survives URL resolution
+        assertEquals(
+            "https://example.com/fallback,{'webView': true}",
+            eval.getString("a#openBtn@href##$##,{'webView': true}", html, isUrl = true),
+        )
+    }
 }

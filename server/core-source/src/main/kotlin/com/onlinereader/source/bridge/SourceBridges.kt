@@ -8,6 +8,7 @@ import com.onlinereader.source.rule.InterruptibleCharSequence
 import com.onlinereader.source.rule.ParsedRule
 import com.onlinereader.source.rule.RegexTimeoutException
 import com.onlinereader.source.rule.RuleParser
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URI
@@ -86,6 +87,23 @@ internal object BridgeNodeRegistry {
     fun unwrap(element: BridgeElement): Any? = synchronized(lock) {
         nodes[element]
     }
+
+    /**
+     * Parses untrusted HTML into a sandboxed [BridgeElement] without exposing real
+     * `org.jsoup.Jsoup` to Rhino or performing any network/file I/O.
+     */
+    fun parseHtml(html: String, baseUri: String, maxHtmlLength: Int): BridgeElement {
+        require(html.length <= maxHtmlLength) {
+            "Jsoup.parse HTML input exceeds maximum length ($maxHtmlLength)"
+        }
+        require(baseUri.length <= MAX_BASE_URI_LENGTH) {
+            "Jsoup.parse baseUri exceeds maximum length ($MAX_BASE_URI_LENGTH)"
+        }
+        val doc = Jsoup.parse(html, baseUri)
+        return create(doc)
+    }
+
+    private const val MAX_BASE_URI_LENGTH = 8_192
 }
 
 /**
@@ -117,6 +135,11 @@ class BridgeElement internal constructor(
         name.equals("html", ignoreCase = true) -> element.html()
         name.equals("outerHtml", ignoreCase = true) || name.equals("all", ignoreCase = true) -> element.outerHtml()
         else -> element.attr(name)
+    }
+
+    fun hasAttr(name: String): Boolean = when {
+        element == null -> false
+        else -> element.hasAttr(name)
     }
 
     fun tagName(): String = element?.tagName().orEmpty()
@@ -246,6 +269,7 @@ interface JavaBridge {
 
 interface SourceBridge {
     fun getKey(): String
+    fun getBookSourceUrl(): String = getKey()
     fun getVariable(): String
     fun setVariable(variable: String?)
     fun getLoginHeader(): String?

@@ -437,6 +437,7 @@ class DefaultSourceBridge(
     private val userCtx: UserSourceContext,
 ) : SourceBridge {
     override fun getKey(): String = bookSource.bookSourceUrl
+    override fun getBookSourceUrl(): String = bookSource.bookSourceUrl
     override fun getVariable(): String = userCtx.sourceVariable.orEmpty()
     override fun setVariable(variable: String?) {
         userCtx.sourceVariable = variable
