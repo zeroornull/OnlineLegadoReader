@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   api,
@@ -26,9 +26,11 @@ import {
   countExactTitleMatches,
   formatProbeJobProgress,
   formatRelativeTime,
+  formatSourceScopeLabel,
   getProbeStatusMeta,
   isExactTitleMatch,
   matchesProbeFilter,
+  normalizeRouteSearchQuery,
   parseSourceImportJson,
   SEARCH_AUTO_TIME_BUDGET_MS,
   SEARCH_MAX_AUTO_BATCHES,
@@ -50,7 +52,8 @@ function resolveTab(raw: unknown): SourcesTab {
   return 'search'
 }
 
-const activeTab = ref<SourcesTab>(resolveTab(route.query.tab))
+const initialRouteQuery = normalizeRouteSearchQuery(route.query.q)
+const activeTab = ref<SourcesTab>(initialRouteQuery ? 'search' : resolveTab(route.query.tab))
 const manageScope = ref<SourceScope>(
   route.query.scope === 'PUBLIC' ? 'PUBLIC' : 'PRIVATE',
 )
@@ -68,6 +71,7 @@ type AutoScanStopReason =
   | 'error'
 
 const query = ref('')
+const searchInputRef = ref<HTMLInputElement | null>(null)
 const activeSearchQuery = ref('')
 const searching = ref(false)
 const searchError = ref('')
@@ -91,6 +95,7 @@ const autoScanElapsedMs = ref(0)
 const autoScanStopReason = ref<AutoScanStopReason | null>(null)
 let searchAbort: AbortController | null = null
 let searchGeneration = 0
+let lastAutoSearchQuery = ''
 let seenSearchKeys = new Set<string>()
 let seenSearchFailures = new Set<string>()
 
@@ -228,8 +233,8 @@ const failedSummaryMessage = computed(() => {
   }
   const preview = failedSourceDetails.value.slice(0, 2).join('；')
   return preview
-    ? `${counts.join(' · ')}。摘要：${preview}（点击下方「事件日志」查看完整明细）`
-    : `${counts.join(' · ')}。请点击「事件日志」查看失败原因（如 SSRF 拦截、超时或规则异常）。`
+    ? `${counts.join(' · ')}。摘要：${preview}（点击下方「搜索详情」查看完整明细）`
+    : `${counts.join(' · ')}。请点击「搜索详情」查看失败原因（如超时、网络受限或规则异常）。`
 })
 
 interface SearchBatchOutcome {
@@ -425,9 +430,31 @@ async function executeSearch(q: string, offset: number, append: boolean) {
   }
 }
 
+function shouldAutoFocusSearchInput(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false
+  }
+  return window.matchMedia('(hover: hover) and (pointer: fine)').matches
+}
+
+function syncSearchQueryFromRoute(rawQuery: unknown) {
+  const q = normalizeRouteSearchQuery(rawQuery)
+  if (!q || q === lastAutoSearchQuery) return
+  lastAutoSearchQuery = q
+  if (activeTab.value !== 'search') {
+    activeTab.value = 'search'
+  }
+  query.value = q
+  void executeSearch(q, 0, false)
+}
+
 async function startSearch() {
   const q = query.value.trim()
   if (!q) return
+  lastAutoSearchQuery = q
+  if (normalizeRouteSearchQuery(route.query.q) !== q || route.query.tab !== 'search') {
+    void router.replace({ query: { ...route.query, tab: 'search', q } })
+  }
   await executeSearch(q, 0, false)
 }
 
@@ -853,9 +880,16 @@ function healthColor(score: number): string {
 }
 
 watch(
+  () => route.query.q,
+  (nextQ) => {
+    syncSearchQueryFromRoute(nextQ)
+  },
+)
+
+watch(
   () => [activeTab.value, manageScope.value] as const,
   ([tab, scope], prev) => {
-    void router.replace({ query: { tab, scope } })
+    void router.replace({ query: { ...route.query, tab, scope } })
     const prevTab = prev?.[0]
     const prevScope = prev?.[1]
     if (tab === 'manage') {
@@ -883,6 +917,14 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', handleEscape)
   void sourcesStore.load(true)
+  const routeSearchQ = normalizeRouteSearchQuery(route.query.q)
+  if (routeSearchQ) {
+    syncSearchQueryFromRoute(routeSearchQ)
+  } else if (activeTab.value === 'search' && shouldAutoFocusSearchInput()) {
+    void nextTick(() => {
+      searchInputRef.value?.focus()
+    })
+  }
   if (activeTab.value === 'manage') {
     const tasks: Promise<unknown>[] = [
       sourcesStore.loadProbeSummary(manageScope.value),
@@ -906,7 +948,7 @@ onBeforeUnmount(() => {
   <section class="stack">
     <div class="page-header">
       <div>
-        <h1 class="page-title">搜索与书源</h1>
+        <h1 class="page-title">找书与书源</h1>
         <p class="muted" style="margin: 2px 0 0; font-size: 0.88rem">
           已启用 {{ sourcesStore.enabledCount }} / {{ sourcesStore.items.length }} 条书源（公共源池 {{ sourcesStore.publicSources.length }} · 我的私有源 {{ sourcesStore.privateSources.length }}）
         </p>
@@ -917,28 +959,28 @@ onBeforeUnmount(() => {
           :class="{ active: activeTab === 'search' }"
           @click="activeTab = 'search'"
         >
-          SSE 聚合搜索
+          搜书
         </button>
         <button
           type="button"
           :class="{ active: activeTab === 'explore' }"
           @click="activeTab = 'explore'"
         >
-          发现页
+          发现
         </button>
         <button
           type="button"
           :class="{ active: activeTab === 'manage' }"
           @click="activeTab = 'manage'"
         >
-          书源管理
+          书源
         </button>
         <button
           type="button"
           :class="{ active: activeTab === 'subscriptions' }"
           @click="activeTab = 'subscriptions'"
         >
-          书源订阅
+          订阅
         </button>
       </div>
     </div>
@@ -946,28 +988,30 @@ onBeforeUnmount(() => {
     <!-- Search Tab -->
     <template v-if="activeTab === 'search'">
       <div class="card stack">
-        <form class="row" @submit.prevent="startSearch">
+        <form class="row sources-search-form" @submit.prevent="startSearch">
           <input
+            ref="searchInputRef"
             v-model="query"
             type="search"
-            placeholder="输入书名或作者关键词，各书源结果实时流式返回..."
-            style="flex: 1; min-width: 220px"
+            placeholder="输入书名或作者，边搜边出结果…"
+            aria-label="搜书关键词"
+            class="sources-search-input"
           />
-          <button v-if="!searching" type="submit" :disabled="!query.trim()">流式搜索</button>
-          <button v-else type="button" class="btn-danger" @click="stopSearch(true)">取消搜索</button>
+          <button v-if="!searching" type="submit" :disabled="!query.trim()">搜书</button>
+          <button v-else type="button" class="btn-danger" @click="stopSearch(true)">停止</button>
         </form>
 
         <div class="row" style="justify-content: space-between; font-size: 0.84rem">
           <div class="row" style="gap: 8px">
             <span class="muted">
               <template v-if="searching && autoScanActive">
-                <span class="pulse-dot" /> 未命中同名，自动续扫第 {{ autoScanBatch }}/{{ SEARCH_MAX_AUTO_BATCHES }} 批…（已扫 {{ autoScanScannedLabel }}）
+                <span class="pulse-dot" /> 暂未找到同名书，正在自动多找第 {{ autoScanBatch }}/{{ SEARCH_MAX_AUTO_BATCHES }} 批…（已查 {{ autoScanScannedLabel }} 个书源）
                 <template v-if="searchStatus?.activeSources !== undefined">
                   （本批可用源 {{ searchStatus.activeSources }}）
                 </template>
               </template>
               <template v-else-if="searching">
-                <span class="pulse-dot" /> 正在并发查询本批书源（Top {{ SEARCH_BATCH_SIZE }}）...
+                <span class="pulse-dot" /> 正在为你搜书（本批 {{ SEARCH_BATCH_SIZE }} 个书源）…
                 <template v-if="searchStatus?.activeSources !== undefined">
                   （本批可用源 {{ searchStatus.activeSources }}）
                 </template>
@@ -985,7 +1029,7 @@ onBeforeUnmount(() => {
                 {{ searchStatus.message }}
               </template>
               <template v-else>
-                默认快速检索前 {{ SEARCH_BATCH_SIZE }} 个高健康度书源（预算 {{ SEARCH_BUDGET_MS / 1000 }}s），未命中同名时自动续扫最多 {{ SEARCH_MAX_AUTO_BATCHES }} 批。
+                优先搜索响应最快的书源，找不到同名书时会自动多找几批。
               </template>
             </span>
             <span v-if="!searching && searchDone && exactMatchCount > 0" class="badge badge-ok">
@@ -1035,7 +1079,7 @@ onBeforeUnmount(() => {
               class="btn-ghost btn-xs"
               @click="showRawLogs = !showRawLogs"
             >
-              {{ showRawLogs ? '隐藏事件日志' : `事件日志 (${searchLogs.length})` }}
+              {{ showRawLogs ? '隐藏搜索详情' : `搜索详情 (${searchLogs.length})` }}
             </button>
           </div>
         </div>
@@ -1090,7 +1134,7 @@ onBeforeUnmount(() => {
                 class="badge"
                 :class="group.primary.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'"
               >
-                {{ group.primary.sourceScope }}
+                {{ formatSourceScopeLabel(group.primary.sourceScope) }}
               </span>
               <span class="badge">{{ group.primary.sourceName }}</span>
               <span v-if="group.primary.latencyMs !== null && group.primary.latencyMs !== undefined" class="muted" style="font-size: 0.78rem">
@@ -1123,7 +1167,7 @@ onBeforeUnmount(() => {
                   class="badge"
                   :class="alt.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'"
                 >
-                  {{ alt.sourceScope }}
+                  {{ formatSourceScopeLabel(alt.sourceScope) }}
                 </span>
                 <span class="search-alt-name">{{ alt.sourceName }}</span>
                 <span v-if="alt.latencyMs !== null && alt.latencyMs !== undefined" class="muted">
@@ -1194,7 +1238,7 @@ onBeforeUnmount(() => {
                 精确匹配
               </span>
               <span v-if="item.sourceScope" class="badge" :class="item.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'">
-                {{ item.sourceScope }}
+                {{ formatSourceScopeLabel(item.sourceScope) }}
               </span>
               <span class="badge">{{ item.sourceName }}</span>
               <span v-if="item.latencyMs !== null && item.latencyMs !== undefined" class="muted" style="font-size: 0.78rem">
@@ -1240,7 +1284,7 @@ onBeforeUnmount(() => {
             本批暂未命中结果，可点击上方「{{ continueSearchLabel }}」继续检索后续书源。
           </template>
           <template v-else>
-            本次搜索未返回结果。请确认已在「书源管理」中导入并启用合法的 Legado 3.0 书源，或调整搜索关键词重试。
+            没有找到相关书籍。可以换个关键词试试，或前往「书源」页确认已添加并启用可用书源。
           </template>
         </p>
       </div>

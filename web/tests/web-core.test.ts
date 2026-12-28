@@ -54,9 +54,11 @@ import {
   formatProbeJobProgress,
   formatReadingDuration,
   formatSize,
+  formatSourceScopeLabel,
   getProbeStatusMeta,
   isExactTitleMatch,
   matchesProbeFilter,
+  normalizeRouteSearchQuery,
   normalizeSearchTitle,
   parseSourceImportJson,
   PASSWORD_MAX_LENGTH,
@@ -1893,4 +1895,29 @@ test('validateChangePassword enforces non-empty current, 8..128 length, differen
   const maxValid = 'b'.repeat(128)
   assert.equal(validateChangePassword('oldpass123', maxValid, maxValid), null)
   assert.equal(validateChangePassword('oldpass123', 'Str0ng!密码#2026', 'Str0ng!密码#2026'), null)
+})
+
+test('normalizeRouteSearchQuery trims strings, picks first non-blank array entry, and strips control chars', () => {
+  assert.equal(normalizeRouteSearchQuery('  诡秘之主  '), '诡秘之主')
+  assert.equal(normalizeRouteSearchQuery('三体\u0000\r\n'), '三体')
+  assert.equal(normalizeRouteSearchQuery(['', '   ', ' 凡人修仙传 ', '其他']), '凡人修仙传')
+  assert.equal(normalizeRouteSearchQuery([null, '  雪中悍刀行  ']), '雪中悍刀行')
+  assert.equal(normalizeRouteSearchQuery(['', '   ']), '')
+  assert.equal(normalizeRouteSearchQuery('   '), '')
+  assert.equal(normalizeRouteSearchQuery(''), '')
+  assert.equal(normalizeRouteSearchQuery(null), '')
+  assert.equal(normalizeRouteSearchQuery(undefined), '')
+  assert.equal(normalizeRouteSearchQuery(42), '')
+})
+
+test('formatSourceScopeLabel maps PUBLIC and PRIVATE to friendly Chinese labels safely', () => {
+  assert.equal(formatSourceScopeLabel('PUBLIC'), '公共源')
+  assert.equal(formatSourceScopeLabel('PRIVATE'), '私有源')
+  assert.equal(formatSourceScopeLabel('  public  '), '公共源')
+  assert.equal(formatSourceScopeLabel('private'), '私有源')
+  assert.equal(formatSourceScopeLabel(''), '')
+  assert.equal(formatSourceScopeLabel('   '), '')
+  assert.equal(formatSourceScopeLabel(null), '')
+  assert.equal(formatSourceScopeLabel(undefined), '')
+  assert.equal(formatSourceScopeLabel('CUSTOM'), 'CUSTOM')
 })
