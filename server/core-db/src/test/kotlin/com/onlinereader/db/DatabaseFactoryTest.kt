@@ -842,6 +842,16 @@ class DatabaseFactoryTest {
         )
         assertTrue(POSTGRES_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL.contains("IF NOT EXISTS auto_disabled_at"))
         assertTrue(SQLITE_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL.contains("auto_disabled_at"))
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_book_sources_search_rank " +
+                "ON book_sources (scope, enabled, last_check_status, last_check_latency_ms)",
+            CREATE_BOOK_SOURCES_SEARCH_RANK_INDEX_SQL,
+        )
+        assertEquals(
+            "CREATE INDEX IF NOT EXISTS idx_book_sources_private_rank " +
+                "ON book_sources (owner_id, enabled, last_check_status, last_check_latency_ms)",
+            CREATE_BOOK_SOURCES_PRIVATE_RANK_INDEX_SQL,
+        )
     }
 
     @Test
@@ -992,5 +1002,136 @@ class DatabaseFactoryTest {
             secondHandle.close()
             tempDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `creates book_sources search and private rank indexes idempotently on fresh and legacy SQLite DBs`() {
+        val freshDir = Files.createTempDirectory("online-reader-db-rank-idx-fresh")
+        val freshHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = freshDir.resolve("fresh.db").toString()),
+        )
+        try {
+            assertRankIndexes(freshHandle)
+            // Calling ensureMigrations repeatedly must remain a safe no-op.
+            DatabaseFactory.ensureMigrations(freshHandle.database, DbType.SQLITE)
+            assertRankIndexes(freshHandle)
+        } finally {
+            freshHandle.close()
+            freshDir.toFile().deleteRecursively()
+        }
+
+        val legacyDir = Files.createTempDirectory("online-reader-db-rank-idx-legacy")
+        val legacyFile = legacyDir.resolve("legacy.db")
+        val normalizedPath = legacyFile.toAbsolutePath().toString().replace('\\', '/')
+        DriverManager.getConnection("jdbc:sqlite:$normalizedPath").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role VARCHAR(16) NOT NULL,
+                        quota_bytes BIGINT NOT NULL DEFAULT 209715200,
+                        disabled BOOLEAN NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 0,
+                        created_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    """
+                    CREATE TABLE book_sources (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope VARCHAR(16) NOT NULL,
+                        owner_id BIGINT REFERENCES users(id),
+                        source_url VARCHAR(512) NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        group_name VARCHAR(255),
+                        raw_json TEXT NOT NULL,
+                        source_hash VARCHAR(64) NOT NULL,
+                        enabled BOOLEAN NOT NULL DEFAULT 1,
+                        health_score DOUBLE NOT NULL DEFAULT 100.0,
+                        avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                        fail_streak INTEGER NOT NULL DEFAULT 0,
+                        updated_at BIGINT NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                stmt.execute(
+                    "INSERT INTO book_sources (scope, source_url, name, raw_json, source_hash, updated_at) " +
+                        "VALUES ('PUBLIC', 'https://legacy-rank.example.com', 'Legacy Rank', '{}', 'hr1', 1000)",
+                )
+            }
+        }
+
+        val firstLegacyHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = legacyFile.toString()),
+        )
+        try {
+            assertRankIndexes(firstLegacyHandle)
+            DatabaseFactory.ensureMigrations(firstLegacyHandle.database, DbType.SQLITE)
+            assertRankIndexes(firstLegacyHandle)
+        } finally {
+            firstLegacyHandle.close()
+        }
+
+        val secondLegacyHandle = DatabaseFactory.init(
+            DatabaseConfig(type = DbType.SQLITE, sqlitePath = legacyFile.toString()),
+        )
+        try {
+            assertRankIndexes(secondLegacyHandle)
+            val row = transaction(secondLegacyHandle.database) {
+                BookSourcesTable.selectAll().single()
+            }
+            assertEquals("Legacy Rank", row[BookSourcesTable.name])
+            assertNull(row[BookSourcesTable.lastCheckStatus])
+            assertNull(row[BookSourcesTable.lastCheckLatencyMs])
+        } finally {
+            secondLegacyHandle.close()
+            legacyDir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun assertRankIndexes(handle: DatabaseHandle) {
+        handle.dataSource.connection.use { conn ->
+            val indexNames = mutableSetOf<String>()
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery("SELECT name FROM sqlite_master WHERE type = 'index'").use { rs ->
+                    while (rs.next()) {
+                        indexNames.add(rs.getString(1))
+                    }
+                }
+            }
+            assertTrue(
+                indexNames.contains(BOOK_SOURCES_SEARCH_RANK_INDEX_NAME),
+                "Missing $BOOK_SOURCES_SEARCH_RANK_INDEX_NAME in $indexNames",
+            )
+            assertTrue(
+                indexNames.contains(BOOK_SOURCES_PRIVATE_RANK_INDEX_NAME),
+                "Missing $BOOK_SOURCES_PRIVATE_RANK_INDEX_NAME in $indexNames",
+            )
+
+            assertEquals(
+                listOf("scope", "enabled", "last_check_status", "last_check_latency_ms"),
+                sqliteIndexColumns(conn, BOOK_SOURCES_SEARCH_RANK_INDEX_NAME),
+            )
+            assertEquals(
+                listOf("owner_id", "enabled", "last_check_status", "last_check_latency_ms"),
+                sqliteIndexColumns(conn, BOOK_SOURCES_PRIVATE_RANK_INDEX_NAME),
+            )
+        }
+    }
+
+    private fun sqliteIndexColumns(conn: java.sql.Connection, indexName: String): List<String> {
+        val columns = mutableListOf<String>()
+        conn.createStatement().use { stmt ->
+            stmt.executeQuery("PRAGMA index_info(\"$indexName\")").use { rs ->
+                while (rs.next()) {
+                    columns.add(rs.getString("name"))
+                }
+            }
+        }
+        return columns
     }
 }

@@ -32,6 +32,10 @@ class SourceProbeRepositoryTest {
             avgLatencyMs: Int = 0,
             failStreak: Int = 0,
             healthScore: Double = 100.0,
+            lastCheckedAt: Long? = null,
+            lastCheckStatus: String? = null,
+            lastCheckLatencyMs: Int? = null,
+            consecutiveCheckFailures: Int = 0,
         ): Long =
             transaction(handle.database) {
                 BookSourcesTable.insert {
@@ -45,6 +49,10 @@ class SourceProbeRepositoryTest {
                     it[BookSourcesTable.avgLatencyMs] = avgLatencyMs
                     it[BookSourcesTable.failStreak] = failStreak
                     it[BookSourcesTable.healthScore] = healthScore
+                    it[BookSourcesTable.lastCheckedAt] = lastCheckedAt
+                    it[BookSourcesTable.lastCheckStatus] = lastCheckStatus
+                    it[BookSourcesTable.lastCheckLatencyMs] = lastCheckLatencyMs
+                    it[BookSourcesTable.consecutiveCheckFailures] = consecutiveCheckFailures
                     it[BookSourcesTable.updatedAt] = 1_000L
                 }[BookSourcesTable.id]
             }
@@ -554,6 +562,306 @@ class SourceProbeRepositoryTest {
                 limit = 0,
             )
             assertEquals(listOf(nullFirst), coercedMinLimit.map { it.id })
+        }
+    }
+
+    @Test
+    fun `listPrioritizedEnabledSourceIds ranks fast OK ahead of slow OK, unchecked, EMPTY, and ERROR with strict isolation`() {
+        createFixture().use { fx ->
+            // Excluded: disabled even though fast OK.
+            fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://disabled-fast.example.com",
+                enabled = false,
+                healthScore = 100.0,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 10,
+            )
+
+            // Tier 4: failing statuses (inserted first to verify ordering is not insertion order).
+            val timeoutTwoFailuresHighHealth = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://timeout-2.example.com",
+                healthScore = 95.0,
+                lastCheckStatus = "TIMEOUT",
+                lastCheckLatencyMs = 20,
+                consecutiveCheckFailures = 2,
+            )
+            val ssrfTwoFailuresLowHealth = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ssrf-2.example.com",
+                healthScore = 40.0,
+                lastCheckStatus = "SSRF_BLOCKED",
+                lastCheckLatencyMs = 5,
+                consecutiveCheckFailures = 2,
+            )
+            val errorOneFailure = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://error-1.example.com",
+                healthScore = 10.0,
+                lastCheckStatus = "ERROR",
+                lastCheckLatencyMs = 500,
+                consecutiveCheckFailures = 1,
+            )
+
+            // Tier 3: EMPTY ordered by lastCheckLatencyMs ASC NULLS LAST, healthScore DESC.
+            val emptyNullLatency = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://empty-null.example.com",
+                healthScore = 100.0,
+                lastCheckStatus = "EMPTY",
+                lastCheckLatencyMs = null,
+            )
+            val emptySlow = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://empty-slow.example.com",
+                healthScore = 90.0,
+                lastCheckStatus = "EMPTY",
+                lastCheckLatencyMs = 250,
+            )
+            val emptyFast = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://empty-fast.example.com",
+                healthScore = 20.0,
+                lastCheckStatus = "EMPTY",
+                lastCheckLatencyMs = 40,
+            )
+
+            // Tier 2: unchecked (lastCheckStatus == null) ordered by healthScore DESC, avgLatencyMs ASC, id ASC.
+            // Give uncheckedLowHealth consecutiveCheckFailures = 0 and uncheckedHighHealthSlow a non-zero value
+            // to ensure consecutiveCheckFailures never overrides healthScore for unchecked rows.
+            val uncheckedLowHealth = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://unchecked-low.example.com",
+                healthScore = 50.0,
+                avgLatencyMs = 10,
+                lastCheckStatus = null,
+                consecutiveCheckFailures = 0,
+            )
+            val uncheckedHighSlow = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://unchecked-high-slow.example.com",
+                healthScore = 90.0,
+                avgLatencyMs = 400,
+                lastCheckStatus = null,
+                consecutiveCheckFailures = 5,
+            )
+            val uncheckedHighFastFirst = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://unchecked-high-fast-1.example.com",
+                healthScore = 90.0,
+                avgLatencyMs = 100,
+                lastCheckStatus = null,
+            )
+            val uncheckedHighFastSecond = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://unchecked-high-fast-2.example.com",
+                healthScore = 90.0,
+                avgLatencyMs = 100,
+                lastCheckStatus = null,
+            )
+
+            // Tier 1: OK ordered by lastCheckLatencyMs ASC NULLS LAST, healthScore DESC, avgLatencyMs ASC.
+            val okNullLatency = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ok-null.example.com",
+                healthScore = 100.0,
+                avgLatencyMs = 50,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = null,
+            )
+            val ok300LowHealth = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ok-300-low.example.com",
+                healthScore = 75.0,
+                avgLatencyMs = 20,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 300,
+            )
+            val ok300HighHealthSlowAvg = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ok-300-high-slow.example.com",
+                healthScore = 95.0,
+                avgLatencyMs = 500,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 300,
+            )
+            val ok300HighHealthFastAvg = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ok-300-high-fast.example.com",
+                healthScore = 95.0,
+                avgLatencyMs = 120,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 300,
+            )
+            val ok50Fast = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://ok-50.example.com",
+                healthScore = 60.0,
+                avgLatencyMs = 999,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 50,
+            )
+
+            // Private sources for User A and User B.
+            val userAPrivateFastOk = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://user-a-fast.example.com",
+                healthScore = 80.0,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 25,
+            )
+            fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://user-a-disabled.example.com",
+                enabled = false,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 1,
+            )
+            val userBPrivateFastOk = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userB,
+                url = "https://user-b-fast.example.com",
+                healthScore = 100.0,
+                lastCheckStatus = "OK",
+                lastCheckLatencyMs = 5,
+            )
+
+            val expectedPublicOrder = listOf(
+                ok50Fast,
+                ok300HighHealthFastAvg,
+                ok300HighHealthSlowAvg,
+                ok300LowHealth,
+                okNullLatency,
+                uncheckedHighFastFirst,
+                uncheckedHighFastSecond,
+                uncheckedHighSlow,
+                uncheckedLowHealth,
+                emptyFast,
+                emptySlow,
+                emptyNullLatency,
+                errorOneFailure,
+                timeoutTwoFailuresHighHealth,
+                ssrfTwoFailuresLowHealth,
+            )
+
+            assertEquals(
+                listOf(userAPrivateFastOk) + expectedPublicOrder,
+                fx.repo.listPrioritizedEnabledSourceIds(fx.userA),
+            )
+            assertEquals(
+                listOf(userBPrivateFastOk) + expectedPublicOrder,
+                fx.repo.listPrioritizedEnabledSourceIds(fx.userB),
+            )
+            assertEquals(
+                expectedPublicOrder,
+                fx.repo.listPrioritizedEnabledSourceIds(fx.userA, includePublic = true, includePrivate = false),
+            )
+            assertEquals(
+                listOf(userAPrivateFastOk),
+                fx.repo.listPrioritizedEnabledSourceIds(fx.userA, includePublic = false, includePrivate = true),
+            )
+            assertEquals(
+                emptyList(),
+                fx.repo.listPrioritizedEnabledSourceIds(fx.userA, includePublic = false, includePrivate = false),
+            )
+        }
+    }
+
+    @Test
+    fun `listEnabledSourceIdsForFullProbe scopes strictly, excludes disabled, and puts null lastCheckedAt first`() {
+        createFixture().use { fx ->
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listEnabledSourceIdsForFullProbe("PRIVATE", ownerId = null)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                fx.repo.listEnabledSourceIdsForFullProbe("GLOBAL", ownerId = null)
+            }
+
+            // PUBLIC pool
+            val pubRecent = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-recent.example.com",
+                lastCheckedAt = 5_000L,
+            )
+            fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-disabled.example.com",
+                enabled = false,
+                lastCheckedAt = null,
+            )
+            val pubUncheckedFirst = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-null-1.example.com",
+                lastCheckedAt = null,
+            )
+            val pubOldest = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-oldest.example.com",
+                lastCheckedAt = 1_000L,
+            )
+            val pubUncheckedSecond = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-null-2.example.com",
+                lastCheckedAt = null,
+            )
+            val pubMiddle = fx.insertSource(
+                scope = "PUBLIC",
+                url = "https://probe-middle.example.com",
+                lastCheckedAt = 3_000L,
+            )
+
+            // User A PRIVATE pool
+            val userAChecked = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-probe-checked.example.com",
+                lastCheckedAt = 2_000L,
+            )
+            val userAUnchecked = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-probe-null.example.com",
+                lastCheckedAt = null,
+            )
+            fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userA,
+                url = "https://a-probe-disabled.example.com",
+                enabled = false,
+                lastCheckedAt = null,
+            )
+
+            // User B PRIVATE pool
+            val userBUnchecked = fx.insertSource(
+                scope = "PRIVATE",
+                ownerId = fx.userB,
+                url = "https://b-probe-null.example.com",
+                lastCheckedAt = null,
+            )
+
+            assertEquals(
+                listOf(pubUncheckedFirst, pubUncheckedSecond, pubOldest, pubMiddle, pubRecent),
+                fx.repo.listEnabledSourceIdsForFullProbe("PUBLIC", ownerId = fx.userA, onlyUncheckedFirst = true),
+            )
+            assertEquals(
+                listOf(pubRecent, pubUncheckedFirst, pubOldest, pubUncheckedSecond, pubMiddle),
+                fx.repo.listEnabledSourceIdsForFullProbe("PUBLIC", ownerId = null, onlyUncheckedFirst = false),
+            )
+            assertEquals(
+                listOf(userAUnchecked, userAChecked),
+                fx.repo.listEnabledSourceIdsForFullProbe("private", ownerId = fx.userA, onlyUncheckedFirst = true),
+            )
+            assertEquals(
+                listOf(userAChecked, userAUnchecked),
+                fx.repo.listEnabledSourceIdsForFullProbe("PRIVATE", ownerId = fx.userA, onlyUncheckedFirst = false),
+            )
+            assertEquals(
+                listOf(userBUnchecked),
+                fx.repo.listEnabledSourceIdsForFullProbe("PRIVATE", ownerId = fx.userB),
+            )
         }
     }
 }

@@ -51,6 +51,22 @@ object BookSourcesTable : Table("book_sources") {
     init {
         index(isUnique = false, scope, ownerId)
         index(isUnique = false, sourceUrl)
+        index(
+            customIndexName = "idx_book_sources_search_rank",
+            isUnique = false,
+            scope,
+            enabled,
+            lastCheckStatus,
+            lastCheckLatencyMs,
+        )
+        index(
+            customIndexName = "idx_book_sources_private_rank",
+            isUnique = false,
+            ownerId,
+            enabled,
+            lastCheckStatus,
+            lastCheckLatencyMs,
+        )
         // Partial unique indexes (idx_book_sources_public_url on (source_url) WHERE scope = 'PUBLIC'
         // and idx_book_sources_private_owner_url on (owner_id, source_url) WHERE scope = 'PRIVATE')
         // are created in DatabaseFactory.ensureMigrations() so SQLite/PostgreSQL DDL stays identical
