@@ -9,6 +9,28 @@ application {
     mainClass.set("com.onlinereader.api.ApplicationKt")
 }
 
+// Dev flag applies strictly to :app-api:run (never baked into production shadowJar/startScripts).
+val isKtorDevMode = providers.gradleProperty("dev")
+    .map { it.isBlank() || it.equals("true", ignoreCase = true) }
+    .orElse(
+        providers.environmentVariable("KTOR_DEVELOPMENT")
+            .map { it.equals("true", ignoreCase = true) },
+    )
+    .getOrElse(false)
+
+tasks.named<JavaExec>("run") {
+    val args = mutableListOf(
+        "--enable-native-access=ALL-UNNAMED",
+        "-XX:+UseCompactObjectHeaders",
+        "-XX:+UseG1GC",
+        "-Xmx512m",
+    )
+    if (isKtorDevMode) {
+        args.add("-Dio.ktor.development=true")
+    }
+    jvmArgs(args)
+}
+
 dependencies {
     implementation(project(":core-db"))
     implementation(project(":core-source"))
