@@ -14,6 +14,11 @@ export interface AuthResponse {
   user: UserProfile
 }
 
+export interface ChangePasswordPayload {
+  currentPassword: string
+  newPassword: string
+}
+
 export interface HealthResponse {
   status: string
   version: string

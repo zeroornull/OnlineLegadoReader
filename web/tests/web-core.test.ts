@@ -59,6 +59,8 @@ import {
   matchesProbeFilter,
   normalizeSearchTitle,
   parseSourceImportJson,
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
   sanitizeImageUrl,
   SEARCH_AUTO_TIME_BUDGET_MS,
   SEARCH_MAX_AUTO_BATCHES,
@@ -68,6 +70,7 @@ import {
   splitParagraphs,
   stripLeadingDuplicateHeading,
   titleMatchRank,
+  validateChangePassword,
 } from '../src/utils/format.ts'
 import { computeScrollTopForIndex, computeVirtualWindow } from '../src/utils/virtualList.ts'
 
@@ -1861,4 +1864,33 @@ test('computeCacheRangePreview shows wrap-around priority hint for ALL_UNCACHED 
       label: '优先从第 100 章往后，再补齐前面',
     },
   )
+})
+
+test('validateChangePassword enforces non-empty current, 8..128 length, difference, and confirmation match', () => {
+  assert.equal(PASSWORD_MIN_LENGTH, 8)
+  assert.equal(PASSWORD_MAX_LENGTH, 128)
+
+  // Empty current password
+  assert.equal(validateChangePassword('', 'newpass123', 'newpass123'), '请输入当前密码')
+
+  // Too short new password (0 and 7 chars)
+  assert.equal(validateChangePassword('oldpass123', '', ''), '新密码长度至少为 8 位')
+  assert.equal(validateChangePassword('oldpass123', '1234567', '1234567'), '新密码长度至少为 8 位')
+
+  // Too long new password (129 chars)
+  const tooLong = 'a'.repeat(129)
+  assert.equal(validateChangePassword('oldpass123', tooLong, tooLong), '新密码长度不能超过 128 位')
+
+  // Same as current password
+  assert.equal(validateChangePassword('oldpass123', 'oldpass123', 'oldpass123'), '新密码不能与当前密码相同')
+
+  // Confirmation mismatch
+  assert.equal(validateChangePassword('oldpass123', 'newpass123', 'newpass124'), '两次输入的新密码不一致')
+  assert.equal(validateChangePassword('oldpass123', 'newpass123', ''), '两次输入的新密码不一致')
+
+  // Valid boundary and typical cases
+  assert.equal(validateChangePassword('oldpass123', '12345678', '12345678'), null)
+  const maxValid = 'b'.repeat(128)
+  assert.equal(validateChangePassword('oldpass123', maxValid, maxValid), null)
+  assert.equal(validateChangePassword('oldpass123', 'Str0ng!密码#2026', 'Str0ng!密码#2026'), null)
 })

@@ -15,6 +15,7 @@ import {
   type BookSourceDetailDto,
   type BookSourceDto,
   type BookType,
+  type ChangePasswordPayload,
   type ChapterContentDto,
   type ChapterMetaDto,
   type CheckUpdatesResult,
@@ -228,6 +229,12 @@ export const api = {
     }),
 
   me: () => request<UserProfile>('/auth/me'),
+
+  changePassword: (payload: ChangePasswordPayload) =>
+    request<AuthResponse>('/auth/password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // ---------- Admin Invites ----------
   listInvites: () => request<InviteCodeDto[]>('/admin/invites'),
