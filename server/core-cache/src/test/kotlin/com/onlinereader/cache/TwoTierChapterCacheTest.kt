@@ -392,4 +392,280 @@ class TwoTierChapterCacheTest {
             )
         }
     }
+
+    @Test
+    fun `pinned L2 entries survive evictExpired, trimL2ToMaxBytes, and get past l2Ttl while pin files are never deleted as stale tmp`() {
+        val dir = Files.createTempDirectory("online-reader-pin-evict-test")
+        try {
+            val clock = AtomicLong(1_000L)
+            val l2 = FileL2ChapterStore(dir, clockMs = { clock.get() })
+            val cache = TwoTierChapterCache(
+                l2 = l2,
+                maxL1Entries = 10,
+                l2Ttl = Duration.ofSeconds(10),
+                clockMs = { clock.get() },
+            )
+
+            val pinnedKey = ChapterCacheKey.publicChapterKey("s", "b", "/pinned")
+            val unpinnedKey = ChapterCacheKey.publicChapterKey("s", "b", "/unpinned")
+            val pinnedChapter = CachedChapter(pinnedKey, "Pinned", "keep-forever-".repeat(20), clock.get())
+            val unpinnedChapter = CachedChapter(unpinnedKey, "Unpinned", "evict-me-".repeat(20), clock.get())
+
+            assertTrue(cache.put(pinnedChapter, pinned = true, pinOwner = "u:1"))
+            assertFalse(cache.put(unpinnedChapter, pinned = false))
+            assertTrue(cache.isPinned(pinnedKey))
+            assertTrue(cache.isPinned(pinnedKey, "u:1"))
+            assertFalse(cache.isPinned(unpinnedKey))
+
+            // Verify .pin file sits beside .zst
+            val zstPath = l2.pathFor(pinnedKey)
+            val pinPath = zstPath.parent.resolve("${zstPath.fileName.toString().removeSuffix(".zst")}.pin")
+            assertTrue(Files.isRegularFile(zstPath))
+            assertTrue(Files.isRegularFile(pinPath))
+            assertEquals(listOf("u:1"), Files.readAllLines(pinPath))
+
+            // Plant an old stale .tmp file beside .pin to verify stale tmp cleanup leaves .pin untouched
+            val staleTmp = zstPath.parent.resolve(".${pinPath.fileName}.stale.tmp")
+            Files.writeString(staleTmp, "abandoned")
+            Files.setLastModifiedTime(staleTmp, java.nio.file.attribute.FileTime.fromMillis(1_000L))
+
+            // Advance past both l2Ttl and TMP_STALE_FALLBACK_MS (1h)
+            clock.set(1_000L + 4_000_000L)
+
+            val expiredDeleted = cache.evictExpired(Duration.ofSeconds(10), nowMs = clock.get())
+            assertEquals(1, expiredDeleted)
+            assertFalse(l2.exists(unpinnedKey))
+            assertTrue(l2.exists(pinnedKey))
+            assertTrue(Files.isRegularFile(pinPath))
+            assertFalse(Files.exists(staleTmp))
+
+            // Pinned chapter stays readable past l2Ttl from both warm L1 and cold L1
+            assertEquals(pinnedChapter, cache.get(pinnedKey))
+            assertNull(cache.get(pinnedKey, allowExpiredIfPinned = false))
+            assertTrue(cache.isPinned(pinnedKey)) // allowExpiredIfPinned=false must not delete pinned entry
+
+            val coldCache = TwoTierChapterCache(
+                l2 = l2,
+                l2Ttl = Duration.ofSeconds(10),
+                clockMs = { clock.get() },
+            )
+            assertEquals(pinnedChapter, coldCache.get(pinnedKey))
+            assertNull(coldCache.get(pinnedKey, allowExpiredIfPinned = false))
+            assertTrue(coldCache.hasChapter(pinnedKey))
+            assertTrue(coldCache.contains(pinnedKey))
+
+            // Trim L2 to 0 bytes -> unpinned is removed, pinned survives
+            val freshUnpinnedKey = ChapterCacheKey.publicChapterKey("s", "b", "/fresh")
+            coldCache.put(CachedChapter(freshUnpinnedKey, "Fresh", "drop-on-trim-".repeat(20), clock.get()))
+            val trimStats = coldCache.trimL2ToMaxBytes(0L)
+            assertEquals(1, trimStats.deletedEntries)
+            assertEquals(1, trimStats.remainingEntries)
+            assertFalse(l2.exists(freshUnpinnedKey))
+            assertTrue(l2.exists(pinnedKey))
+            assertTrue(Files.isRegularFile(pinPath))
+            assertTrue(coldCache.pinBytes() > 0L)
+            assertEquals(1L, coldCache.stats().pinnedEntries)
+            assertEquals(coldCache.pinBytes(), coldCache.stats().pinnedBytes)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `multi-owner pin protects shared entry until last owner unpins and supports bulk unpinAll`() {
+        val dir = Files.createTempDirectory("online-reader-multi-pin-test")
+        try {
+            val clock = AtomicLong(1_000L)
+            val l2 = FileL2ChapterStore(dir, clockMs = { clock.get() })
+            val cache = TwoTierChapterCache(
+                l2 = l2,
+                l2Ttl = Duration.ofSeconds(10),
+                clockMs = { clock.get() },
+            )
+
+            val k1 = ChapterCacheKey.publicChapterKey("s", "b", "/1")
+            val k2 = ChapterCacheKey.publicChapterKey("s", "b", "/2")
+            cache.put(CachedChapter(k1, "Ch 1", "shared-body-1-".repeat(10), clock.get()))
+            cache.put(CachedChapter(k2, "Ch 2", "shared-body-2-".repeat(10), clock.get()))
+
+            assertTrue(cache.pin(k1, "u:2"))
+            assertTrue(cache.pin(k1, "u:1"))
+            assertTrue(cache.pin(k1, "u:1")) // idempotent duplicate owner
+            assertTrue(cache.pin(k2, "u:1"))
+
+            val pinPath1 = l2.pathFor(k1).parent.resolve("${l2.pathFor(k1).fileName.toString().removeSuffix(".zst")}.pin")
+            assertEquals(listOf("u:1", "u:2"), Files.readAllLines(pinPath1))
+            assertEquals(2L, cache.stats().pinnedEntries)
+            val singleK1Size = Files.size(l2.pathFor(k1))
+            val singleK2Size = Files.size(l2.pathFor(k2))
+            assertEquals(singleK1Size + singleK2Size, cache.pinBytes())
+
+            // Reject invalid owner with newline
+            assertFailsWith<IllegalArgumentException> {
+                cache.pin(k1, "u:1\nu:3")
+            }
+
+            // Bulk unpin u:1 removes u:1 from both k1 and k2; k1 remains protected by u:2 while k2 loses .pin
+            assertEquals(2, cache.unpinAll(listOf(k1, k2, k2), pinOwner = "u:1"))
+            assertEquals(0, cache.unpinAll(listOf(k1, k2), pinOwner = "u:1"))
+
+            assertTrue(cache.isPinned(k1))
+            assertFalse(cache.isPinned(k1, "u:1"))
+            assertTrue(cache.isPinned(k1, "u:2"))
+            assertEquals(listOf("u:2"), Files.readAllLines(pinPath1))
+
+            assertFalse(cache.isPinned(k2))
+            val pinPath2 = l2.pathFor(k2).parent.resolve("${l2.pathFor(k2).fileName.toString().removeSuffix(".zst")}.pin")
+            assertFalse(Files.exists(pinPath2))
+            assertEquals(1L, cache.stats().pinnedEntries)
+            assertEquals(singleK1Size, cache.pinBytes())
+
+            // Advance past TTL: k2 is evicted, k1 survives
+            clock.set(20_000L)
+            assertEquals(1, cache.evictExpired(Duration.ofSeconds(10), nowMs = clock.get()))
+            assertTrue(l2.exists(k1))
+            assertFalse(l2.exists(k2))
+
+            // Unpinning last owner u:2 removes .pin so normal eviction removes k1
+            assertTrue(cache.unpin(k1, "u:2"))
+            assertFalse(cache.unpin(k1, "u:2"))
+            assertFalse(cache.isPinned(k1))
+            assertFalse(Files.exists(pinPath1))
+            assertEquals(0L, cache.stats().pinnedEntries)
+            assertEquals(0L, cache.pinBytes())
+
+            assertEquals(1, cache.evictExpired(Duration.ofSeconds(10), nowMs = clock.get()))
+            assertFalse(l2.exists(k1))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `hasChapter and countCachedChapters stay accurate without decompressing L2 or mutating L1 stats`() {
+        val dir = Files.createTempDirectory("online-reader-has-chapter-test")
+        try {
+            val clock = AtomicLong(1_000L)
+            val l2GetCalls = AtomicLong(0L)
+            val backingL2 = FileL2ChapterStore(dir, clockMs = { clock.get() })
+            val countingL2 = object : L2ChapterStore by backingL2 {
+                override fun get(cacheKey: String): ByteArray? {
+                    l2GetCalls.incrementAndGet()
+                    return backingL2.get(cacheKey)
+                }
+            }
+            val cache = TwoTierChapterCache(
+                l2 = countingL2,
+                maxL1Entries = 10,
+                l2Ttl = Duration.ofSeconds(10),
+                clockMs = { clock.get() },
+            )
+
+            val kWarm = ChapterCacheKey.publicChapterKey("s", "b", "/warm")
+            val kColdFresh = ChapterCacheKey.publicChapterKey("s", "b", "/cold-fresh")
+            val kColdExpired = ChapterCacheKey.publicChapterKey("s", "b", "/cold-expired")
+            val kColdPinned = ChapterCacheKey.publicChapterKey("s", "b", "/cold-pinned")
+            val kMissing = ChapterCacheKey.publicChapterKey("s", "b", "/missing")
+
+            cache.put(CachedChapter(kColdExpired, "Expired", "old-body-".repeat(10), clock.get()))
+            cache.put(CachedChapter(kColdPinned, "Pinned", "pin-body-".repeat(10), clock.get()), pinned = true, pinOwner = "u:1")
+
+            clock.set(15_000L)
+            cache.put(CachedChapter(kColdFresh, "Fresh", "fresh-body-".repeat(10), clock.get()))
+
+            // Populate a fresh cold cache instance so kCold* entries live only in L2
+            val coldCache = TwoTierChapterCache(
+                l2 = countingL2,
+                maxL1Entries = 10,
+                l2Ttl = Duration.ofSeconds(10),
+                clockMs = { clock.get() },
+            )
+            coldCache.put(CachedChapter(kWarm, "Warm", "warm-body-".repeat(10), clock.get()))
+
+            // hasChapter and countCachedChapters must never read/decompress L2 payloads or bump L1 hit/miss counters
+            val allKeys = listOf(kWarm, kColdFresh, kColdExpired, kColdPinned, kMissing, kWarm)
+            assertTrue(coldCache.hasChapter(kWarm))
+            assertTrue(coldCache.hasChapter(kColdFresh))
+            assertFalse(coldCache.hasChapter(kColdExpired))
+            assertTrue(coldCache.hasChapter(kColdPinned))
+            assertFalse(coldCache.hasChapter(kMissing))
+            assertEquals(3, coldCache.countCachedChapters(allKeys))
+            assertEquals(0, coldCache.countCachedChapters(emptyList()))
+
+            assertEquals(0L, l2GetCalls.get())
+            val stats = coldCache.stats()
+            assertEquals(0L, stats.l1HitCount)
+            assertEquals(0L, stats.l1MissCount)
+            assertEquals(0L, stats.l2HitCount)
+            assertEquals(0L, stats.l2MissCount)
+
+            // Expired entry was not deleted or corrupted by hasChapter
+            assertTrue(backingL2.exists(kColdExpired))
+            assertTrue(coldCache.isPinned(kColdPinned))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `enforces maxPinnedBytes softly without deleting existing pinned data and reloads totals on cold start`() {
+        val dir = Files.createTempDirectory("online-reader-pin-cap-test")
+        try {
+            val l2 = FileL2ChapterStore(dir)
+            val sizingCache = TwoTierChapterCache(l2)
+            val k1 = ChapterCacheKey.publicChapterKey("s", "b", "/cap1")
+            val k2 = ChapterCacheKey.publicChapterKey("s", "b", "/cap2")
+            val ch1 = CachedChapter(k1, "Ch 1", "unique-content-one-".repeat(15), 1_000L)
+            val ch2 = CachedChapter(k2, "Ch 2", "unique-content-two-".repeat(15), 1_000L)
+
+            sizingCache.put(ch1)
+            val ch1Size = Files.size(l2.pathFor(k1))
+            sizingCache.invalidate(k1)
+
+            val cappedCache = TwoTierChapterCache(
+                l2 = l2,
+                maxPinnedBytes = ch1Size + 1L,
+            )
+
+            // Missing entry cannot be pinned
+            assertFalse(cappedCache.pin(k1, "u:1"))
+
+            // First chapter fits within maxPinnedBytes
+            assertTrue(cappedCache.put(ch1, pinned = true, pinOwner = "u:1"))
+            assertTrue(cappedCache.isPinned(k1, "u:1"))
+            assertEquals(ch1Size, cappedCache.pinBytes())
+
+            // Adding a second owner to an already-pinned file uses 0 extra bytes and succeeds
+            assertTrue(cappedCache.pin(k1, "u:2"))
+            assertEquals(ch1Size, cappedCache.pinBytes())
+            assertEquals(1L, cappedCache.stats().pinnedEntries)
+
+            // Second distinct chapter exceeds maxPinnedBytes -> softly rejected, still cached unpinned
+            assertFalse(cappedCache.put(ch2, pinned = true, pinOwner = "u:1"))
+            assertFalse(cappedCache.isPinned(k2))
+            assertTrue(cappedCache.hasChapter(k2))
+            assertEquals(ch2, cappedCache.get(k2))
+
+            // Existing pinned entry remains intact and pinBytes unchanged
+            assertTrue(cappedCache.isPinned(k1, "u:1"))
+            assertEquals(ch1Size, cappedCache.pinBytes())
+            assertEquals(1L, cappedCache.stats().pinnedEntries)
+
+            // Updating an already-pinned entry adjusts tracked pinnedBytes
+            val biggerCh1 = ch1.copy(content = "expanded-unique-payload-${(1..40).joinToString("-")}")
+            assertTrue(cappedCache.put(biggerCh1, pinned = true, pinOwner = "u:1"))
+            val biggerSize = Files.size(l2.pathFor(k1))
+            assertTrue(biggerSize > ch1Size)
+            assertEquals(biggerSize, cappedCache.pinBytes())
+
+            // Brand-new FileL2ChapterStore instance reconstructs pinned counts from disk accurately
+            val reloadedL2 = FileL2ChapterStore(dir)
+            val reloadedCache = TwoTierChapterCache(reloadedL2, maxPinnedBytes = biggerSize + 1L)
+            assertEquals(biggerSize, reloadedCache.pinBytes())
+            assertEquals(1L, reloadedCache.stats().pinnedEntries)
+            assertFalse(reloadedCache.pin(k2, "u:1"))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
 }
