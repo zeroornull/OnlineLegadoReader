@@ -7,6 +7,8 @@ import {
   type ArchiveBookPayload,
   type ArchiveBookResponse,
   type AuthResponse,
+  type BookCacheJobStatus,
+  type BookCacheStatusResponse,
   type BookDetailDto,
   type BookmarkDto,
   type BookshelfItemDto,
@@ -16,6 +18,7 @@ import {
   type ChapterContentDto,
   type ChapterMetaDto,
   type CheckUpdatesResult,
+  type ClearBookCacheResponse,
   type CreateApiKeyPayload,
   type CreateApiKeyResponse,
   type CreateBookmarkPayload,
@@ -45,6 +48,7 @@ import {
   type SourceProbeSummaryDto,
   type SourceScope,
   type SourceSubscriptionDto,
+  type StartBookCachePayload,
   type StreamSearchOptions,
   type SubscriptionSyncResult,
   type SwitchCandidateDto,
@@ -59,7 +63,11 @@ import {
   type UserProfile,
   type UserSourceStateDto,
 } from './types'
-import { buildLocalBookDownloadName, parseSourceImportJson } from '../utils/format'
+import {
+  buildLocalBookDownloadName,
+  clampExportChapters,
+  parseSourceImportJson,
+} from '../utils/format'
 
 export * from './types'
 
@@ -386,17 +394,55 @@ export const api = {
     return request<ChapterContentDto>(`/books/${bookId}/chapters/${idx}${query}`)
   },
 
-  /** Optional contract: POST /api/books/{id}/archive */
+  /** Optional contract: POST /api/books/{id}/archive (export online book to local EPUB/TXT copy). */
   archiveBook: (bookId: number, payload: ArchiveBookPayload) => {
     const body: ArchiveBookPayload = { format: payload.format }
     if (typeof payload.maxChapters === 'number' && Number.isFinite(payload.maxChapters)) {
-      body.maxChapters = Math.min(1000, Math.max(1, Math.trunc(payload.maxChapters)))
+      body.maxChapters = clampExportChapters(payload.maxChapters)
     }
     return request<ArchiveBookResponse>(`/books/${bookId}/archive`, {
       method: 'POST',
       body: JSON.stringify(body),
     })
   },
+
+  // ---------- In-Place Offline Book Cache ----------
+  /** Starts an in-place server cache job for an online book (pins chapters in L2 disk cache). */
+  startBookCache: (bookId: number, payload: StartBookCachePayload) => {
+    const startIndex = Number.isFinite(payload.startIndex) ? Math.max(0, Math.trunc(payload.startIndex)) : 0
+    const body: StartBookCachePayload = {
+      startIndex,
+      mode: payload.mode,
+    }
+    if (
+      payload.mode === 'AFTER' &&
+      typeof payload.count === 'number' &&
+      Number.isFinite(payload.count)
+    ) {
+      body.count = Math.max(1, Math.trunc(payload.count))
+    }
+    return request<BookCacheJobStatus>(`/books/${bookId}/cache`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+
+  /** Fetches cached/pinned chapter counts and the latest cache job status for an online book. */
+  getBookCacheStatus: (bookId: number) =>
+    request<BookCacheStatusResponse>(`/books/${bookId}/cache/status`),
+
+  /** Requests cancellation of the active offline cache job for an online book. */
+  cancelBookCache: async (bookId: number): Promise<BookCacheJobStatus | null> => {
+    const res = await request<BookCacheJobStatus | null | undefined>(
+      `/books/${bookId}/cache/cancel`,
+      { method: 'POST' },
+    )
+    return res ?? null
+  },
+
+  /** Unpins all pinned offline cache entries for an online book. */
+  clearBookCache: (bookId: number) =>
+    request<ClearBookCacheResponse>(`/books/${bookId}/cache`, { method: 'DELETE' }),
 
   // ---------- Bookshelf ----------
   listBookshelf: () => request<BookshelfItemDto[]>('/bookshelf'),

@@ -414,6 +414,32 @@ export function formatFallbackBadge(chapter: FallbackBadgeInput | null | undefin
   return '已自动补章'
 }
 
+export const EXPORT_DEFAULT_CHAPTERS = 200
+export const EXPORT_MAX_CHAPTERS = 5000
+
+export const EXPORT_CHAPTER_PRESETS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 50, label: '50 章' },
+  { value: 200, label: '200 章' },
+  { value: 500, label: '500 章' },
+  { value: 1000, label: '1000 章' },
+  { value: 2000, label: '2000 章' },
+  { value: 5000, label: '5000 章' },
+]
+
+/**
+ * Clamps an export chapter limit to an integer within [1, 5000], falling back to 200 for invalid input.
+ */
+export function clampExportChapters(
+  raw: unknown,
+  fallback = EXPORT_DEFAULT_CHAPTERS,
+): number {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return fallback
+  if (typeof raw === 'string' && raw.trim() === '') return fallback
+  const num = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(num)) return fallback
+  return Math.min(EXPORT_MAX_CHAPTERS, Math.max(1, Math.trunc(num)))
+}
+
 export interface ArchiveSummaryInput {
   archivedChapters: number
   skippedChapters: number
@@ -426,14 +452,118 @@ function nonNegInt(value: number): number {
 }
 
 /**
- * Formats a concise Chinese summary line for a completed online-book archive job.
+ * Formats a concise Chinese summary line for a completed online-book export job.
  */
 export function formatArchiveSummary(res: ArchiveSummaryInput): string {
   const archived = nonNegInt(res.archivedChapters)
   const fallback = nonNegInt(res.fallbackChapters)
   const skipped = nonNegInt(res.skippedChapters)
   const failed = nonNegInt(res.failedChapters)
-  return `已归档 ${archived} 章 · 补章 ${fallback} · 跳过 ${skipped} · 失败 ${failed}`
+  return `已导出 ${archived} 章 · 补章 ${fallback} · 跳过 ${skipped} · 失败 ${failed}`
+}
+
+export type BookCacheModeValue = 'AFTER' | 'ALL_UNCACHED'
+
+export interface CacheRangePreviewInput {
+  mode: BookCacheModeValue
+  startIndex: number
+  count?: number
+  totalCount: number
+  cachedCount?: number
+}
+
+export interface CacheRangePreview {
+  startIndex: number
+  endIndex: number
+  plannedCount: number
+  label: string
+}
+
+/**
+ * Computes a human-readable chapter range preview for an offline cache preset.
+ */
+export function computeCacheRangePreview(input: CacheRangePreviewInput): CacheRangePreview {
+  const total = nonNegInt(input.totalCount)
+  if (input.mode === 'ALL_UNCACHED') {
+    const cached = Math.min(total, nonNegInt(input.cachedCount ?? 0))
+    const remaining = Math.max(0, total - cached)
+    return {
+      startIndex: 0,
+      endIndex: total,
+      plannedCount: remaining,
+      label: total > 0 ? `全部未缓存（约 ${remaining} 章）` : '全部未缓存',
+    }
+  }
+  const rawStart = Number.isFinite(input.startIndex) ? Math.max(0, Math.trunc(input.startIndex)) : 0
+  const count =
+    typeof input.count === 'number' && Number.isFinite(input.count)
+      ? Math.max(1, Math.trunc(input.count))
+      : 50
+  if (total <= 0) {
+    return {
+      startIndex: rawStart,
+      endIndex: rawStart + count,
+      plannedCount: count,
+      label: `第 ${rawStart + 1} - ${rawStart + count} 章（共 ${count} 章）`,
+    }
+  }
+  const start = Math.min(rawStart, total)
+  const end = Math.min(total, start + count)
+  const planned = Math.max(0, end - start)
+  if (planned === 0) {
+    return {
+      startIndex: start,
+      endIndex: end,
+      plannedCount: 0,
+      label: '已到最后一章，无可缓存范围',
+    }
+  }
+  return {
+    startIndex: start,
+    endIndex: end,
+    plannedCount: planned,
+    label: `第 ${start + 1} - ${end} 章（共 ${planned} 章）`,
+  }
+}
+
+export interface CacheJobProgressInput {
+  running?: boolean
+  cancelled?: boolean
+  total: number
+  processed: number
+  cached?: number
+  skipped?: number
+  failed?: number
+  errorMessage?: string | null
+}
+
+/**
+ * Formats live or terminal progress text for an in-place offline book cache job.
+ */
+export function formatCacheProgressText(
+  job: CacheJobProgressInput | null | undefined,
+): string {
+  if (!job) return '暂无缓存任务'
+  const total = nonNegInt(job.total)
+  const rawProcessed = nonNegInt(job.processed)
+  const processed = total > 0 ? Math.min(total, rawProcessed) : rawProcessed
+  const cached = nonNegInt(job.cached ?? 0)
+  const skipped = nonNegInt(job.skipped ?? 0)
+  const failed = nonNegInt(job.failed ?? 0)
+  const counts = `新增 ${cached} · 跳过 ${skipped} · 失败 ${failed}`
+  const cleanErr = (job.errorMessage ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+
+  if (job.running) {
+    const prefix = job.cancelled ? '取消中' : '缓存中'
+    return `${prefix} ${processed} / ${total} · ${counts}`
+  }
+  if (job.cancelled) {
+    return `已取消（${processed} / ${total}）· ${counts}`
+  }
+  if (cleanErr) {
+    return `缓存异常（${processed} / ${total}）：${cleanErr} · ${counts}`
+  }
+  return `缓存完成（${processed} / ${total}）· ${counts}`
 }
 
 /**

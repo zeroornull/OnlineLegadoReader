@@ -15,6 +15,7 @@ import {
 } from '../api/client'
 import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import EpubReaderPane from '../components/EpubReaderPane.vue'
+import OfflineCacheModal from '../components/OfflineCacheModal.vue'
 import ReaderSettingsSheet from '../components/ReaderSettingsSheet.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import SwitchSourceModal from '../components/SwitchSourceModal.vue'
@@ -65,6 +66,7 @@ const settingsOpen = ref(false)
 const bookmarksOpen = ref(false)
 const switchSourceOpen = ref(false)
 const archiveOpen = ref(false)
+const cacheOpen = ref(false)
 const currentSourceId = ref<number | null>(null)
 
 // Text reader state (LOCAL_TXT & ONLINE)
@@ -990,8 +992,8 @@ function exportBookAnnotations(ext: 'md' | 'txt') {
 
 // ---------- Keyboard Shortcuts ----------
 function handleKeydown(ev: KeyboardEvent) {
-  // ArchiveBookModal manages its own Escape behavior (locked while archiving)
-  if (archiveOpen.value) return
+  // Export and cache modals manage their own Escape behavior
+  if (archiveOpen.value || cacheOpen.value) return
   if (ev.key === 'Escape') {
     if (switchSourceOpen.value || bookmarksOpen.value || tocOpen.value || settingsOpen.value) {
       ev.preventDefault()
@@ -1126,6 +1128,11 @@ function handleBookArchived(_result: ArchiveBookResponse) {
   void bookshelf.load(true)
 }
 
+function openCacheFromToc() {
+  tocOpen.value = false
+  cacheOpen.value = true
+}
+
 function handleVisibilityChange() {
   if (document.visibilityState === 'hidden') {
     void flushProgress(true)
@@ -1163,6 +1170,7 @@ async function initReader() {
   optionalNotice.value = ''
   chapterFallback.value = null
   archiveOpen.value = false
+  cacheOpen.value = false
   chapters.value = []
   paragraphs.value = []
   epubToc.value = []
@@ -1367,7 +1375,7 @@ onBeforeUnmount(() => {
     <!-- Auto-hiding top toolbar -->
     <Transition name="chrome-top">
       <header v-show="chromeVisible" class="reader-topbar">
-        <div class="row" style="gap: 8px; flex-wrap: nowrap; min-width: 0">
+        <div class="row reader-topbar-left" style="gap: 8px; flex-wrap: nowrap; min-width: 0">
           <button type="button" class="reader-icon-btn" aria-label="返回书架" @click="router.push('/bookshelf')">
             ← 书架
           </button>
@@ -1381,15 +1389,24 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <div class="row" style="gap: 6px; flex-wrap: nowrap">
+        <div class="row reader-topbar-actions">
           <button
             v-if="resolvedType === 'ONLINE'"
             type="button"
             class="reader-icon-btn"
-            title="归档为本地 EPUB / TXT"
+            title="离线缓存章节"
+            @click="cacheOpen = true"
+          >
+            缓存
+          </button>
+          <button
+            v-if="resolvedType === 'ONLINE'"
+            type="button"
+            class="reader-icon-btn"
+            title="导出为本地 EPUB / TXT"
             @click="archiveOpen = true"
           >
-            归档
+            导出
           </button>
           <button
             v-if="resolvedType === 'ONLINE'"
@@ -1740,8 +1757,10 @@ onBeforeUnmount(() => {
       :active-index="currentChapterIdx"
       :active-href="epubActiveHref"
       :dark="prefs.themeSpec.isDark"
+      :show-cache-action="resolvedType === 'ONLINE'"
       @close="tocOpen = false"
       @select="handleTocSelect"
+      @open-cache="openCacheFromToc"
     />
 
     <!-- Typography & Theme Settings Sheet -->
@@ -1757,13 +1776,23 @@ onBeforeUnmount(() => {
       @switched="handleSourceSwitched"
     />
 
-    <!-- Archive Online Book Modal -->
+    <!-- Export Online Book Modal -->
     <ArchiveBookModal
       :open="archiveOpen"
       :book-id="bookId"
       :book-title="bookTitle"
       @close="archiveOpen = false"
       @archived="handleBookArchived"
+    />
+
+    <!-- In-Place Offline Cache Modal -->
+    <OfflineCacheModal
+      :open="cacheOpen"
+      :book-id="bookId"
+      :book-title="bookTitle"
+      :current-chapter-index="currentChapterIdx"
+      :total-chapters="chapters.length"
+      @close="cacheOpen = false"
     />
 
     <!-- Bookmarks, Highlights & Notes Drawer -->

@@ -4,6 +4,7 @@ import { RouterLink } from 'vue-router'
 import { api, type BookshelfItemDto } from '../api/client'
 import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import BookCoverCard from '../components/BookCoverCard.vue'
+import OfflineCacheModal from '../components/OfflineCacheModal.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import { useBookshelfStore, type BookshelfFilter, type BookshelfSort } from '../stores/bookshelf'
 import { formatPct, formatRelativeTime } from '../utils/format'
@@ -11,6 +12,7 @@ import { formatPct, formatRelativeTime } from '../utils/format'
 const bookshelf = useBookshelfStore()
 const confirmBook = ref<BookshelfItemDto | null>(null)
 const archiveTarget = ref<BookshelfItemDto | null>(null)
+const cacheTarget = ref<BookshelfItemDto | null>(null)
 const deleting = ref(false)
 const checkingUpdates = ref(false)
 const downloadingBookId = ref<number | null>(null)
@@ -243,9 +245,17 @@ onMounted(() => {
               v-if="item.type === 'ONLINE'"
               type="button"
               class="btn-ghost btn-xs"
+              @click="cacheTarget = item"
+            >
+              缓存
+            </button>
+            <button
+              v-if="item.type === 'ONLINE'"
+              type="button"
+              class="btn-ghost btn-xs"
               @click="archiveTarget = item"
             >
-              归档
+              导出
             </button>
             <button
               v-else
@@ -307,9 +317,17 @@ onMounted(() => {
             v-if="item.type === 'ONLINE'"
             type="button"
             class="btn-ghost btn-sm"
+            @click="cacheTarget = item"
+          >
+            缓存
+          </button>
+          <button
+            v-if="item.type === 'ONLINE'"
+            type="button"
+            class="btn-ghost btn-sm"
             @click="archiveTarget = item"
           >
-            归档
+            导出
           </button>
           <button
             v-else
@@ -332,13 +350,22 @@ onMounted(() => {
       </article>
     </div>
 
-    <!-- Archive online book modal -->
+    <!-- Export online book modal -->
     <ArchiveBookModal
       :open="Boolean(archiveTarget)"
       :book-id="archiveTarget?.bookId ?? 0"
       :book-title="archiveTarget?.name ?? ''"
       @close="archiveTarget = null"
       @archived="handleArchived"
+    />
+
+    <!-- In-place offline cache modal -->
+    <OfflineCacheModal
+      :open="Boolean(cacheTarget)"
+      :book-id="cacheTarget?.bookId ?? 0"
+      :book-title="cacheTarget?.name ?? ''"
+      :current-chapter-index="cacheTarget?.progressChapterIdx ?? 0"
+      @close="cacheTarget = null"
     />
 
     <!-- Delete confirmation modal -->

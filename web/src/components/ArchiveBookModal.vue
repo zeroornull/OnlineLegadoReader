@@ -8,7 +8,14 @@ import {
   type ArchiveBookResponse,
   type ArchiveFormat,
 } from '../api/client'
-import { formatArchiveSummary, formatSize } from '../utils/format'
+import {
+  clampExportChapters,
+  EXPORT_CHAPTER_PRESETS,
+  EXPORT_DEFAULT_CHAPTERS,
+  EXPORT_MAX_CHAPTERS,
+  formatArchiveSummary,
+  formatSize,
+} from '../utils/format'
 import StatusBanner from './StatusBanner.vue'
 
 const props = defineProps<{
@@ -25,7 +32,7 @@ const emit = defineEmits<{
 const router = useRouter()
 
 const format = ref<ArchiveFormat>('EPUB')
-const maxChapters = ref(200)
+const maxChapters = ref(EXPORT_DEFAULT_CHAPTERS)
 const busy = ref(false)
 const downloading = ref(false)
 const error = ref('')
@@ -39,17 +46,9 @@ const formatOptions: ReadonlyArray<{ id: ArchiveFormat; title: string; desc: str
   { id: 'TXT', title: 'TXT', desc: '纯文本，兼容性强' },
 ]
 
-const limitPresets: ReadonlyArray<{ value: number; label: string }> = [
-  { value: 50, label: '50 章' },
-  { value: 200, label: '200 章' },
-  { value: 500, label: '500 章' },
-  { value: 1000, label: '全部 / 上限 1000' },
-]
+const limitPresets = EXPORT_CHAPTER_PRESETS
 
-const clampedLimit = computed(() => {
-  if (!Number.isFinite(maxChapters.value)) return 200
-  return Math.min(1000, Math.max(1, Math.trunc(maxChapters.value)))
-})
+const clampedLimit = computed(() => clampExportChapters(maxChapters.value))
 
 const summaryText = computed(() => (result.value ? formatArchiveSummary(result.value) : ''))
 
@@ -89,7 +88,7 @@ async function startArchive() {
     })
     if (currentGen !== runGen) return
     if (!res?.localBook || !Number.isFinite(res.localBook.id) || res.localBook.id <= 0) {
-      error.value = '归档响应缺少有效的本地书籍信息，请刷新书架后确认。'
+      error.value = '导出响应缺少有效的本地书籍信息，请刷新书架后确认。'
       return
     }
     result.value = res
@@ -97,9 +96,9 @@ async function startArchive() {
   } catch (e) {
     if (currentGen !== runGen) return
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
-      notice.value = '后端尚未启用在线书籍归档接口（POST /api/books/{id}/archive）。'
+      notice.value = '后端尚未启用在线书籍导出接口（POST /api/books/{id}/archive）。'
     } else {
-      error.value = e instanceof Error ? e.message : '归档失败，请稍后重试'
+      error.value = e instanceof Error ? e.message : '导出失败，请稍后重试'
     }
   } finally {
     if (currentGen === runGen) {
@@ -132,7 +131,7 @@ async function downloadArchivedFile() {
     })
     downloadFeedback.value = `已开始下载：${filename}`
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '下载归档文件失败'
+    error.value = e instanceof Error ? e.message : '下载导出文件失败'
   } finally {
     downloading.value = false
   }
@@ -172,12 +171,14 @@ onBeforeUnmount(() => {
         class="card modal-card modal-wide stack"
         role="dialog"
         aria-modal="true"
-        aria-label="归档为本地书"
+        aria-label="导出为本地 EPUB / TXT"
       >
-        <div class="row" style="justify-content: space-between; flex-wrap: nowrap">
+        <div class="row" style="justify-content: space-between; align-items: flex-start; flex-wrap: nowrap">
           <div style="min-width: 0">
-            <h3 class="ellipsis" style="margin: 0">归档为本地书：《{{ bookTitle || '在线书籍' }}》</h3>
-            <span class="muted" style="font-size: 0.8rem">服务端抓取章节并打包到你的私有本地书架</span>
+            <h3 class="ellipsis" style="margin: 0">导出为本地 EPUB / TXT</h3>
+            <p class="muted" style="margin: 4px 0 0; font-size: 0.8rem; line-height: 1.45">
+              《{{ bookTitle || '在线书籍' }}》 · 将在线章节打包为本地 EPUB / TXT 副本加入书架，并可下载保存到设备（Kindle / 电脑等）。若只是想断网继续看，请使用「缓存」。
+            </p>
           </div>
           <button
             type="button"
@@ -193,7 +194,7 @@ onBeforeUnmount(() => {
         <form class="stack" @submit.prevent="startArchive">
           <div class="field">
             <span class="field-label">导出格式</span>
-            <div class="archive-format-grid" role="radiogroup" aria-label="归档格式">
+            <div class="archive-format-grid" role="radiogroup" aria-label="导出格式">
               <button
                 v-for="opt in formatOptions"
                 :key="opt.id"
@@ -212,7 +213,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="field">
-            <span class="field-label">章节上限（1 - 1000）</span>
+            <span class="field-label">章节上限（1 - {{ EXPORT_MAX_CHAPTERS }}）</span>
             <div class="pill-group" role="group" aria-label="章节数量预设">
               <button
                 v-for="preset in limitPresets"
@@ -233,15 +234,15 @@ onBeforeUnmount(() => {
                   v-model.number="maxChapters"
                   type="number"
                   min="1"
-                  max="1000"
+                  :max="EXPORT_MAX_CHAPTERS"
                   step="1"
                   :disabled="busy"
                   style="width: 110px"
-                  aria-label="自定义归档章节上限"
+                  aria-label="自定义导出章节上限"
                 />
               </label>
               <span class="muted" style="font-size: 0.78rem">
-                默认 200 章，单次归档上限 1000 章
+                默认 {{ EXPORT_DEFAULT_CHAPTERS }} 章，单次导出上限 {{ EXPORT_MAX_CHAPTERS }} 章
               </span>
             </div>
           </div>
@@ -249,7 +250,7 @@ onBeforeUnmount(() => {
           <StatusBanner
             v-if="busy"
             kind="info"
-            title="正在归档中"
+            title="正在导出中"
             message="服务器正在逐章抓取并打包文件，可能需要数十秒，请耐心等待且不要关闭此窗口。"
           />
           <StatusBanner v-if="error" kind="error" :message="error" dismissible @dismiss="error = ''" />
@@ -258,7 +259,7 @@ onBeforeUnmount(() => {
           <div v-if="result" class="stack" style="gap: 10px">
             <StatusBanner
               :kind="summaryKind"
-              title="归档完成"
+              title="导出完成"
               :message="summaryText"
             />
             <div class="archive-result-meta">
@@ -297,7 +298,7 @@ onBeforeUnmount(() => {
               {{ result ? '关闭' : '取消' }}
             </button>
             <button type="submit" :disabled="busy || bookId <= 0">
-              {{ busy ? '抓取并打包中...' : result ? '再次归档' : '开始归档' }}
+              {{ busy ? '抓取并打包中...' : result ? '再次导出' : '开始导出' }}
             </button>
           </div>
         </form>
