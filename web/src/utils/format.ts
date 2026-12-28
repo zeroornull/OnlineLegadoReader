@@ -462,7 +462,7 @@ export function formatArchiveSummary(res: ArchiveSummaryInput): string {
   return `已导出 ${archived} 章 · 补章 ${fallback} · 跳过 ${skipped} · 失败 ${failed}`
 }
 
-export type BookCacheModeValue = 'AFTER' | 'ALL_UNCACHED'
+export type BookCacheModeValue = 'AFTER' | 'ALL_UNCACHED' | 'RETRY_FAILED'
 
 export interface CacheRangePreviewInput {
   mode: BookCacheModeValue
@@ -484,6 +484,18 @@ export interface CacheRangePreview {
  */
 export function computeCacheRangePreview(input: CacheRangePreviewInput): CacheRangePreview {
   const total = nonNegInt(input.totalCount)
+  if (input.mode === 'RETRY_FAILED') {
+    const planned =
+      typeof input.count === 'number' && Number.isFinite(input.count)
+        ? nonNegInt(input.count)
+        : 0
+    return {
+      startIndex: 0,
+      endIndex: total,
+      plannedCount: planned,
+      label: planned > 0 ? `重试失败章（${planned} 章）` : '重试失败章',
+    }
+  }
   if (input.mode === 'ALL_UNCACHED') {
     const cached = Math.min(total, nonNegInt(input.cachedCount ?? 0))
     const remaining = Math.max(0, total - cached)
@@ -564,6 +576,88 @@ export function formatCacheProgressText(
     return `缓存异常（${processed} / ${total}）：${cleanErr} · ${counts}`
   }
   return `缓存完成（${processed} / ${total}）· ${counts}`
+}
+
+export interface CacheSpeedEtaInput {
+  running?: boolean
+  total: number
+  processed: number
+  cached?: number
+  failed?: number
+  startedAt: number
+  finishedAt?: number | null
+}
+
+/**
+ * Formats effective cache throughput and remaining ETA from fetched chapters (cached + failed).
+ * Skipped-only instant chapters and short elapsed windows (< 1s) return null to avoid misleading spikes.
+ */
+export function formatCacheSpeedEta(
+  job: CacheSpeedEtaInput | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  if (!job || job.running === false) return null
+  if (job.finishedAt != null && Number.isFinite(job.finishedAt) && job.finishedAt > 0) return null
+  if (!Number.isFinite(nowMs) || !Number.isFinite(job.startedAt) || job.startedAt <= 0) return null
+
+  const elapsedSec = (nowMs - job.startedAt) / 1000
+  if (!Number.isFinite(elapsedSec) || elapsedSec < 1) return null
+
+  const total = nonNegInt(job.total)
+  const processed = nonNegInt(job.processed)
+  if (total <= 0 || processed >= total) return null
+
+  const fetched = nonNegInt(job.cached ?? 0) + nonNegInt(job.failed ?? 0)
+  if (fetched <= 0) return null
+
+  const speed = fetched / elapsedSec
+  if (!Number.isFinite(speed) || speed <= 0) return null
+
+  const speedLabel =
+    speed >= 0.1 ? `${speed.toFixed(1)} 章/秒` : `${(speed * 60).toFixed(1)} 章/分`
+  const remaining = total - processed
+  const etaSec = Math.max(1, Math.ceil(remaining / speed))
+
+  let etaLabel: string
+  if (etaSec < 60) {
+    etaLabel = `预计剩余 ${etaSec} 秒`
+  } else if (etaSec < 3600) {
+    const mins = Math.floor(etaSec / 60)
+    const secs = etaSec % 60
+    etaLabel = secs > 0 ? `预计剩余 ${mins} 分 ${secs} 秒` : `预计剩余 ${mins} 分`
+  } else {
+    const hours = Math.floor(etaSec / 3600)
+    const remMins = Math.floor((etaSec % 3600) / 60)
+    etaLabel = remMins > 0 ? `预计剩余 ${hours} 小时 ${remMins} 分` : `预计剩余 ${hours} 小时`
+  }
+
+  return `${speedLabel} · ${etaLabel}`
+}
+
+export interface CacheCooldownHintInput {
+  rateLimited?: boolean
+  cooldownRemainingMs?: number | null
+}
+
+/**
+ * Formats a calm Chinese hint when source rate-limiting triggers adaptive backoff/cooldown.
+ * Returns null when neither rateLimited nor a positive cooldownRemainingMs is active.
+ */
+export function formatCooldownHint(
+  job: CacheCooldownHintInput | null | undefined,
+): string | null {
+  if (!job) return null
+  const rawRemaining = job.cooldownRemainingMs
+  const remainingMs =
+    typeof rawRemaining === 'number' && Number.isFinite(rawRemaining) && rawRemaining > 0
+      ? rawRemaining
+      : 0
+  if (!job.rateLimited && remainingMs <= 0) return null
+  if (remainingMs > 0) {
+    const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000))
+    return `触发源站限流，已自动降速冷却（剩余 ${remainingSec}s）`
+  }
+  return '触发源站限流，已自动降速冷却'
 }
 
 /**

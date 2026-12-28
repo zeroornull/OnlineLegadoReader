@@ -421,6 +421,22 @@ export const api = {
     ) {
       body.count = Math.max(1, Math.trunc(payload.count))
     }
+    if (Array.isArray(payload.chapterIndices) && payload.chapterIndices.length > 0) {
+      const seen = new Set<number>()
+      const indices: number[] = []
+      for (const rawIdx of payload.chapterIndices) {
+        if (typeof rawIdx === 'number' && Number.isFinite(rawIdx) && rawIdx >= 0) {
+          const idx = Math.trunc(rawIdx)
+          if (!seen.has(idx)) {
+            seen.add(idx)
+            indices.push(idx)
+          }
+        }
+      }
+      if (indices.length > 0) {
+        body.chapterIndices = indices
+      }
+    }
     return request<BookCacheJobStatus>(`/books/${bookId}/cache`, {
       method: 'POST',
       body: JSON.stringify(body),

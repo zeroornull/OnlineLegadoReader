@@ -30,7 +30,9 @@ import {
   EXPORT_MAX_CHAPTERS,
   formatArchiveSummary,
   formatCacheProgressText,
+  formatCacheSpeedEta,
   formatCharCount,
+  formatCooldownHint,
   formatFallbackBadge,
   formatHitRate,
   formatNextSyncLabel,
@@ -1456,6 +1458,24 @@ test('computeCacheRangePreview handles AFTER presets, end-of-book clamping, unkn
       label: '全部未缓存',
     },
   )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'RETRY_FAILED', startIndex: 0, count: 4, totalCount: 100 }),
+    {
+      startIndex: 0,
+      endIndex: 100,
+      plannedCount: 4,
+      label: '重试失败章（4 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'RETRY_FAILED', startIndex: 0, totalCount: 100 }),
+    {
+      startIndex: 0,
+      endIndex: 100,
+      plannedCount: 0,
+      label: '重试失败章',
+    },
+  )
 })
 
 test('formatCacheProgressText formats running, stopping, cancelled, error, and completed states safely', () => {
@@ -1522,5 +1542,164 @@ test('formatCacheProgressText formats running, stopping, cancelled, error, and c
       failed: Number.NaN,
     }),
     '缓存完成（50 / 50）· 新增 45 · 跳过 0 · 失败 0',
+  )
+})
+
+test('formatCacheSpeedEta calculates fetched throughput and ETA while guarding skipped-only, completed, and invalid states', () => {
+  const start = 1_700_000_000_000
+
+  assert.equal(formatCacheSpeedEta(null, start + 5000), null)
+  assert.equal(formatCacheSpeedEta(undefined, start + 5000), null)
+
+  // Short elapsed (< 1s) and invalid startedAt/nowMs return null
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 10, cached: 10, failed: 0, startedAt: start },
+      start + 999,
+    ),
+    null,
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 10, cached: 10, failed: 0, startedAt: 0 },
+      start + 5000,
+    ),
+    null,
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 10, cached: 10, failed: 0, startedAt: start + 2000 },
+      start + 1000,
+    ),
+    null,
+  )
+
+  // Skipped-only instant chapters must not report fake throughput
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 500, processed: 200, cached: 0, failed: 0, startedAt: start },
+      start + 1500,
+    ),
+    null,
+  )
+
+  // Completed / non-running / zero-total jobs return null
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: false, total: 100, processed: 50, cached: 40, failed: 10, startedAt: start },
+      start + 10_000,
+    ),
+    null,
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      {
+        running: true,
+        total: 100,
+        processed: 50,
+        cached: 40,
+        failed: 10,
+        startedAt: start,
+        finishedAt: start + 9000,
+      },
+      start + 10_000,
+    ),
+    null,
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 100, cached: 90, failed: 10, startedAt: start },
+      start + 10_000,
+    ),
+    null,
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 0, processed: 0, cached: 5, failed: 0, startedAt: start },
+      start + 10_000,
+    ),
+    null,
+  )
+
+  // Normal progress in seconds (cached + failed counts, skipped excluded from numerator)
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 60, cached: 8, failed: 2, startedAt: start },
+      start + 10_000,
+    ),
+    '1.0 章/秒 · 预计剩余 40 秒',
+  )
+
+  // Minutes + seconds formatting matching 3.2 ch/s -> 730s = 12 分 10 秒
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 2368, processed: 32, cached: 30, failed: 2, startedAt: start },
+      start + 10_000,
+    ),
+    '3.2 章/秒 · 预计剩余 12 分 10 秒',
+  )
+
+  // Exact minutes omit zero seconds
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 140, processed: 20, cached: 20, failed: 0, startedAt: start },
+      start + 20_000,
+    ),
+    '1.0 章/秒 · 预计剩余 2 分',
+  )
+
+  // Slow throughput switches to 章/分 and hours/minutes ETA
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 200, processed: 2, cached: 2, failed: 0, startedAt: start },
+      start + 40_000,
+    ),
+    '3.0 章/分 · 预计剩余 1 小时 6 分',
+  )
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 61, processed: 1, cached: 1, failed: 0, startedAt: start },
+      start + 60_000,
+    ),
+    '1.0 章/分 · 预计剩余 1 小时',
+  )
+
+  // Negative/NaN counts are sanitized to 0
+  assert.equal(
+    formatCacheSpeedEta(
+      { running: true, total: 100, processed: 10, cached: Number.NaN, failed: -5, startedAt: start },
+      start + 10_000,
+    ),
+    null,
+  )
+})
+
+test('formatCooldownHint formats rate-limit flag and rounds remaining cooldown seconds upward', () => {
+  assert.equal(formatCooldownHint(null), null)
+  assert.equal(formatCooldownHint(undefined), null)
+  assert.equal(formatCooldownHint({}), null)
+  assert.equal(formatCooldownHint({ rateLimited: false, cooldownRemainingMs: 0 }), null)
+  assert.equal(formatCooldownHint({ rateLimited: false, cooldownRemainingMs: -500 }), null)
+  assert.equal(formatCooldownHint({ rateLimited: false, cooldownRemainingMs: Number.NaN }), null)
+
+  assert.equal(
+    formatCooldownHint({ rateLimited: true }),
+    '触发源站限流，已自动降速冷却',
+  )
+  assert.equal(
+    formatCooldownHint({ rateLimited: true, cooldownRemainingMs: 0 }),
+    '触发源站限流，已自动降速冷却',
+  )
+  assert.equal(
+    formatCooldownHint({ rateLimited: true, cooldownRemainingMs: 7200 }),
+    '触发源站限流，已自动降速冷却（剩余 8s）',
+  )
+  assert.equal(
+    formatCooldownHint({ rateLimited: false, cooldownRemainingMs: 1 }),
+    '触发源站限流，已自动降速冷却（剩余 1s）',
+  )
+  assert.equal(
+    formatCooldownHint({ rateLimited: false, cooldownRemainingMs: 8000 }),
+    '触发源站限流，已自动降速冷却（剩余 8s）',
   )
 })
