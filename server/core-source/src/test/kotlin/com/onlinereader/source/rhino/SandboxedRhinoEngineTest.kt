@@ -150,4 +150,77 @@ class SandboxedRhinoEngineTest {
             }
         }
     }
+
+    @Test
+    fun `provides sandboxed org jsoup parse shim while keeping real Jsoup and connect blocked`() {
+        assertFalse(SandboxClassShutter.visibleToScripts("org.jsoup.Jsoup"))
+
+        val html = """
+            <html><body>
+                <form>
+                    <input type="hidden" name="_token" value="tok_synthetic_123" />
+                </form>
+                <div class="box">外层<span>内层</span></div>
+                <ul class="nav">
+                    <li><a href="/a">甲</a></li>
+                    <li><a href="/b">乙</a></li>
+                    <li><a href="/c">丙</a></li>
+                </ul>
+            </body></html>
+        """.trimIndent()
+
+        SandboxedRhinoEngine().use { engine ->
+            val token = engine.evaluate(
+                script = """
+                    org.jsoup.Jsoup.parse(html).select('input[name=_token]').attr('value');
+                """.trimIndent(),
+                context = SourceExecutionContext(variables = mapOf("html" to html)),
+            )
+            assertEquals("tok_synthetic_123", token)
+
+            val summary = engine.evaluate(
+                script = """
+                    var doc = Jsoup.parse(html);
+                    var links = doc.select('ul.nav li a');
+                    var inp = doc.selectFirst('input[name=_token]');
+                    var box = doc.selectFirst('div.box');
+                    var arr = links.toArray();
+                    [
+                        inp.hasAttr('value'),
+                        inp.hasAttr('missing'),
+                        links.size(),
+                        links.get(1).text(),
+                        links.first().attr('href'),
+                        links.last().attr('href'),
+                        links[0].text(),
+                        arr.length,
+                        arr[2].text(),
+                        box.ownText(),
+                        box.html().indexOf('<span>') >= 0,
+                        box.outerHtml().indexOf('class="box"') >= 0
+                    ].join('|');
+                """.trimIndent(),
+                context = SourceExecutionContext(variables = mapOf("html" to html)),
+            )
+            assertEquals("true|false|3|乙|/a|/c|甲|3|丙|外层|true|true", summary)
+
+            val blockedScripts = listOf(
+                "org.jsoup.Jsoup.connect('http://127.0.0.1').get()",
+                "Jsoup.connect('http://127.0.0.1')",
+                "Packages.org.jsoup.Jsoup.parse('<p>x</p>')",
+                "Packages.org.jsoup.Jsoup.connect('http://127.0.0.1')",
+                "new java.io.File('/etc/passwd').exists()",
+            )
+            for (script in blockedScripts) {
+                assertFailsWith<RhinoExecutionException>("Expected blocked script: $script") {
+                    engine.evaluate(script)
+                }
+            }
+
+            // Bounded HTML input cap enforced
+            assertFailsWith<RhinoExecutionException> {
+                engine.evaluate("org.jsoup.Jsoup.parse('a'.repeat(2097153))")
+            }
+        }
+    }
 }

@@ -4,13 +4,11 @@ import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.model.BookSource
 import com.onlinereader.source.rule.RuleParser
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.Charset
@@ -38,11 +36,6 @@ object UrlTemplateBuilder {
     const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    private val lenientJson = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-    }
-
     private val pageOptionsRegex = Regex("""<([^<>]+)>""")
 
     /**
@@ -60,10 +53,10 @@ object UrlTemplateBuilder {
         val urlPart = trimmed.substring(0, splitIndex).trim()
         val optionsPart = trimmed.substring(splitIndex + 1).trim()
         val (sanitizedOptions, unquotedPlaceholders) = maskUnquotedTemplates(optionsPart)
-        val optionsObj = runCatching { lenientJson.parseToJsonElement(sanitizedOptions).jsonObject }.getOrNull()
+        val optionsObj = parseLenientJsonObject(sanitizedOptions)
             ?: return ParsedUrlSpec(urlTemplate = trimmed)
 
-        val method = optionsObj.stringOrNull("method")?.uppercase()?.takeIf { it.isNotEmpty() } ?: "GET"
+        val method = optionsObj.stringOrNull("method")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: "GET"
         val body = optionsObj["body"]?.let { el ->
             val raw = when (el) {
                 is JsonPrimitive -> el.content
@@ -72,10 +65,10 @@ object UrlTemplateBuilder {
             unmaskTemplates(raw, unquotedPlaceholders)
         }
         val headers = parseHeadersElement(optionsObj["headers"])
-        val charset = optionsObj.stringOrNull("charset")
+        val charset = cleanCharsetName(optionsObj.stringOrNull("charset"))
         val retry = optionsObj.intOrNull("retry") ?: 0
         val webView = optionsObj.booleanOrNull("webView") ?: false
-        val mediaType = optionsObj.stringOrNull("type")
+        val mediaType = optionsObj.stringOrNull("type")?.trim()?.takeIf { it.isNotEmpty() }
 
         return ParsedUrlSpec(
             urlTemplate = urlPart,
@@ -111,13 +104,14 @@ object UrlTemplateBuilder {
         )
 
         val parsed = parse(expandedTemplate)
-        val charsetName = parsed.charset?.trim()?.takeIf { it.isNotEmpty() }
+        val charsetName = cleanCharsetName(parsed.charset)
         val charset = resolveEncodingCharset(charsetName)
 
         // Expand Legado `<page1,page2,...>` syntax inside URL template.
         val pageExpandedUrl = expandPageOptions(parsed.urlTemplate, page)
         val urlExpanded = expandPlaceholders(
             template = pageExpandedUrl,
+            source = source,
             baseUrl = baseUrl,
             keyword = keyword,
             page = page,
@@ -138,6 +132,7 @@ object UrlTemplateBuilder {
         val bodyExpanded = parsed.bodyTemplate?.let { bodyTpl ->
             expandPlaceholders(
                 template = bodyTpl,
+                source = source,
                 baseUrl = baseUrl,
                 keyword = keyword,
                 page = page,
@@ -152,6 +147,7 @@ object UrlTemplateBuilder {
         val expandedOptionHeaders = parsed.headers.mapValues { (_, value) ->
             expandPlaceholders(
                 template = value,
+                source = source,
                 baseUrl = baseUrl,
                 keyword = keyword,
                 page = page,
@@ -213,7 +209,7 @@ object UrlTemplateBuilder {
         if (expanded.isEmpty()) return emptyMap()
 
         if (expanded.startsWith("{")) {
-            val obj = runCatching { lenientJson.parseToJsonElement(expanded).jsonObject }.getOrNull()
+            val obj = parseLenientJsonObject(expanded)
             if (obj != null) return parseHeadersElement(obj)
         }
 
@@ -231,6 +227,8 @@ object UrlTemplateBuilder {
 
     /**
      * Resolves a relative URL against [baseUrl], rejecting `javascript:` pseudo-URLs.
+     * Strips any `#fragment` comment from [baseUrl] before resolving and preserves valid
+     * trailing Legado `, {options}` suffixes on relative candidates.
      */
     fun resolveUrl(baseUrl: String, candidate: String): String {
         val raw = candidate.trim()
@@ -242,7 +240,29 @@ object UrlTemplateBuilder {
         ) {
             return raw
         }
-        val cleanBase = baseUrl.trim()
+        val cleanBase = baseUrl.trim().substringBefore('#')
+        val optionsSplit = findOptionsJsonSplit(raw)
+        if (optionsSplit > 0) {
+            val urlPart = raw.substring(0, optionsSplit).trim()
+            val optionsPart = raw.substring(optionsSplit + 1).trim()
+            val (sanitized, _) = maskUnquotedTemplates(optionsPart)
+            if (parseLenientJsonObject(sanitized) != null) {
+                val resolvedPart = resolveSingleUrl(cleanBase, urlPart)
+                return if (resolvedPart.isEmpty()) "" else resolvedPart + raw.substring(optionsSplit)
+            }
+        }
+        return resolveSingleUrl(cleanBase, raw)
+    }
+
+    private fun resolveSingleUrl(cleanBase: String, raw: String): String {
+        if (raw.isEmpty()) return ""
+        if (raw.startsWith("javascript:", ignoreCase = true)) return ""
+        if (raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("https://", ignoreCase = true) ||
+            raw.startsWith("data:", ignoreCase = true)
+        ) {
+            return raw
+        }
         if (raw.startsWith("//")) {
             val scheme = runCatching { URI(cleanBase).scheme }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "https"
             return "$scheme:$raw"
@@ -355,6 +375,7 @@ object UrlTemplateBuilder {
 
     private fun expandPlaceholders(
         template: String,
+        source: BookSource,
         baseUrl: String,
         keyword: String,
         page: Int,
@@ -381,6 +402,7 @@ object UrlTemplateBuilder {
                     }
                     expr == "page" || expr == "searchPage" -> page.toString()
                     expr == "baseUrl" -> baseUrl
+                    expr == "sourceUrl" || expr == "source.bookSourceUrl" -> source.bookSourceUrl
                     expr.startsWith("@get:{", ignoreCase = true) -> replaceGetDirectives(expr, userCtx)
                     else -> {
                         val evalSimple = tryEvaluateSimplePageArithmetic(expr, page)
@@ -491,11 +513,14 @@ object UrlTemplateBuilder {
         }
     }
 
+    private fun cleanCharsetName(raw: String?): String? =
+        raw?.trim()?.trim('"', '\'')?.trim()?.takeIf { it.isNotEmpty() }
+
     private fun resolveEncodingCharset(name: String?): Charset {
-        if (name.isNullOrBlank()) return StandardCharsets.UTF_8
-        val normalized = when (name.uppercase()) {
+        val cleaned = cleanCharsetName(name) ?: return StandardCharsets.UTF_8
+        val normalized = when (cleaned.uppercase()) {
             "GB2312", "GBK" -> "GB18030"
-            else -> name
+            else -> cleaned
         }
         return runCatching { Charset.forName(normalized) }.getOrDefault(StandardCharsets.UTF_8)
     }
@@ -505,7 +530,8 @@ object UrlTemplateBuilder {
         val placeholders = LinkedHashMap<String, String>()
         val sb = StringBuilder(optionsJson.length + 16)
         var idx = 0
-        var inString = false
+        var inSingle = false
+        var inDouble = false
         var escaped = false
 
         while (idx < optionsJson.length) {
@@ -516,19 +542,25 @@ object UrlTemplateBuilder {
                 idx++
                 continue
             }
-            if (ch == '\\' && inString) {
+            if (ch == '\\' && (inSingle || inDouble)) {
                 sb.append(ch)
                 escaped = true
                 idx++
                 continue
             }
-            if (ch == '"') {
-                inString = !inString
+            if (!inDouble && ch == '\'') {
+                inSingle = !inSingle
                 sb.append(ch)
                 idx++
                 continue
             }
-            if (!inString && ch == '{' && idx + 1 < optionsJson.length && optionsJson[idx + 1] == '{') {
+            if (!inSingle && ch == '"') {
+                inDouble = !inDouble
+                sb.append(ch)
+                idx++
+                continue
+            }
+            if (!inSingle && !inDouble && ch == '{' && idx + 1 < optionsJson.length && optionsJson[idx + 1] == '{') {
                 val close = optionsJson.indexOf("}}", idx + 2)
                 if (close >= 0) {
                     val expr = optionsJson.substring(idx, close + 2)
@@ -543,6 +575,185 @@ object UrlTemplateBuilder {
             idx++
         }
         return sb.toString() to placeholders
+    }
+
+    /**
+     * Parses a Legado-style lenient JSON object supporting single-quoted keys/values,
+     * unquoted keys/tokens, trailing commas, multiline quoted strings, nested quotes,
+     * and escaped `\/` slashes.
+     */
+    internal fun parseLenientJsonObject(raw: String): JsonObject? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+        return LenientJsonParser(trimmed).parseRootObject()
+    }
+
+    private class LenientJsonParser(private val input: String) {
+        private var pos = 0
+
+        fun parseRootObject(): JsonObject? {
+            skipWhitespace()
+            val obj = parseObject() ?: return null
+            skipWhitespace()
+            return if (pos == input.length) obj else null
+        }
+
+        private fun parseObject(): JsonObject? {
+            if (pos >= input.length || input[pos] != '{') return null
+            pos++
+            val map = LinkedHashMap<String, JsonElement>()
+            while (true) {
+                skipWhitespace()
+                if (pos >= input.length) return null
+                if (input[pos] == '}') {
+                    pos++
+                    return JsonObject(map)
+                }
+                val key = when (val ch = input[pos]) {
+                    '"', '\'' -> parseQuotedString(ch)
+                    else -> parseUnquotedKey()
+                } ?: return null
+
+                skipWhitespace()
+                if (pos >= input.length || input[pos] != ':') return null
+                pos++
+                skipWhitespace()
+
+                val value = parseValue() ?: return null
+                map[key] = value
+
+                skipWhitespace()
+                if (pos >= input.length) return null
+                when (input[pos]) {
+                    ',' -> pos++
+                    '}' -> {
+                        pos++
+                        return JsonObject(map)
+                    }
+                    else -> return null
+                }
+            }
+        }
+
+        private fun parseArray(): kotlinx.serialization.json.JsonArray? {
+            if (pos >= input.length || input[pos] != '[') return null
+            pos++
+            val items = mutableListOf<JsonElement>()
+            while (true) {
+                skipWhitespace()
+                if (pos >= input.length) return null
+                if (input[pos] == ']') {
+                    pos++
+                    return kotlinx.serialization.json.JsonArray(items)
+                }
+                val value = parseValue() ?: return null
+                items.add(value)
+                skipWhitespace()
+                if (pos >= input.length) return null
+                when (input[pos]) {
+                    ',' -> pos++
+                    ']' -> {
+                        pos++
+                        return kotlinx.serialization.json.JsonArray(items)
+                    }
+                    else -> return null
+                }
+            }
+        }
+
+        private fun parseValue(): JsonElement? {
+            skipWhitespace()
+            if (pos >= input.length) return null
+            return when (val ch = input[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"', '\'' -> parseQuotedString(ch)?.let(::JsonPrimitive)
+                else -> parseBareValue()
+            }
+        }
+
+        private fun parseQuotedString(quote: Char): String? {
+            if (pos >= input.length || input[pos] != quote) return null
+            pos++
+            val sb = StringBuilder()
+            while (pos < input.length) {
+                val ch = input[pos++]
+                if (ch == quote) return sb.toString()
+                if (ch == '\\') {
+                    if (pos >= input.length) return null
+                    when (val esc = input[pos++]) {
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        '"' -> sb.append('"')
+                        '\'' -> sb.append('\'')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'u' -> {
+                            if (pos + 4 <= input.length) {
+                                val hex = input.substring(pos, pos + 4)
+                                val code = hex.toIntOrNull(16)
+                                if (code != null) {
+                                    sb.append(code.toChar())
+                                    pos += 4
+                                } else {
+                                    sb.append("\\u")
+                                }
+                            } else {
+                                sb.append("\\u")
+                            }
+                        }
+                        else -> {
+                            sb.append('\\').append(esc)
+                        }
+                    }
+                } else {
+                    sb.append(ch)
+                }
+            }
+            return null
+        }
+
+        private fun parseUnquotedKey(): String? {
+            val start = pos
+            while (pos < input.length) {
+                val ch = input[pos]
+                if (ch.isWhitespace() || ch == ':' || ch == ',' || ch == '}' || ch == '{' || ch == '[' || ch == ']') {
+                    break
+                }
+                if (ch == '"' || ch == '\'') return null
+                pos++
+            }
+            return if (pos > start) input.substring(start, pos) else null
+        }
+
+        private fun parseBareValue(): JsonElement? {
+            val start = pos
+            while (pos < input.length) {
+                val ch = input[pos]
+                if (ch == ',' || ch == '}' || ch == ']') break
+                if (ch == '{' || ch == '[' || ch == '\n' || ch == '\r') return null
+                pos++
+            }
+            val raw = input.substring(start, pos).trim()
+            if (raw.isEmpty()) return null
+            return when {
+                raw == "true" -> JsonPrimitive(true)
+                raw == "false" -> JsonPrimitive(false)
+                raw == "null" -> kotlinx.serialization.json.JsonNull
+                INT_LITERAL_REGEX.matches(raw) -> raw.toLongOrNull()?.let(::JsonPrimitive) ?: JsonPrimitive(raw)
+                FLOAT_LITERAL_REGEX.matches(raw) -> raw.toDoubleOrNull()?.let(::JsonPrimitive) ?: JsonPrimitive(raw)
+                else -> JsonPrimitive(raw)
+            }
+        }
+
+        private fun skipWhitespace() {
+            while (pos < input.length && (input[pos].isWhitespace() || input[pos] == '\uFEFF')) {
+                pos++
+            }
+        }
     }
 
     private fun unmaskTemplates(raw: String, placeholders: Map<String, String>): String {
@@ -578,4 +789,6 @@ object UrlTemplateBuilder {
 
     private val GET_DIRECTIVE_REGEX = Regex("""@get:\{([^}]+)\}""", RegexOption.IGNORE_CASE)
     private val SIMPLE_PAGE_ARITHMETIC = Regex("""^page([+\-*])(\d+)$""")
+    private val INT_LITERAL_REGEX = Regex("""^-?\d+$""")
+    private val FLOAT_LITERAL_REGEX = Regex("""^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$""")
 }

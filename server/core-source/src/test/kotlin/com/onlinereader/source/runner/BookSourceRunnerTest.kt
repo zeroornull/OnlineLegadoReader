@@ -597,4 +597,90 @@ class BookSourceRunnerTest {
             }
         }
     }
+
+    @Test
+    fun `supports real-world Legado compatibility patterns end-to-end with synthetic fixtures`() {
+        val capturedSearchRequests = mutableListOf<HttpRequestSpec>()
+        val capturedWebViewUrls = mutableListOf<String>()
+        val compatSource = BookSource(
+            bookSourceUrl = "https://compat.synthetic.test#tag-v1",
+            bookSourceName = "Compat Synthetic Source",
+            header = "{\n\t'User-Agent': \"SyntheticCompat/1.0\"\n}",
+            searchUrl = "/modules/article/search.php,{'method':'post','body':'searchkey={{key}}','charset':'gb2312'}",
+            ruleSearch = SearchRule(
+                bookList = "#author@tbody@tr!0",
+                name = "td.0@text",
+                author = "td.1@text",
+                bookUrl = "td.0@a@href##$##,{'webView': true}",
+            ),
+            ruleBookInfo = BookInfoRule(
+                init = "body",
+                name = "h1@text",
+                tocUrl = "@onclick@js:result.match(/\\('([^']+)'\\)/)[1]",
+            ),
+            ruleContent = ContentRule(
+                content = """
+                    @js:
+                    var urlProp = source.bookSourceUrl;
+                    var keyProp = source.getKey();
+                    var tok = org.jsoup.Jsoup.parse(result).select('input[name=_token]').attr('value');
+                    tok + '|' + urlProp + '|' + (urlProp === keyProp);
+                """.trimIndent(),
+            ),
+        )
+
+        val fetcher = HttpFetcher { req ->
+            when {
+                req.url == "https://compat.synthetic.test/modules/article/search.php" -> {
+                    capturedSearchRequests.add(req)
+                    HttpResponseData(
+                        finalUrl = req.url,
+                        statusCode = 200,
+                        body = """
+                            <html><body>
+                                <table id="author"><tbody>
+                                    <tr><th>书名</th><th>作者</th></tr>
+                                    <tr><td><a href="/book/99">剑来测试</a></td><td>合成作者</td></tr>
+                                </tbody></table>
+                            </body></html>
+                        """.trimIndent(),
+                    )
+                }
+                req.url == "https://compat.synthetic.test/ch/99" -> HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body><input name="_token" value="csrf-42" /></body></html>""",
+                )
+                else -> error("Unexpected HTTP URL: ${req.url}")
+            }
+        }
+
+        val userCtx = UserSourceContext(
+            userId = 7L,
+            webViewFetcher = WebViewFetcher { req, _, _ ->
+                capturedWebViewUrls.add(req.url)
+                HttpResponseData(
+                    finalUrl = req.url,
+                    statusCode = 200,
+                    body = """<html><body onclick="go('/ch/99')"><h1>剑来测试</h1></body></html>""",
+                )
+            },
+        )
+
+        BookSourceRunner().use { runner ->
+            val books = runner.search(compatSource, "剑", 1, userCtx, fetcher)
+            assertEquals(1, books.size)
+            assertEquals("POST", capturedSearchRequests.single().method)
+            assertEquals("searchkey=%BD%A3", capturedSearchRequests.single().body)
+            assertEquals("SyntheticCompat/1.0", capturedSearchRequests.single().headers["User-Agent"])
+            assertEquals("https://compat.synthetic.test/book/99,{'webView': true}", books[0].bookUrl)
+
+            val info = runner.getBookInfo(compatSource, books[0].bookUrl, userCtx, fetcher)
+            assertEquals(listOf("https://compat.synthetic.test/book/99"), capturedWebViewUrls)
+            assertEquals("https://compat.synthetic.test/ch/99", info.tocUrl)
+
+            val content = runner.getChapterContent(compatSource, info.tocUrl, userCtx, fetcher)
+            assertEquals("csrf-42|https://compat.synthetic.test#tag-v1|true", content.content)
+        }
+    }
 }

@@ -404,21 +404,38 @@ object RuleParser {
             if (trimmed.isEmpty()) continue
             val colonIdx = findTopLevelChar(trimmed, ':')
             if (colonIdx <= 0) continue
-            val key = trimmed.substring(0, colonIdx).trim().trim('"', '\'')
-            val valueRule = trimmed.substring(colonIdx + 1).trim().let { raw ->
-                if ((raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) ||
-                    (raw.startsWith('\'') && raw.endsWith('\'') && raw.length >= 2)
-                ) {
-                    raw.substring(1, raw.length - 1)
-                } else {
-                    raw
-                }
-            }
+            val key = unquotePutToken(trimmed.substring(0, colonIdx).trim()).trim()
+            val valueRule = unquotePutToken(trimmed.substring(colonIdx + 1).trim())
             if (key.isNotEmpty()) {
                 entries.add(PutDirective(key = key, valueRule = valueRule))
             }
         }
         return entries
+    }
+
+    private fun unquotePutToken(raw: String): String {
+        if (raw.length < 2) return raw
+        val quote = raw[0]
+        if ((quote != '"' && quote != '\'') || raw[raw.length - 1] != quote) return raw
+        val sb = StringBuilder(raw.length - 2)
+        var i = 1
+        val end = raw.length - 1
+        while (i < end) {
+            val ch = raw[i]
+            if (ch == '\\' && i + 1 < end) {
+                val next = raw[i + 1]
+                when (next) {
+                    quote, '\\', '/' -> {
+                        sb.append(next)
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
     }
 
     data class TemplateSpan(val start: Int, val endExclusive: Int, val inner: String)
