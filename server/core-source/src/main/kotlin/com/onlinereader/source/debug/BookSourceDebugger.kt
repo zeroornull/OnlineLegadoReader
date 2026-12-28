@@ -227,9 +227,16 @@ class BookSourceDebugger(
         chapterUrl: String,
         userCtx: UserSourceContext,
         fetcher: HttpFetcher,
+        chapterTitle: String? = null,
     ): DebugTrace = withSession(source, userCtx, fetcher) { session ->
         val result = executeStage(session, DebugStage.CONTENT, "content") {
-            session.runner.getChapterContent(source, chapterUrl, session.scopedCtx, session.tracingFetcher)
+            session.runner.getChapterContent(
+                source = source,
+                chapterUrl = chapterUrl,
+                userCtx = session.scopedCtx,
+                fetcher = session.tracingFetcher,
+                chapterTitle = chapterTitle,
+            )
         }
         val ok = session.recordStageResult(
             stage = DebugStage.CONTENT,
@@ -333,7 +340,13 @@ class BookSourceDebugger(
 
         // 4. CONTENT
         val contentOutcome = executeStage(session, DebugStage.CONTENT, "content") {
-            session.runner.getChapterContent(source, firstChapter.url, session.scopedCtx, session.tracingFetcher)
+            session.runner.getChapterContent(
+                source = source,
+                chapterUrl = firstChapter.url,
+                userCtx = session.scopedCtx,
+                fetcher = session.tracingFetcher,
+                chapterTitle = firstChapter.title,
+            )
         }
         val contentOk = session.recordStageResult(
             stage = DebugStage.CONTENT,

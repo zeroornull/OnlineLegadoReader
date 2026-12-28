@@ -1,5 +1,6 @@
 package com.onlinereader.source.rule
 
+import com.onlinereader.source.bridge.BridgeBook
 import com.onlinereader.source.bridge.RuleCompilerCache
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.rhino.RhinoExecutionException
@@ -554,5 +555,63 @@ class RuleEvaluatorTest {
         } finally {
             Thread.interrupted()
         }
+    }
+
+    @Test
+    fun `nested js inline templates receive identical bindings and current stage baseUrl and result`() {
+        val book = BridgeBook(name = "测试书", bookUrl = "https://example.com/book/1")
+        val chapter = linkedMapOf("title" to "免费 自序 一个站在近代门槛上的王朝", "url" to "https://example.com/ch/1")
+        val capturedVars = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val eval = RuleEvaluator(
+            sourceHash = "js-bindings-hash",
+            userCtx = UserSourceContext(userId = 1L),
+            compilerCache = RuleCompilerCache(),
+            jsEvaluator = { script, vars ->
+                capturedVars.add(script to LinkedHashMap(vars))
+                when (script) {
+                    "probe()" -> "OK"
+                    "result" -> vars["result"]
+                    else -> script
+                }
+            },
+            baseUrl = "https://example.com/current-page",
+            book = book,
+        )
+
+        val extraVars = mapOf(
+            "title" to "免费 自序 一个站在近代门槛上的王朝",
+            "chapter" to chapter,
+            "page" to 2,
+            "key" to "测试",
+            "baseUrl" to "https://stale.example.com",
+            "result" to "stale-result",
+            "java" to "stub-java",
+            "source" to "stub-source",
+            "cookie" to "stub-cookie",
+            "cache" to "stub-cache",
+        )
+        val rendered = eval.getString(
+            ruleStr = "@js:var a={{probe()}};var u={{baseUrl}};var r={{result}};a+'|'+u+'|'+r",
+            content = "live-content",
+            baseUrl = "https://example.com/current-page",
+            extraVars = extraVars,
+        )
+
+        assertEquals(
+            "var a=OK;var u=https://example.com/current-page;var r=live-content;a+'|'+u+'|'+r",
+            rendered,
+        )
+        val nested = capturedVars.first { it.first == "probe()" }.second
+        val outer = capturedVars.last().second
+        val expectedKeys = setOf(
+            "result", "baseUrl", "title", "chapter", "book", "source", "page", "key", "java", "cookie", "cache",
+        )
+        assertTrue(nested.keys.containsAll(expectedKeys), "Missing nested keys: ${expectedKeys - nested.keys}")
+        assertEquals(outer, nested)
+        assertEquals("live-content", nested["result"])
+        assertEquals("https://example.com/current-page", nested["baseUrl"])
+        assertEquals("免费 自序 一个站在近代门槛上的王朝", nested["title"])
+        assertEquals(chapter, nested["chapter"])
+        assertSame(book, nested["book"])
     }
 }
