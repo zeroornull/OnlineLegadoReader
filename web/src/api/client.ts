@@ -23,6 +23,8 @@ import {
   type CreateSourcePayload,
   type CreateSubscriptionPayload,
   type ExploreCategoriesResponse,
+  type FullPoolProbeRequest,
+  type FullPoolProbeStatusDto,
   type HealthResponse,
   type HighlightDto,
   type ImportSourcesResult,
@@ -43,6 +45,7 @@ import {
   type SourceProbeSummaryDto,
   type SourceScope,
   type SourceSubscriptionDto,
+  type StreamSearchOptions,
   type SubscriptionSyncResult,
   type SwitchCandidateDto,
   type SwitchSourcePayload,
@@ -303,13 +306,22 @@ export const api = {
   streamSearch: async (
     query: string,
     handlers: StreamSearchHandlers,
-    signal?: AbortSignal,
+    options?: StreamSearchOptions,
   ): Promise<void> => {
     const params = new URLSearchParams({ q: query })
+    if (typeof options?.offset === 'number' && Number.isFinite(options.offset) && options.offset >= 0) {
+      params.set('offset', String(Math.trunc(options.offset)))
+    }
+    if (typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0) {
+      params.set('limit', String(Math.trunc(options.limit)))
+    }
+    if (typeof options?.budgetMs === 'number' && Number.isFinite(options.budgetMs) && options.budgetMs > 0) {
+      params.set('budgetMs', String(Math.trunc(options.budgetMs)))
+    }
     let seenIdx = 0
     const res = await consumeSseStream(`${API_BASE}/search/stream?${params.toString()}`, {
       headers: buildAuthHeaders(),
-      signal,
+      signal: options?.signal,
       onEvent: (evt) => {
         handlers.onRawEvent?.(evt.event, evt.data)
         if (evt.event === 'status') {
@@ -778,4 +790,23 @@ export const api = {
 
   getProbeStatus: () =>
     request<SourceAutomationStatusDto>('/sources/probe/status'),
+
+  startFullPoolProbe: (payload: FullPoolProbeRequest) =>
+    request<FullPoolProbeStatusDto>('/sources/probe/full', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getFullPoolProbeStatus: async (scope: SourceScope): Promise<FullPoolProbeStatusDto | null> => {
+    const res = await request<FullPoolProbeStatusDto | null | undefined>(
+      `/sources/probe/full/status?scope=${encodeURIComponent(scope)}`,
+    )
+    return res ?? null
+  },
+
+  cancelFullPoolProbe: (scope: SourceScope) =>
+    request<FullPoolProbeStatusDto>('/sources/probe/full/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
 }

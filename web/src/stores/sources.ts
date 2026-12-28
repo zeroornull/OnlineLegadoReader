@@ -6,6 +6,8 @@ import {
   isServiceUnavailableError,
   type BookSourceDto,
   type CreateSourcePayload,
+  type FullPoolProbeRequest,
+  type FullPoolProbeStatusDto,
   type ImportSourcesResult,
   type SourceAutomationStatusDto,
   type SourceProbeItemDto,
@@ -29,11 +31,54 @@ export const useSourcesStore = defineStore('sources', () => {
   const probeSummaryByScope = ref<Partial<Record<SourceScope, SourceProbeSummaryDto>>>({})
   const automationStatus = ref<SourceAutomationStatusDto | null>(null)
   const lastProbeResultByScope = ref<Partial<Record<SourceScope, SourceProbeResponse>>>({})
+  const fullProbeStatusByScope = ref<Partial<Record<SourceScope, FullPoolProbeStatusDto>>>({})
+  const startingFullProbe = ref(false)
+  const cancellingFullProbe = ref(false)
   const probeUnavailable = ref(false)
+  const FULL_PROBE_POLL_MS = 2000
+  const pollTimers = new Map<SourceScope, ReturnType<typeof setTimeout>>()
+  const pollingScopes = new Set<SourceScope>()
+  const pollGenByScope = new Map<SourceScope, number>()
   let requestGen = 0
+
+  function bumpPollGen(scope: SourceScope) {
+    pollGenByScope.set(scope, (pollGenByScope.get(scope) ?? 0) + 1)
+  }
+
+  function getPollGen(scope: SourceScope): number {
+    return pollGenByScope.get(scope) ?? 0
+  }
+
+  function stopFullProbePolling(scope?: SourceScope) {
+    if (scope) {
+      bumpPollGen(scope)
+      const timer = pollTimers.get(scope)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        pollTimers.delete(scope)
+      }
+      pollingScopes.delete(scope)
+      return
+    }
+    bumpPollGen('PUBLIC')
+    bumpPollGen('PRIVATE')
+    for (const timer of pollTimers.values()) {
+      clearTimeout(timer)
+    }
+    pollTimers.clear()
+    pollingScopes.clear()
+  }
+
+  function clearFullProbeStatus(scope: SourceScope) {
+    stopFullProbePolling(scope)
+    const next = { ...fullProbeStatusByScope.value }
+    delete next[scope]
+    fullProbeStatusByScope.value = next
+  }
 
   function reset() {
     requestGen += 1
+    stopFullProbePolling()
     items.value = []
     loading.value = false
     loaded.value = false
@@ -44,6 +89,9 @@ export const useSourcesStore = defineStore('sources', () => {
     probeSummaryByScope.value = {}
     automationStatus.value = null
     lastProbeResultByScope.value = {}
+    fullProbeStatusByScope.value = {}
+    startingFullProbe.value = false
+    cancellingFullProbe.value = false
     probeUnavailable.value = false
   }
 
@@ -182,6 +230,169 @@ export const useSourcesStore = defineStore('sources', () => {
     }
   }
 
+  function scheduleFullProbePoll(scope: SourceScope, gen: number, scopePollGen: number) {
+    if (!pollingScopes.has(scope) || gen !== requestGen || scopePollGen !== getPollGen(scope)) {
+      return
+    }
+    const existing = pollTimers.get(scope)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+    }
+    const timer = setTimeout(() => {
+      pollTimers.delete(scope)
+      if (!pollingScopes.has(scope) || gen !== requestGen || scopePollGen !== getPollGen(scope)) {
+        return
+      }
+      void loadFullProbeStatus(scope, { resumePolling: true, isPollTick: true })
+    }, FULL_PROBE_POLL_MS)
+    pollTimers.set(scope, timer)
+  }
+
+  async function refreshAfterFullProbeDone(scope: SourceScope, gen: number) {
+    if (gen !== requestGen) return
+    await Promise.all([load(true), loadProbeSummary(scope), loadAutomationStatus()])
+  }
+
+  async function loadFullProbeStatus(
+    scope: SourceScope,
+    options?: { resumePolling?: boolean; isPollTick?: boolean },
+  ): Promise<FullPoolProbeStatusDto | null> {
+    const gen = requestGen
+    const scopePollGen = getPollGen(scope)
+    const resumePolling = options?.resumePolling ?? true
+    const wasRunning = Boolean(fullProbeStatusByScope.value[scope]?.running)
+    try {
+      const status = await api.getFullPoolProbeStatus(scope)
+      if (gen !== requestGen) return null
+      if (!status) {
+        if (scopePollGen === getPollGen(scope)) {
+          stopFullProbePolling(scope)
+        }
+        if (wasRunning) {
+          const next = { ...fullProbeStatusByScope.value }
+          delete next[scope]
+          fullProbeStatusByScope.value = next
+          await refreshAfterFullProbeDone(scope, gen)
+        }
+        return null
+      }
+      fullProbeStatusByScope.value = { ...fullProbeStatusByScope.value, [scope]: status }
+      if (status.running && resumePolling) {
+        if (scopePollGen === getPollGen(scope)) {
+          pollingScopes.add(scope)
+          scheduleFullProbePoll(scope, gen, scopePollGen)
+        }
+      } else {
+        if (scopePollGen === getPollGen(scope)) {
+          stopFullProbePolling(scope)
+        }
+        if (wasRunning || options?.isPollTick) {
+          await refreshAfterFullProbeDone(scope, gen)
+        }
+      }
+      return status
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (scopePollGen === getPollGen(scope)) {
+        stopFullProbePolling(scope)
+      }
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        return null
+      }
+      if (options?.isPollTick) {
+        error.value = e instanceof Error ? e.message : '轮询全池体检状态失败'
+      }
+      return null
+    }
+  }
+
+  async function startFullProbe(
+    payload: FullPoolProbeRequest,
+  ): Promise<FullPoolProbeStatusDto | null> {
+    if (
+      startingFullProbe.value ||
+      probing.value ||
+      probingSourceId.value !== null ||
+      fullProbeStatusByScope.value[payload.scope]?.running
+    ) {
+      return null
+    }
+    const gen = requestGen
+    const scopePollGen = getPollGen(payload.scope)
+    startingFullProbe.value = true
+    error.value = ''
+    notice.value = ''
+    try {
+      const status = await api.startFullPoolProbe(payload)
+      if (gen !== requestGen) return null
+      fullProbeStatusByScope.value = { ...fullProbeStatusByScope.value, [payload.scope]: status }
+      if (status.running) {
+        if (scopePollGen === getPollGen(payload.scope)) {
+          pollingScopes.add(payload.scope)
+          scheduleFullProbePoll(payload.scope, gen, scopePollGen)
+        }
+      } else {
+        if (scopePollGen === getPollGen(payload.scope)) {
+          stopFullProbePolling(payload.scope)
+        }
+        await refreshAfterFullProbeDone(payload.scope, gen)
+      }
+      return status
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (scopePollGen === getPollGen(payload.scope)) {
+        stopFullProbePolling(payload.scope)
+      }
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        notice.value = '后端尚未启用全池体检接口（POST /api/sources/probe/full），待 app-api 联调后生效。'
+        return null
+      }
+      error.value = e instanceof Error ? e.message : '启动全池体检失败'
+      return null
+    } finally {
+      if (gen === requestGen) startingFullProbe.value = false
+    }
+  }
+
+  async function cancelFullProbe(scope: SourceScope): Promise<FullPoolProbeStatusDto | null> {
+    if (cancellingFullProbe.value) return null
+    const gen = requestGen
+    const scopePollGen = getPollGen(scope)
+    cancellingFullProbe.value = true
+    error.value = ''
+    notice.value = ''
+    try {
+      const status = await api.cancelFullPoolProbe(scope)
+      if (gen !== requestGen) return null
+      fullProbeStatusByScope.value = { ...fullProbeStatusByScope.value, [scope]: status }
+      if (status.running) {
+        if (scopePollGen === getPollGen(scope)) {
+          pollingScopes.add(scope)
+          scheduleFullProbePoll(scope, gen, scopePollGen)
+        }
+      } else {
+        if (scopePollGen === getPollGen(scope)) {
+          stopFullProbePolling(scope)
+        }
+        await refreshAfterFullProbeDone(scope, gen)
+      }
+      return status
+    } catch (e) {
+      if (gen !== requestGen) return null
+      if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
+        if (scopePollGen === getPollGen(scope)) {
+          stopFullProbePolling(scope)
+        }
+        notice.value = '后端尚未启用停止体检接口（POST /api/sources/probe/full/cancel），待 app-api 联调后生效。'
+        return null
+      }
+      error.value = e instanceof Error ? e.message : '停止全池体检失败'
+      return null
+    } finally {
+      if (gen === requestGen) cancellingFullProbe.value = false
+    }
+  }
+
   async function createSource(payload: CreateSourcePayload): Promise<BookSourceDto> {
     error.value = ''
     notice.value = ''
@@ -276,12 +487,20 @@ export const useSourcesStore = defineStore('sources', () => {
     probeSummaryByScope,
     automationStatus,
     lastProbeResultByScope,
+    fullProbeStatusByScope,
+    startingFullProbe,
+    cancellingFullProbe,
     probeUnavailable,
     load,
     loadProbeSummary,
     loadAutomationStatus,
     probeBatch,
     probeOne,
+    loadFullProbeStatus,
+    startFullProbe,
+    cancelFullProbe,
+    stopFullProbePolling,
+    clearFullProbeStatus,
     clearLastProbeResult,
     createSource,
     importBatch,

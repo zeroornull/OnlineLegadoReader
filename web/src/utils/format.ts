@@ -449,3 +449,232 @@ export function buildLocalBookDownloadName(
   const base = raw.replace(suffixRe, '')
   return sanitizeExportFilename(base, ext, 'book')
 }
+
+export interface SearchResultLike {
+  key: string
+  sourceId?: number | null
+  bookUrl?: string | null
+  name: string
+  author: string
+  coverUrl?: string | null
+  intro?: string | null
+  latestChapter?: string | null
+  latencyMs?: number | null
+  healthScore?: number | null
+}
+
+export interface AggregatedSearchGroup<T extends SearchResultLike = SearchResultLike> {
+  key: string
+  name: string
+  author: string
+  coverUrl: string | null
+  intro: string | null
+  latestChapter: string | null
+  primary: T
+  alternates: T[]
+  sourceCount: number
+}
+
+function normalizeBookIdentityPart(value: string | null | undefined): string {
+  return (value ?? '')
+    .normalize('NFKC')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200d\ufeff]/g, '')
+    .replace(/[\s\u3000\u00a0]+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+function compareSearchCandidates<T extends SearchResultLike>(
+  a: { item: T; order: number },
+  b: { item: T; order: number },
+): number {
+  const hasHealthA = typeof a.item.healthScore === 'number' && Number.isFinite(a.item.healthScore)
+  const hasHealthB = typeof b.item.healthScore === 'number' && Number.isFinite(b.item.healthScore)
+  if (hasHealthA !== hasHealthB) return hasHealthA ? -1 : 1
+  if (hasHealthA && hasHealthB && a.item.healthScore !== b.item.healthScore) {
+    return (b.item.healthScore as number) - (a.item.healthScore as number)
+  }
+
+  const hasLatA =
+    typeof a.item.latencyMs === 'number' && Number.isFinite(a.item.latencyMs) && a.item.latencyMs >= 0
+  const hasLatB =
+    typeof b.item.latencyMs === 'number' && Number.isFinite(b.item.latencyMs) && b.item.latencyMs >= 0
+  if (hasLatA !== hasLatB) return hasLatA ? -1 : 1
+  if (hasLatA && hasLatB && a.item.latencyMs !== b.item.latencyMs) {
+    return (a.item.latencyMs as number) - (b.item.latencyMs as number)
+  }
+
+  return a.order - b.order
+}
+
+function nonBlank(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  return value.trim().length > 0 ? value : null
+}
+
+function mergeCandidateMetadata<T extends SearchResultLike>(winner: T, other: T): T {
+  const coverUrl = nonBlank(winner.coverUrl) ?? nonBlank(other.coverUrl)
+  const intro = nonBlank(winner.intro) ?? nonBlank(other.intro)
+  const latestChapter = nonBlank(winner.latestChapter) ?? nonBlank(other.latestChapter)
+  const author = nonBlank(winner.author) ? winner.author : other.author
+  if (
+    coverUrl === (winner.coverUrl ?? null) &&
+    intro === (winner.intro ?? null) &&
+    latestChapter === (winner.latestChapter ?? null) &&
+    author === winner.author
+  ) {
+    return winner
+  }
+  return { ...winner, author, coverUrl, intro, latestChapter }
+}
+
+/**
+ * Groups search hits by normalized (title, author) using NFKC, whitespace collapsing,
+ * and case-insensitive matching. Deduplicates identical (sourceId, bookUrl) entries
+ * and ranks sources by healthScore desc, latencyMs asc, then original order.
+ */
+export function aggregateSearchResults<T extends SearchResultLike>(
+  items: ReadonlyArray<T>,
+): AggregatedSearchGroup<T>[] {
+  if (items.length === 0) return []
+
+  const groupOrder: string[] = []
+  const groupBuckets = new Map<string, Map<string, { item: T; order: number }>>()
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (!item) continue
+    const normTitle = normalizeBookIdentityPart(item.name)
+    const normAuthor = normalizeBookIdentityPart(item.author)
+    const groupKey = normTitle ? JSON.stringify([normTitle, normAuthor]) : `item:${item.key}`
+
+    let bucket = groupBuckets.get(groupKey)
+    if (!bucket) {
+      bucket = new Map()
+      groupBuckets.set(groupKey, bucket)
+      groupOrder.push(groupKey)
+    }
+
+    const trimmedBookUrl = typeof item.bookUrl === 'string' ? item.bookUrl.trim() : ''
+    const hasSourceBookPair =
+      typeof item.sourceId === 'number' && Number.isFinite(item.sourceId) && trimmedBookUrl.length > 0
+    const dedupKey = hasSourceBookPair
+      ? `src:${item.sourceId}\u0000${trimmedBookUrl}`
+      : `key:${item.key}`
+
+    const incoming = { item, order: i }
+    const existing = bucket.get(dedupKey)
+    if (!existing) {
+      bucket.set(dedupKey, incoming)
+    } else if (compareSearchCandidates(incoming, existing) < 0) {
+      bucket.set(dedupKey, {
+        item: mergeCandidateMetadata(incoming.item, existing.item),
+        order: existing.order,
+      })
+    } else {
+      bucket.set(dedupKey, {
+        item: mergeCandidateMetadata(existing.item, incoming.item),
+        order: existing.order,
+      })
+    }
+  }
+
+  return groupOrder.map((groupKey) => {
+    const entries = [...(groupBuckets.get(groupKey)?.values() ?? [])]
+    entries.sort(compareSearchCandidates)
+    const sorted = entries.map((e) => e.item)
+    const primary = sorted[0]!
+    const alternates = sorted.slice(1)
+    const author =
+      nonBlank(primary.author) ?? sorted.find((entry) => nonBlank(entry.author))?.author ?? ''
+    const coverUrl =
+      nonBlank(primary.coverUrl) ??
+      sorted.find((entry) => nonBlank(entry.coverUrl))?.coverUrl ??
+      null
+    const intro =
+      nonBlank(primary.intro) ?? sorted.find((entry) => nonBlank(entry.intro))?.intro ?? null
+    const latestChapter =
+      nonBlank(primary.latestChapter) ??
+      sorted.find((entry) => nonBlank(entry.latestChapter))?.latestChapter ??
+      null
+
+    return {
+      key: groupKey,
+      name: primary.name,
+      author,
+      coverUrl,
+      intro,
+      latestChapter,
+      primary,
+      alternates,
+      sourceCount: sorted.length,
+    }
+  })
+}
+
+export interface ProbeJobProgressInput {
+  running?: boolean
+  cancelled?: boolean
+  total: number
+  processed: number
+  ok?: number
+  empty?: number
+  timeout?: number
+  ssrfBlocked?: number
+  error?: number
+  autoDisabledCount?: number
+  errorMessage?: string | null
+}
+
+export interface ProbeJobProgressOutput {
+  pct: number
+  summaryText: string
+}
+
+/**
+ * Formats progress percentage and summary copy for a background full-pool probe job.
+ * Safely guards total = 0 and invalid numeric fields.
+ */
+export function formatProbeJobProgress(
+  status: ProbeJobProgressInput | null | undefined,
+): ProbeJobProgressOutput {
+  if (!status) {
+    return { pct: 0, summaryText: '暂无体检任务' }
+  }
+  const total = nonNegInt(status.total)
+  const rawProcessed = nonNegInt(status.processed)
+  const processed = total > 0 ? Math.min(total, rawProcessed) : rawProcessed
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((processed / total) * 100))) : 0
+  const ok = nonNegInt(status.ok ?? 0)
+  const empty = nonNegInt(status.empty ?? 0)
+  const timeout = nonNegInt(status.timeout ?? 0)
+  const ssrf = nonNegInt(status.ssrfBlocked ?? 0)
+  const error = nonNegInt(status.error ?? 0)
+  const autoDisabled = nonNegInt(status.autoDisabledCount ?? 0)
+  const counts = `正常 ${ok} · 空结果 ${empty} · 超时 ${timeout} · SSRF ${ssrf} · 失败 ${error} · 已自动停用 ${autoDisabled}`
+  const cleanErr = (status.errorMessage ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+
+  if (status.running) {
+    const prefix = status.cancelled ? '停止中' : '体检中'
+    return {
+      pct,
+      summaryText: `${prefix}（${processed}/${total}，${pct}%） · ${counts}`,
+    }
+  }
+  if (status.cancelled) {
+    return {
+      pct,
+      summaryText: `已停止（${processed}/${total}，${pct}%） · ${counts}`,
+    }
+  }
+  if (cleanErr) {
+    return {
+      pct,
+      summaryText: `体检异常（${processed}/${total}，${pct}%）：${cleanErr} · ${counts}`,
+    }
+  }
+  return {
+    pct,
+    summaryText: `体检完成（${processed}/${total}，${pct}%） · ${counts}`,
+  }
+}

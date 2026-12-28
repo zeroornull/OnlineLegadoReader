@@ -17,6 +17,7 @@ import {
   sanitizeExportFilename,
 } from '../src/utils/exportAnnotations.ts'
 import {
+  aggregateSearchResults,
   buildLocalBookDownloadName,
   buildSwitchedReaderQuery,
   clampDebugPage,
@@ -26,6 +27,7 @@ import {
   formatHitRate,
   formatNextSyncLabel,
   formatPct,
+  formatProbeJobProgress,
   formatReadingDuration,
   formatSize,
   getProbeStatusMeta,
@@ -635,4 +637,281 @@ test('buildLocalBookDownloadName sanitizes illegal chars, traversal, reserved na
   const longName = buildLocalBookDownloadName('书'.repeat(120), 'LOCAL_EPUB')
   assert.ok(longName.endsWith('.epub'))
   assert.ok(longName.length <= 85)
+})
+
+test('aggregateSearchResults normalizes fullwidth/whitespace/case, deduplicates (sourceId, bookUrl), and ranks sources', () => {
+  assert.deepEqual(aggregateSearchResults([]), [])
+
+  const dupLower = {
+    key: 'dup-1',
+    sourceId: 10,
+    bookUrl: 'https://s10.example/book/1',
+    name: 'Ｓｔａｒ\u3000Ｏｄｙｓｓｅｙ',
+    author: 'Ａｌｉｃｅ   Ｓｍｉｔｈ',
+    coverUrl: 'https://img.example/cover.jpg',
+    intro: '完整简介',
+    latestChapter: null,
+    latencyMs: 320,
+    healthScore: 70,
+  }
+  const dupBetter = {
+    key: 'dup-2',
+    sourceId: 10,
+    bookUrl: 'https://s10.example/book/1 ',
+    name: 'Star Odyssey',
+    author: 'alice smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: '第 120 章',
+    latencyMs: 180,
+    healthScore: 85,
+  }
+  const bestAlt = {
+    key: 'src-2',
+    sourceId: 20,
+    bookUrl: 'https://s20.example/book/9',
+    name: '  star   odyssey ',
+    author: 'Alice\u3000Smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: '第 121 章',
+    latencyMs: 90,
+    healthScore: 95,
+  }
+  const tieHealthSlower = {
+    key: 'src-3',
+    sourceId: 30,
+    bookUrl: 'https://s30.example/book/5',
+    name: 'STAR ODYSSEY',
+    author: 'ALICE SMITH',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: 250,
+    healthScore: 95,
+  }
+  const sameSourceDifferentUrl = {
+    key: 'src-10-b',
+    sourceId: 10,
+    bookUrl: 'https://s10.example/book/2',
+    name: 'Star Odyssey',
+    author: 'Alice Smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: 400,
+    healthScore: 70,
+  }
+  const nullHealthFirst = {
+    key: 'null-1',
+    sourceId: null,
+    bookUrl: null,
+    name: 'Star Odyssey',
+    author: 'Alice Smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: 50,
+    healthScore: null,
+  }
+  const nullHealthNullLatA = {
+    key: 'null-2',
+    sourceId: null,
+    bookUrl: null,
+    name: 'Star Odyssey',
+    author: 'Alice Smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: null,
+    healthScore: null,
+  }
+  const nullHealthNullLatB = {
+    key: 'null-3',
+    sourceId: null,
+    bookUrl: null,
+    name: 'Star Odyssey',
+    author: 'Alice Smith',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: null,
+    healthScore: null,
+  }
+  const distinctAuthor = {
+    key: 'other-author',
+    sourceId: 40,
+    bookUrl: 'https://s40.example/book/1',
+    name: 'Star Odyssey',
+    author: 'Bob Jones',
+    coverUrl: null,
+    intro: null,
+    latestChapter: null,
+    latencyMs: 100,
+    healthScore: 80,
+  }
+  const unnamedA = {
+    key: 'unnamed-a',
+    sourceId: 50,
+    bookUrl: 'https://s50.example/a',
+    name: '   ',
+    author: '',
+    latencyMs: 100,
+    healthScore: 80,
+  }
+  const unnamedB = {
+    key: 'unnamed-b',
+    sourceId: 51,
+    bookUrl: 'https://s51.example/b',
+    name: '',
+    author: '',
+    latencyMs: 120,
+    healthScore: 75,
+  }
+
+  const groups = aggregateSearchResults([
+    dupLower,
+    dupBetter,
+    bestAlt,
+    tieHealthSlower,
+    sameSourceDifferentUrl,
+    nullHealthFirst,
+    nullHealthNullLatA,
+    nullHealthNullLatB,
+    distinctAuthor,
+    unnamedA,
+    unnamedB,
+  ])
+
+  assert.equal(groups.length, 4)
+
+  const main = groups[0]!
+  assert.equal(main.sourceCount, 7)
+  assert.equal(main.primary.key, 'src-2')
+  assert.equal(main.coverUrl, 'https://img.example/cover.jpg')
+  assert.equal(main.intro, '完整简介')
+  assert.equal(main.latestChapter, '第 121 章')
+  assert.deepEqual(
+    main.alternates.map((item) => item.key),
+    ['src-3', 'dup-2', 'src-10-b', 'null-1', 'null-2', 'null-3'],
+  )
+  // Dedup winner inherited missing coverUrl & intro without mutating input objects
+  assert.equal(main.alternates[1]?.coverUrl, 'https://img.example/cover.jpg')
+  assert.equal(main.alternates[1]?.intro, '完整简介')
+  assert.equal(dupBetter.coverUrl, null)
+  assert.equal(dupBetter.intro, null)
+
+  // Distinct author and unnamed entries remain separate groups in first-seen order
+  assert.equal(groups[1]?.primary.key, 'other-author')
+  assert.equal(groups[1]?.sourceCount, 1)
+  assert.equal(groups[2]?.primary.key, 'unnamed-a')
+  assert.equal(groups[3]?.primary.key, 'unnamed-b')
+})
+
+test('formatProbeJobProgress handles null, total=0, running, stopping, cancelled, error, and finished states', () => {
+  assert.deepEqual(formatProbeJobProgress(null), { pct: 0, summaryText: '暂无体检任务' })
+  assert.deepEqual(formatProbeJobProgress(undefined), { pct: 0, summaryText: '暂无体检任务' })
+
+  const emptyTotal = formatProbeJobProgress({
+    running: false,
+    cancelled: false,
+    total: 0,
+    processed: 0,
+    ok: 0,
+    empty: 0,
+    timeout: 0,
+    ssrfBlocked: 0,
+    error: 0,
+    autoDisabledCount: 0,
+  })
+  assert.equal(emptyTotal.pct, 0)
+  assert.equal(
+    emptyTotal.summaryText,
+    '体检完成（0/0，0%） · 正常 0 · 空结果 0 · 超时 0 · SSRF 0 · 失败 0 · 已自动停用 0',
+  )
+
+  const zeroTotalNonZeroProcessed = formatProbeJobProgress({
+    running: true,
+    cancelled: false,
+    total: 0,
+    processed: 5,
+    ok: Number.NaN,
+    error: -2,
+  })
+  assert.equal(zeroTotalNonZeroProcessed.pct, 0)
+  assert.ok(zeroTotalNonZeroProcessed.summaryText.startsWith('体检中（5/0，0%）'))
+  assert.ok(zeroTotalNonZeroProcessed.summaryText.includes('正常 0 · 空结果 0 · 超时 0 · SSRF 0 · 失败 0 · 已自动停用 0'))
+
+  const running = formatProbeJobProgress({
+    running: true,
+    cancelled: false,
+    total: 200,
+    processed: 50,
+    ok: 30,
+    empty: 8,
+    timeout: 6,
+    ssrfBlocked: 2,
+    error: 4,
+    autoDisabledCount: 3,
+  })
+  assert.equal(running.pct, 25)
+  assert.equal(
+    running.summaryText,
+    '体检中（50/200，25%） · 正常 30 · 空结果 8 · 超时 6 · SSRF 2 · 失败 4 · 已自动停用 3',
+  )
+
+  const stopping = formatProbeJobProgress({
+    running: true,
+    cancelled: true,
+    total: 100,
+    processed: 40,
+    ok: 38,
+    error: 2,
+  })
+  assert.equal(stopping.pct, 40)
+  assert.ok(stopping.summaryText.startsWith('停止中（40/100，40%）'))
+
+  const cancelled = formatProbeJobProgress({
+    running: false,
+    cancelled: true,
+    total: 100,
+    processed: 42,
+    ok: 40,
+    timeout: 2,
+  })
+  assert.equal(cancelled.pct, 42)
+  assert.equal(
+    cancelled.summaryText,
+    '已停止（42/100，42%） · 正常 40 · 空结果 0 · 超时 2 · SSRF 0 · 失败 0 · 已自动停用 0',
+  )
+
+  const finished = formatProbeJobProgress({
+    running: false,
+    cancelled: false,
+    total: 80,
+    processed: 95,
+    ok: 70,
+    empty: 5,
+    timeout: 2,
+    ssrfBlocked: 1,
+    error: 2,
+    autoDisabledCount: 1,
+  })
+  assert.equal(finished.pct, 100)
+  assert.equal(
+    finished.summaryText,
+    '体检完成（80/80，100%） · 正常 70 · 空结果 5 · 超时 2 · SSRF 1 · 失败 2 · 已自动停用 1',
+  )
+
+  const failed = formatProbeJobProgress({
+    running: false,
+    cancelled: false,
+    total: 50,
+    processed: 10,
+    ok: 9,
+    error: 1,
+    errorMessage: '  执行器异常\n  ',
+  })
+  assert.equal(failed.pct, 20)
+  assert.ok(failed.summaryText.startsWith('体检异常（10/50，20%）：执行器异常 · 正常 9'))
 })
