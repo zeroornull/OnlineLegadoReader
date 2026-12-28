@@ -174,7 +174,7 @@ async function syncNow(sub: SourceSubscriptionDto) {
   try {
     const res = await api.syncSubscription(sub.id)
     lastSyncMap.value = { ...lastSyncMap.value, [sub.id]: res }
-    notice.value = `订阅「${sub.name || sub.subscriptionUrl}」同步完成：新增 ${res.added}，更新 ${res.updated}，未变 ${res.unchanged}，待移除候选 ${res.removedCandidates}，无效 ${res.invalidCount}`
+    notice.value = `订阅「${sub.name || sub.subscriptionUrl}」同步完成：新增 ${res.added}，更新 ${res.updated}，未变 ${res.unchanged}，池内未包含 ${res.removedCandidates}（不会自动删除），无效 ${res.invalidCount}`
     await Promise.all([loadSubscriptions(), sourcesStore.load(true)])
   } catch (e) {
     if (isOptionalEndpointError(e) || isServiceUnavailableError(e)) {
@@ -304,7 +304,7 @@ onBeforeUnmount(() => {
             <span class="badge badge-public">新增 {{ lastSyncMap[sub.id]!.added }}</span>
             <span class="badge">更新 {{ lastSyncMap[sub.id]!.updated }}</span>
             <span class="badge">未变 {{ lastSyncMap[sub.id]!.unchanged }}</span>
-            <span class="badge badge-warn">待移除 {{ lastSyncMap[sub.id]!.removedCandidates }}</span>
+            <span class="badge badge-warn" title="与当前源池的差异计数，不会自动删除">池内未包含 {{ lastSyncMap[sub.id]!.removedCandidates }}</span>
             <span class="badge" :class="lastSyncMap[sub.id]!.invalidCount > 0 ? 'badge-danger' : ''">
               无效 {{ lastSyncMap[sub.id]!.invalidCount }}
             </span>

@@ -20,6 +20,8 @@ import { useAuthStore } from '../stores/auth'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
 import {
+  aggregateSearchResults,
+  formatProbeJobProgress,
   formatRelativeTime,
   getProbeStatusMeta,
   matchesProbeFilter,
@@ -46,7 +48,11 @@ const manageScope = ref<SourceScope>(
 )
 
 // ---------- SSE Streaming Search ----------
+const SEARCH_BATCH_SIZE = 30
+const SEARCH_BUDGET_MS = 8000
+
 const query = ref('')
+const activeSearchQuery = ref('')
 const searching = ref(false)
 const searchError = ref('')
 const searchStatus = ref<SearchStatusEvent | null>(null)
@@ -55,10 +61,100 @@ const searchResults = ref<SearchResultItem[]>([])
 const searchLogs = ref<string[]>([])
 const failedSourceDetails = ref<string[]>([])
 const showRawLogs = ref(false)
+const aggregateByTitleAuthor = ref(true)
+const expandedGroupKeys = ref<Set<string>>(new Set())
 const addingKey = ref<string | null>(null)
 const addedKeys = ref<Set<string>>(new Set())
 const searchFeedback = ref('')
 let searchAbort: AbortController | null = null
+let seenSearchKeys = new Set<string>()
+let seenSearchFailures = new Set<string>()
+
+const aggregatedResults = computed(() => aggregateSearchResults(searchResults.value))
+
+const remainingSourcesCount = computed<number | null>(() => {
+  const done = searchDone.value
+  if (!done) return null
+  if (typeof done.remainingSources === 'number' && Number.isFinite(done.remainingSources)) {
+    return Math.max(0, Math.trunc(done.remainingSources))
+  }
+  if (
+    typeof done.poolTotal === 'number' &&
+    typeof done.nextOffset === 'number' &&
+    Number.isFinite(done.poolTotal) &&
+    Number.isFinite(done.nextOffset)
+  ) {
+    return Math.max(0, Math.trunc(done.poolTotal - done.nextOffset))
+  }
+  return null
+})
+
+const nextSearchOffset = computed<number | null>(() => {
+  const done = searchDone.value
+  if (!done) return null
+  if (typeof done.nextOffset === 'number' && Number.isFinite(done.nextOffset) && done.nextOffset >= 0) {
+    return Math.trunc(done.nextOffset)
+  }
+  if (
+    done.hasMore === true &&
+    typeof done.offset === 'number' &&
+    typeof done.totalSources === 'number' &&
+    Number.isFinite(done.offset) &&
+    Number.isFinite(done.totalSources)
+  ) {
+    return Math.max(0, Math.trunc(done.offset + done.totalSources))
+  }
+  return null
+})
+
+const canContinueSearch = computed(() => {
+  const done = searchDone.value
+  if (searching.value || !done || !activeSearchQuery.value) return false
+  if (done.hasMore === false) return false
+  if (nextSearchOffset.value === null) return false
+  return Boolean(
+    done.hasMore === true ||
+      (remainingSourcesCount.value !== null && remainingSourcesCount.value > 0) ||
+      done.nextOffset != null,
+  )
+})
+
+const continueSearchLabel = computed(() => {
+  if (remainingSourcesCount.value !== null) {
+    return `继续搜下一批（+${SEARCH_BATCH_SIZE} 条，剩余 ${remainingSourcesCount.value} 条）`
+  }
+  return `继续搜下一批（+${SEARCH_BATCH_SIZE} 条）`
+})
+
+const searchSummaryText = computed(() => {
+  const done = searchDone.value
+  if (!done) return ''
+  const parts: string[] = []
+  if (typeof done.elapsedMs === 'number' && Number.isFinite(done.elapsedMs)) {
+    parts.push(`用时 ${(Math.max(0, done.elapsedMs) / 1000).toFixed(1)}s`)
+  }
+  if (typeof done.totalSources === 'number' && Number.isFinite(done.totalSources)) {
+    const poolPart =
+      typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)
+        ? `（源池共 ${done.poolTotal}）`
+        : ''
+    parts.push(`本轮 ${done.totalSources} 源${poolPart}`)
+  } else if (typeof done.poolTotal === 'number' && Number.isFinite(done.poolTotal)) {
+    parts.push(`源池共 ${done.poolTotal} 源`)
+  }
+  parts.push(`命中 ${searchResults.value.length} 条`)
+  return parts.join(' · ')
+})
+
+function toggleGroupExpanded(groupKey: string) {
+  const next = new Set(expandedGroupKeys.value)
+  if (next.has(groupKey)) {
+    next.delete(groupKey)
+  } else {
+    next.add(groupKey)
+  }
+  expandedGroupKeys.value = next
+}
 
 const failedSourcesCount = computed(() => {
   if (searchDone.value && typeof searchDone.value.failedSources === 'number') {
@@ -87,23 +183,25 @@ const failedSummaryMessage = computed(() => {
     : `${counts.join(' · ')}。请点击「事件日志」查看失败原因（如 SSRF 拦截、超时或规则异常）。`
 })
 
-async function startSearch() {
-  const q = query.value.trim()
-  if (!q) return
+async function executeSearch(q: string, offset: number, append: boolean) {
   stopSearch()
-  searchResults.value = []
-  searchLogs.value = []
-  failedSourceDetails.value = []
+  if (!append) {
+    activeSearchQuery.value = q
+    searchResults.value = []
+    searchLogs.value = []
+    failedSourceDetails.value = []
+    searchDone.value = null
+    expandedGroupKeys.value = new Set()
+    seenSearchKeys = new Set()
+    seenSearchFailures = new Set()
+  }
   searchStatus.value = null
-  searchDone.value = null
   searchError.value = ''
   searchFeedback.value = ''
   searching.value = true
 
   const controller = new AbortController()
   searchAbort = controller
-  const seen = new Set<string>()
-  const seenFailures = new Set<string>()
 
   try {
     await api.streamSearch(
@@ -116,15 +214,15 @@ async function startSearch() {
           searchStatus.value = status
           if (status.error) {
             const label = status.sourceName ? `${status.sourceName}: ${status.error}` : status.error
-            if (!seenFailures.has(label)) {
-              seenFailures.add(label)
+            if (!seenSearchFailures.has(label)) {
+              seenSearchFailures.add(label)
               failedSourceDetails.value.push(label)
             }
           }
         },
         onResult: (item) => {
-          if (seen.has(item.key)) return
-          seen.add(item.key)
+          if (seenSearchKeys.has(item.key)) return
+          seenSearchKeys.add(item.key)
           searchResults.value.push(item)
         },
         onDone: (summary) => {
@@ -134,7 +232,12 @@ async function startSearch() {
           searchError.value = msg
         },
       },
-      controller.signal,
+      {
+        offset,
+        limit: SEARCH_BATCH_SIZE,
+        budgetMs: SEARCH_BUDGET_MS,
+        signal: controller.signal,
+      },
     )
   } catch (e) {
     if (!(e instanceof DOMException && e.name === 'AbortError')) {
@@ -146,6 +249,17 @@ async function startSearch() {
     }
     searching.value = false
   }
+}
+
+async function startSearch() {
+  const q = query.value.trim()
+  if (!q) return
+  await executeSearch(q, 0, false)
+}
+
+async function continueSearch() {
+  if (!canContinueSearch.value || nextSearchOffset.value === null) return
+  await executeSearch(activeSearchQuery.value, nextSearchOffset.value, true)
 }
 
 function stopSearch() {
@@ -229,6 +343,26 @@ const currentProbeResult = computed(
   () => sourcesStore.lastProbeResultByScope[manageScope.value] ?? null,
 )
 
+const currentFullProbeStatus = computed(
+  () => sourcesStore.fullProbeStatusByScope[manageScope.value] ?? null,
+)
+
+const currentFullProbeRunning = computed(
+  () => Boolean(currentFullProbeStatus.value?.running),
+)
+
+const currentFullProbeProgress = computed(() =>
+  formatProbeJobProgress(currentFullProbeStatus.value),
+)
+
+const isAnyProbeBusy = computed(
+  () =>
+    sourcesStore.probing ||
+    sourcesStore.probingSourceId !== null ||
+    sourcesStore.startingFullProbe ||
+    currentFullProbeRunning.value,
+)
+
 const filteredSources = computed(() => {
   const q = sourceFilter.value.trim().toLowerCase()
   return displayedSources.value.filter((s) => {
@@ -280,6 +414,23 @@ async function runBatchProbe() {
     autoDisable: probeAutoDisable.value,
     failureThreshold: normalizeProbeThreshold(),
   })
+}
+
+async function runFullPoolProbe() {
+  if (!canEditCurrentScope.value) return
+  actionNotice.value = ''
+  await sourcesStore.startFullProbe({
+    scope: manageScope.value,
+    keyword: normalizeProbeKeyword(),
+    autoDisable: probeAutoDisable.value,
+    failureThreshold: normalizeProbeThreshold(),
+  })
+}
+
+async function stopFullPoolProbe() {
+  if (!canEditCurrentScope.value) return
+  actionNotice.value = ''
+  await sourcesStore.cancelFullProbe(manageScope.value)
 }
 
 async function runSingleProbe(source: BookSourceDto) {
@@ -499,15 +650,26 @@ watch(
   () => [activeTab.value, manageScope.value] as const,
   ([tab, scope], prev) => {
     void router.replace({ query: { tab, scope } })
+    const prevTab = prev?.[0]
+    const prevScope = prev?.[1]
     if (tab === 'manage') {
-      const prevTab = prev?.[0]
-      const prevScope = prev?.[1]
       if (prevTab !== 'manage') {
         void sourcesStore.loadAutomationStatus()
         void sourcesStore.loadProbeSummary(scope)
+        if (scope === 'PRIVATE' || auth.isAdmin) {
+          void sourcesStore.loadFullProbeStatus(scope)
+        }
       } else if (prevScope !== scope) {
+        if (prevScope) {
+          sourcesStore.stopFullProbePolling(prevScope)
+        }
         void sourcesStore.loadProbeSummary(scope)
+        if (scope === 'PRIVATE' || auth.isAdmin) {
+          void sourcesStore.loadFullProbeStatus(scope)
+        }
       }
+    } else if (prevTab === 'manage') {
+      sourcesStore.stopFullProbePolling()
     }
   },
 )
@@ -516,16 +678,21 @@ onMounted(() => {
   window.addEventListener('keydown', handleEscape)
   void sourcesStore.load(true)
   if (activeTab.value === 'manage') {
-    void Promise.all([
+    const tasks: Promise<unknown>[] = [
       sourcesStore.loadProbeSummary(manageScope.value),
       sourcesStore.loadAutomationStatus(),
-    ])
+    ]
+    if (canEditCurrentScope.value) {
+      tasks.push(sourcesStore.loadFullProbeStatus(manageScope.value))
+    }
+    void Promise.all(tasks)
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleEscape)
   stopSearch()
+  sourcesStore.stopFullProbePolling()
 })
 </script>
 
@@ -585,32 +752,46 @@ onBeforeUnmount(() => {
         </form>
 
         <div class="row" style="justify-content: space-between; font-size: 0.84rem">
-          <span class="muted">
-            <template v-if="searching">
-              <span class="pulse-dot" /> 正在并发查询书源...
-              <template v-if="searchStatus?.activeSources !== undefined">
-                （可用源 {{ searchStatus.activeSources }}）
+          <div class="row" style="gap: 8px">
+            <span class="muted">
+              <template v-if="searching">
+                <span class="pulse-dot" /> 正在并发查询本批书源（Top {{ SEARCH_BATCH_SIZE }}）...
+                <template v-if="searchStatus?.activeSources !== undefined">
+                  （本批可用源 {{ searchStatus.activeSources }}）
+                </template>
               </template>
-            </template>
-            <template v-else-if="searchDone">
-              搜索完成：共 {{ searchDone.resultCount ?? searchResults.length }} 条结果
-              <template v-if="searchDone.elapsedMs !== undefined"> · {{ searchDone.elapsedMs }} ms</template>
-            </template>
-            <template v-else-if="searchStatus?.message">
-              {{ searchStatus.message }}
-            </template>
-            <template v-else>
-              使用 Authorization Bearer 请求头连接 /api/search/stream，令牌不会暴露在 URL 中。
-            </template>
-          </span>
-          <button
-            v-if="searchLogs.length > 0"
-            type="button"
-            class="btn-ghost btn-xs"
-            @click="showRawLogs = !showRawLogs"
-          >
-            {{ showRawLogs ? '隐藏事件日志' : `事件日志 (${searchLogs.length})` }}
-          </button>
+              <template v-else-if="searchDone">
+                {{ searchSummaryText }}
+                <template v-if="aggregateByTitleAuthor && aggregatedResults.length > 0 && aggregatedResults.length !== searchResults.length">
+                  （聚合为 {{ aggregatedResults.length }} 本）
+                </template>
+              </template>
+              <template v-else-if="searchStatus?.message">
+                {{ searchStatus.message }}
+              </template>
+              <template v-else>
+                默认快速检索前 {{ SEARCH_BATCH_SIZE }} 个高健康度书源（预算 {{ SEARCH_BUDGET_MS / 1000 }}s），可按需继续搜下一批。
+              </template>
+            </span>
+            <span v-if="!searching && searchDone?.cached === true" class="badge badge-ok">缓存秒回</span>
+            <span v-if="!searching && searchDone?.timedOutBudget" class="badge badge-warn">
+              已达本轮时间预算，可继续搜下一批
+            </span>
+          </div>
+          <div class="row" style="gap: 10px">
+            <label class="check-label search-agg-toggle">
+              <input v-model="aggregateByTitleAuthor" type="checkbox" />
+              <span>按书名+作者聚合</span>
+            </label>
+            <button
+              v-if="searchLogs.length > 0"
+              type="button"
+              class="btn-ghost btn-xs"
+              @click="showRawLogs = !showRawLogs"
+            >
+              {{ showRawLogs ? '隐藏事件日志' : `事件日志 (${searchLogs.length})` }}
+            </button>
+          </div>
         </div>
 
         <StatusBanner v-if="searchError" kind="error" :message="searchError" dismissible @dismiss="searchError = ''" />
@@ -627,7 +808,110 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="searchResults.length > 0" class="stack">
+      <div v-if="searchResults.length > 0 && aggregateByTitleAuthor" class="stack">
+        <article v-for="group in aggregatedResults" :key="group.key" class="card search-result-card">
+          <div class="search-result-cover">
+            <BookCoverCard
+              :name="group.name"
+              :author="group.author"
+              type="ONLINE"
+              :cover-url="group.coverUrl"
+              compact
+            />
+          </div>
+          <div class="search-result-body">
+            <div class="row" style="gap: 8px">
+              <strong style="font-size: 1rem">{{ group.name }}</strong>
+              <span
+                class="badge"
+                :class="group.sourceCount > 1 ? 'badge-public' : 'badge-muted'"
+              >
+                {{ group.sourceCount }} 个源可用
+              </span>
+              <span
+                v-if="group.primary.sourceScope"
+                class="badge"
+                :class="group.primary.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'"
+              >
+                {{ group.primary.sourceScope }}
+              </span>
+              <span class="badge">{{ group.primary.sourceName }}</span>
+              <span v-if="group.primary.latencyMs !== null && group.primary.latencyMs !== undefined" class="muted" style="font-size: 0.78rem">
+                {{ group.primary.latencyMs }} ms
+              </span>
+              <span
+                v-if="group.primary.healthScore !== null && group.primary.healthScore !== undefined"
+                class="muted"
+                style="font-size: 0.78rem"
+                :style="{ color: healthColor(group.primary.healthScore) }"
+              >
+                健康 {{ group.primary.healthScore.toFixed(0) }}
+              </span>
+            </div>
+            <div class="muted" style="font-size: 0.85rem">
+              作者：{{ group.author || '未知' }}
+              <template v-if="group.latestChapter"> · 最新：{{ group.latestChapter }}</template>
+            </div>
+            <p v-if="group.intro" class="search-intro">{{ group.intro }}</p>
+
+            <div v-if="group.alternates.length > 0 && expandedGroupKeys.has(group.key)" class="search-alt-sources">
+              <div
+                v-for="alt in group.alternates"
+                :key="alt.key"
+                class="search-alt-pill"
+                :title="alt.latestChapter ? `最新：${alt.latestChapter}` : undefined"
+              >
+                <span
+                  v-if="alt.sourceScope"
+                  class="badge"
+                  :class="alt.sourceScope === 'PUBLIC' ? 'badge-public' : 'badge-private'"
+                >
+                  {{ alt.sourceScope }}
+                </span>
+                <span class="search-alt-name">{{ alt.sourceName }}</span>
+                <span v-if="alt.latencyMs !== null && alt.latencyMs !== undefined" class="muted">
+                  {{ alt.latencyMs }}ms
+                </span>
+                <span
+                  v-if="alt.healthScore !== null && alt.healthScore !== undefined"
+                  :style="{ color: healthColor(alt.healthScore) }"
+                >
+                  健康 {{ alt.healthScore.toFixed(0) }}
+                </span>
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  :disabled="addingKey === alt.key || addedKeys.has(alt.key)"
+                  @click="addResultToBookshelf(alt)"
+                >
+                  {{ addedKeys.has(alt.key) ? '已在书架' : addingKey === alt.key ? '添加中...' : '选此源' }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="search-result-actions">
+            <button
+              v-if="group.alternates.length > 0"
+              type="button"
+              class="btn-ghost btn-sm"
+              :aria-expanded="expandedGroupKeys.has(group.key)"
+              @click="toggleGroupExpanded(group.key)"
+            >
+              {{ expandedGroupKeys.has(group.key) ? '收起备选源' : `备选源 (${group.alternates.length})` }}
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              :disabled="addingKey === group.primary.key || addedKeys.has(group.primary.key)"
+              @click="addResultToBookshelf(group.primary)"
+            >
+              {{ addedKeys.has(group.primary.key) ? '已在书架' : addingKey === group.primary.key ? '添加中...' : '加入书架' }}
+            </button>
+          </div>
+        </article>
+      </div>
+
+      <div v-else-if="searchResults.length > 0" class="stack">
         <article v-for="item in searchResults" :key="item.key" class="card search-result-card">
           <div class="search-result-cover">
             <BookCoverCard
@@ -676,9 +960,20 @@ onBeforeUnmount(() => {
         </article>
       </div>
 
-      <div v-else-if="!searching && searchDone" class="card empty-state">
+      <div v-if="canContinueSearch" class="search-continue-bar">
+        <button type="button" class="btn-ghost" @click="continueSearch">
+          {{ continueSearchLabel }}
+        </button>
+      </div>
+
+      <div v-if="!searching && searchDone && searchResults.length === 0" class="card empty-state">
         <p class="muted" style="margin: 0">
-          本次搜索未返回结果。请确认已在「书源管理」中导入并启用合法的 Legado 3.0 书源，或调整搜索关键词重试。
+          <template v-if="canContinueSearch">
+            本批暂未命中结果，可点击上方「{{ continueSearchLabel }}」继续检索后续书源。
+          </template>
+          <template v-else>
+            本次搜索未返回结果。请确认已在「书源管理」中导入并启用合法的 Legado 3.0 书源，或调整搜索关键词重试。
+          </template>
         </p>
       </div>
     </template>
@@ -744,14 +1039,24 @@ onBeforeUnmount(() => {
               · 未测 {{ currentProbeSummary.neverChecked }}
             </span>
           </div>
-          <button
-            type="button"
-            class="btn-sm"
-            :disabled="sourcesStore.probing || sourcesStore.probingSourceId !== null || displayedSources.length === 0"
-            @click="runBatchProbe"
-          >
-            {{ sourcesStore.probing ? '测活中...' : '一键测活' }}
-          </button>
+          <div class="row" style="gap: 8px">
+            <button
+              type="button"
+              class="btn-sm"
+              :disabled="isAnyProbeBusy || displayedSources.length === 0"
+              @click="runBatchProbe"
+            >
+              {{ sourcesStore.probing ? '测活中...' : '一键测活' }}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="isAnyProbeBusy || displayedSources.length === 0"
+              @click="runFullPoolProbe"
+            >
+              {{ currentFullProbeRunning ? '体检中...' : sourcesStore.startingFullProbe ? '启动中...' : '全池体检' }}
+            </button>
+          </div>
         </div>
 
         <div class="row probe-controls-row">
@@ -800,6 +1105,66 @@ onBeforeUnmount(() => {
           <template v-if="sourcesStore.automationStatus.lastProbeAt">
             （最近 {{ formatRelativeTime(sourcesStore.automationStatus.lastProbeAt) }}）
           </template>
+        </div>
+
+        <div v-if="currentFullProbeStatus" class="full-probe-progress-box stack">
+          <div class="row" style="justify-content: space-between; gap: 8px">
+            <div class="row" style="gap: 8px; font-size: 0.84rem">
+              <span v-if="currentFullProbeStatus.running" class="pulse-dot" />
+              <strong>
+                {{
+                  currentFullProbeStatus.running
+                    ? currentFullProbeStatus.cancelled
+                      ? '全池体检停止中'
+                      : '全池体检进行中'
+                    : currentFullProbeStatus.cancelled
+                      ? '全池体检已停止'
+                      : currentFullProbeStatus.errorMessage
+                        ? '全池体检异常'
+                        : '全池体检已完成'
+                }}
+              </strong>
+              <span class="muted">
+                {{ currentFullProbeStatus.processed }} / {{ currentFullProbeStatus.total }}（{{ currentFullProbeProgress.pct }}%）
+              </span>
+            </div>
+            <button
+              v-if="currentFullProbeStatus.running"
+              type="button"
+              class="btn-danger btn-xs"
+              :disabled="sourcesStore.cancellingFullProbe || currentFullProbeStatus.cancelled"
+              @click="stopFullPoolProbe"
+            >
+              {{ sourcesStore.cancellingFullProbe || currentFullProbeStatus.cancelled ? '停止中...' : '停止体检' }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn-ghost btn-xs"
+              aria-label="关闭体检进度"
+              @click="sourcesStore.clearFullProbeStatus(manageScope)"
+            >
+              收起
+            </button>
+          </div>
+
+          <div
+            class="progress-bar progress-bar-lg"
+            role="progressbar"
+            :aria-valuenow="currentFullProbeProgress.pct"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-label="全池体检进度"
+          >
+            <div
+              class="progress-fill"
+              :style="{ width: `${currentFullProbeProgress.pct}%` }"
+            />
+          </div>
+
+          <div class="probe-meta-line muted">
+            {{ currentFullProbeProgress.summaryText }}
+          </div>
         </div>
 
         <StatusBanner
@@ -943,7 +1308,7 @@ onBeforeUnmount(() => {
               v-if="canEditCurrentScope"
               type="button"
               class="btn-ghost btn-xs"
-              :disabled="sourcesStore.probing || sourcesStore.probingSourceId !== null"
+              :disabled="isAnyProbeBusy"
               @click="runSingleProbe(src)"
             >
               {{ sourcesStore.probingSourceId === src.id ? '测活中...' : '测活' }}

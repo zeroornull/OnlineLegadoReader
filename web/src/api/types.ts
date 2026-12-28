@@ -236,6 +236,20 @@ export interface SearchDoneEvent {
   succeededSources?: number
   failedSources?: number
   skippedSources?: number
+  poolTotal?: number
+  offset?: number
+  remainingSources?: number
+  hasMore?: boolean
+  nextOffset?: number | null
+  timedOutBudget?: boolean
+  cached?: boolean
+}
+
+export interface StreamSearchOptions {
+  signal?: AbortSignal
+  offset?: number
+  limit?: number
+  budgetMs?: number
 }
 
 export interface ApiErrorInit {
@@ -603,6 +617,32 @@ export interface SourceAutomationStatusDto {
   autoProbeFailureThreshold: number
   lastProbeAt: number | null
   lastSyncTickAt: number | null
+}
+
+export interface FullPoolProbeRequest {
+  scope: SourceScope
+  keyword?: string
+  autoDisable?: boolean
+  failureThreshold?: number
+  chunkSize?: number
+}
+
+export interface FullPoolProbeStatusDto {
+  scopeKey: string
+  jobId: string
+  running: boolean
+  cancelled: boolean
+  total: number
+  processed: number
+  ok: number
+  empty: number
+  timeout: number
+  ssrfBlocked: number
+  error: number
+  autoDisabledCount: number
+  startedAt?: number | null
+  finishedAt?: number | null
+  errorMessage?: string | null
 }
 
 // ---------- Phase 5: Silent Fallback & Offline Archive ----------
