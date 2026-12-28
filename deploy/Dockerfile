@@ -1,5 +1,5 @@
 # Stage 1: Build Vue 3 SPA
-FROM node:24-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build Kotlin/Ktor fat jar on JDK 25 LTS
-FROM eclipse-temurin:25-jdk AS server-builder
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk AS server-builder
 WORKDIR /src/server
 COPY server/gradlew server/gradlew.bat server/settings.gradle.kts server/build.gradle.kts server/gradle.properties ./
 COPY server/gradle ./gradle
