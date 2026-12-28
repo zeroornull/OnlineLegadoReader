@@ -185,6 +185,82 @@ class AuthService(
         return AuthResponse(token = signToken(profile, tokenVersion), user = profile)
     }
 
+    suspend fun changePassword(userId: Long, currentPassword: String, newPassword: String): AuthResponse {
+        if (currentPassword.isBlank() || currentPassword.length > 128 || newPassword.isBlank() || newPassword.length !in 8..128) {
+            throw AuthException(400, "Password length must be between 8 and 128 characters")
+        }
+        if (newPassword == currentPassword) {
+            throw AuthException(400, "New password must be different from current password")
+        }
+
+        val row = withContext(Dispatchers.IO) {
+            transaction(db) {
+                UsersTable.selectAll()
+                    .where { UsersTable.id eq userId }
+                    .firstOrNull()
+            }
+        } ?: throw AuthException(401, "User not found")
+
+        if (row[UsersTable.disabled]) {
+            throw AuthException(403, "Account is disabled")
+        }
+
+        val currentHash = row[UsersTable.passwordHash]
+        val verified = withContext(Dispatchers.Default) {
+            BCrypt.verifyer()
+                .verify(currentPassword.toCharArray(), currentHash)
+                .verified
+        }
+        if (!verified) {
+            throw AuthException(400, "Current password is incorrect")
+        }
+
+        val newHash = withContext(Dispatchers.Default) {
+            BCrypt.withDefaults().hashToString(12, newPassword.toCharArray())
+        }
+
+        val (profile, newTokenVersion) = withContext(Dispatchers.IO) {
+            transaction(db) {
+                val conn = connection.connection as Connection
+                val affected = conn.prepareStatement(
+                    """
+                    UPDATE users
+                    SET password_hash = ?, token_version = token_version + 1
+                    WHERE id = ? AND password_hash = ? AND disabled = ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, newHash)
+                    ps.setLong(2, userId)
+                    ps.setString(3, currentHash)
+                    ps.setBoolean(4, false)
+                    ps.executeUpdate()
+                }
+                if (affected != 1) {
+                    val latest = UsersTable.selectAll()
+                        .where { UsersTable.id eq userId }
+                        .firstOrNull() ?: throw AuthException(401, "User not found")
+                    if (latest[UsersTable.disabled]) {
+                        throw AuthException(403, "Account is disabled")
+                    }
+                    throw AuthException(409, "Password was already updated; please retry")
+                }
+                val updatedRow = UsersTable.selectAll()
+                    .where { UsersTable.id eq userId }
+                    .firstOrNull() ?: throw AuthException(401, "User not found")
+                val userProfile = UserProfile(
+                    id = updatedRow[UsersTable.id],
+                    username = updatedRow[UsersTable.username],
+                    role = updatedRow[UsersTable.role],
+                    quotaBytes = updatedRow[UsersTable.quotaBytes],
+                )
+                userProfile to updatedRow[UsersTable.tokenVersion]
+            }
+        }
+
+        invalidateUserAuthCache(userId)
+        return AuthResponse(token = signToken(profile, newTokenVersion), user = profile)
+    }
+
     /**
      * Revokes all active session JWTs for [userId] by incrementing `token_version`.
      * Personal API keys are intentionally independent of `token_version`; use
