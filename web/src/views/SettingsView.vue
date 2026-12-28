@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import ApiKeysPanel from '../components/ApiKeysPanel.vue'
+import ChangePasswordPanel from '../components/ChangePasswordPanel.vue'
 import ReadingStatsPanel from '../components/ReadingStatsPanel.vue'
 import StatusBanner from '../components/StatusBanner.vue'
 import { chapterCache, type CacheStats } from '../services/chapterCache'
@@ -68,6 +69,9 @@ onMounted(() => {
       title="个人 API Keys"
       subtitle="用于外部工具或脚本安全访问你的书架与书源，明文密钥仅在创建瞬间展示一次"
     />
+
+    <!-- Account password change -->
+    <ChangePasswordPanel />
 
     <!-- Local data maintenance -->
     <div class="card stack">

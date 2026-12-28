@@ -1204,3 +1204,33 @@ export function formatProbeJobProgress(
     summaryText: `体检完成（${processed}/${total}，${pct}%） · ${counts}`,
   }
 }
+
+export const PASSWORD_MIN_LENGTH = 8
+export const PASSWORD_MAX_LENGTH = 128
+
+/**
+ * Validates inputs for changing the signed-in user's password.
+ * Returns a crisp Chinese error message, or null when valid.
+ */
+export function validateChangePassword(
+  currentPassword: string,
+  newPassword: string,
+  confirmPassword: string,
+): string | null {
+  if (!currentPassword) {
+    return '请输入当前密码'
+  }
+  if (newPassword.length < PASSWORD_MIN_LENGTH) {
+    return `新密码长度至少为 ${PASSWORD_MIN_LENGTH} 位`
+  }
+  if (newPassword.length > PASSWORD_MAX_LENGTH) {
+    return `新密码长度不能超过 ${PASSWORD_MAX_LENGTH} 位`
+  }
+  if (newPassword === currentPassword) {
+    return '新密码不能与当前密码相同'
+  }
+  if (confirmPassword !== newPassword) {
+    return '两次输入的新密码不一致'
+  }
+  return null
+}

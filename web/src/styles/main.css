@@ -312,6 +312,24 @@ a {
 
 .input-with-action input {
   flex: 1;
+  min-width: 0;
+}
+
+.input-with-action button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.password-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 640px) {
+  .password-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .ellipsis {
