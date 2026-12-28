@@ -569,6 +569,16 @@ fun Route.registerApiRoutes(services: AppServices) {
                     ),
                 )
             }
+
+            post("/password") {
+                val principal = call.requireAuth()
+                if (principal.isApiKey) {
+                    throw AuthException(403, "API keys cannot change account password")
+                }
+                val bodyText = call.receiveTextBounded(AUTH_PASSWORD_MAX_BODY_BYTES)
+                val req = apiJson.decodeFromString<ChangePasswordRequest>(bodyText)
+                call.respond(authService.changePassword(principal.userId, req.currentPassword, req.newPassword))
+            }
         }
 
         route("/admin") {
@@ -2618,6 +2628,7 @@ internal suspend fun <T> withSourceRateLimit(source: BookSource, block: suspend 
     }
 }
 
+private const val AUTH_PASSWORD_MAX_BODY_BYTES: Long = 4L * 1024L
 private const val UPLOAD_FORM_FIELD_LIMIT_BYTES: Long = 16L * 1024L
 
 internal suspend fun <T> dbQuery(

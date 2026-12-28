@@ -30,6 +30,12 @@ data class LoginRequest(
 )
 
 @Serializable
+data class ChangePasswordRequest(
+    val currentPassword: String,
+    val newPassword: String,
+)
+
+@Serializable
 data class UserProfile(
     val id: Long,
     val username: String,
