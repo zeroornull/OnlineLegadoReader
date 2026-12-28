@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { api, type BookshelfItemDto } from '../api/client'
 import ArchiveBookModal from '../components/ArchiveBookModal.vue'
 import BookCoverCard from '../components/BookCoverCard.vue'
@@ -10,6 +10,9 @@ import { useBookshelfStore, type BookshelfFilter, type BookshelfSort } from '../
 import { formatPct, formatRelativeTime } from '../utils/format'
 
 const bookshelf = useBookshelfStore()
+const router = useRouter()
+const onlineSearchQuery = ref('')
+const onlineSearchInput = ref<HTMLInputElement | null>(null)
 const confirmBook = ref<BookshelfItemDto | null>(null)
 const archiveTarget = ref<BookshelfItemDto | null>(null)
 const cacheTarget = ref<BookshelfItemDto | null>(null)
@@ -18,6 +21,20 @@ const checkingUpdates = ref(false)
 const downloadingBookId = ref<number | null>(null)
 const actionError = ref('')
 const actionNotice = ref('')
+
+function submitOnlineSearch() {
+  const trimmed = onlineSearchQuery.value.trim()
+  if (!trimmed) {
+    onlineSearchInput.value?.focus()
+    return
+  }
+  void router.push({ path: '/sources', query: { q: trimmed } })
+}
+
+function focusOnlineSearch() {
+  onlineSearchInput.value?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  onlineSearchInput.value?.focus()
+}
 
 async function downloadBook(item: BookshelfItemDto) {
   if (downloadingBookId.value !== null) return
@@ -104,10 +121,60 @@ onMounted(() => {
           <button type="button" class="btn-ghost">导入 TXT / EPUB</button>
         </RouterLink>
         <RouterLink to="/sources">
-          <button type="button">搜索与书源</button>
+          <button type="button" class="btn-ghost">去找书</button>
         </RouterLink>
       </div>
     </div>
+
+    <form
+      class="card shelf-search-card"
+      role="search"
+      aria-label="全网搜书"
+      @submit.prevent="submitOnlineSearch"
+    >
+      <div class="shelf-search-input-wrap">
+        <svg
+          class="shelf-search-icon"
+          viewBox="0 0 24 24"
+          width="18"
+          height="18"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          ref="onlineSearchInput"
+          v-model="onlineSearchQuery"
+          type="search"
+          placeholder="输入书名或作者，直接找书…"
+          aria-label="全网搜书关键词"
+          class="shelf-search-input"
+        />
+      </div>
+      <button type="submit" class="shelf-search-btn">
+        <svg
+          viewBox="0 0 24 24"
+          width="16"
+          height="16"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+        </svg>
+        <span>搜书</span>
+      </button>
+    </form>
 
     <div class="card toolbar-card">
       <div class="pill-group" role="group" aria-label="书籍类型筛选">
@@ -123,12 +190,13 @@ onMounted(() => {
         </button>
       </div>
 
-      <div class="row" style="gap: 8px">
+      <div class="row shelf-toolbar-controls" style="gap: 8px">
         <input
           v-model="bookshelf.searchQuery"
           type="search"
-          placeholder="筛选书名或作者..."
-          style="min-width: 170px"
+          placeholder="筛选书架内已存书籍…"
+          aria-label="筛选书架内已存书籍"
+          class="shelf-filter-input"
         />
         <select
           :value="bookshelf.sortBy"
@@ -198,14 +266,35 @@ onMounted(() => {
 
     <!-- Empty state -->
     <div v-else-if="bookshelf.items.length === 0" class="card empty-state">
-      <h3 style="margin: 0 0 6px">书架暂时为空</h3>
+      <h3 style="margin: 0 0 6px">书架还是空的，去挑本书吧</h3>
       <p class="muted" style="margin: 0 0 16px; max-width: 440px">
-        本系统为纯阅读工具，不内置任何小说内容或书源。你可以上传本地 TXT / EPUB 立即阅读，或在「搜索与书源」中导入 Legado 3.0 书源。
+        在上方输入书名或作者即可直接搜书，也可以导入本地 TXT / EPUB 电子书立即开读。
       </p>
       <div class="row" style="justify-content: center">
-        <RouterLink to="/local-upload"><button type="button">上传本地电子书</button></RouterLink>
-        <RouterLink to="/sources"><button type="button" class="btn-ghost">导入书源</button></RouterLink>
+        <button type="button" @click="focusOnlineSearch">
+          <svg
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <span>搜书</span>
+        </button>
+        <RouterLink to="/local-upload">
+          <button type="button" class="btn-ghost">导入本地 TXT / EPUB</button>
+        </RouterLink>
       </div>
+      <p class="muted shelf-empty-hint">
+        小提示：如搜不到书籍，可先前往「找书 → 书源」添加或订阅可用书源。
+      </p>
     </div>
 
     <div v-else-if="bookshelf.filteredItems.length === 0" class="card empty-state">

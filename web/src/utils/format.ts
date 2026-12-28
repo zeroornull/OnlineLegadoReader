@@ -1234,3 +1234,33 @@ export function validateChangePassword(
   }
   return null
 }
+
+/**
+ * Normalizes a Vue Router search query parameter (`?q=...`) into a trimmed single string.
+ * Handles string, array (first non-blank string entry), and non-string values safely.
+ */
+export function normalizeRouteSearchQuery(raw: unknown): string {
+  if (typeof raw === 'string') {
+    return raw.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  }
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry === 'string') {
+        const cleaned = entry.replace(/[\u0000-\u001f\u007f]/g, '').trim()
+        if (cleaned) return cleaned
+      }
+    }
+  }
+  return ''
+}
+
+/**
+ * Maps raw API source scope codes (`PUBLIC` / `PRIVATE`) to reader-friendly Chinese labels.
+ */
+export function formatSourceScopeLabel(scope?: string | null): string {
+  if (typeof scope !== 'string') return ''
+  const normalized = scope.trim().toUpperCase()
+  if (normalized === 'PUBLIC') return '公共源'
+  if (normalized === 'PRIVATE') return '私有源'
+  return scope.trim()
+}

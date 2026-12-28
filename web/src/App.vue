@@ -60,7 +60,7 @@ onBeforeUnmount(() => {
 
         <nav class="nav desktop-nav" aria-label="主导航">
           <RouterLink to="/bookshelf">书架</RouterLink>
-          <RouterLink to="/sources">搜索与书源</RouterLink>
+          <RouterLink to="/sources">找书</RouterLink>
           <RouterLink to="/local-upload">本地导入</RouterLink>
           <RouterLink to="/settings">个人设置</RouterLink>
           <RouterLink v-if="auth.isAdmin" to="/admin">管理后台</RouterLink>
@@ -98,7 +98,7 @@ onBeforeUnmount(() => {
         <span>书架</span>
       </RouterLink>
       <RouterLink to="/sources" class="mobile-nav-item">
-        <span>发现/源</span>
+        <span>找书</span>
       </RouterLink>
       <RouterLink to="/local-upload" class="mobile-nav-item">
         <span>导入</span>
