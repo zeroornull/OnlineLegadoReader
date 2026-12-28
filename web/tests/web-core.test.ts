@@ -22,9 +22,14 @@ import {
   buildRecoveryProbeRequest,
   buildSwitchedReaderQuery,
   clampDebugPage,
+  clampExportChapters,
   cleanAuthorDisplay,
+  computeCacheRangePreview,
   countExactTitleMatches,
+  EXPORT_CHAPTER_PRESETS,
+  EXPORT_MAX_CHAPTERS,
   formatArchiveSummary,
+  formatCacheProgressText,
   formatCharCount,
   formatFallbackBadge,
   formatHitRate,
@@ -612,7 +617,7 @@ test('formatArchiveSummary formats chapter counts in stable order and guards inv
       skippedChapters: 5,
       failedChapters: 3,
     }),
-    '已归档 180 章 · 补章 12 · 跳过 5 · 失败 3',
+    '已导出 180 章 · 补章 12 · 跳过 5 · 失败 3',
   )
   assert.equal(
     formatArchiveSummary({
@@ -621,7 +626,7 @@ test('formatArchiveSummary formats chapter counts in stable order and guards inv
       skippedChapters: 0,
       failedChapters: 0,
     }),
-    '已归档 0 章 · 补章 0 · 跳过 0 · 失败 0',
+    '已导出 0 章 · 补章 0 · 跳过 0 · 失败 0',
   )
   assert.equal(
     formatArchiveSummary({
@@ -630,7 +635,7 @@ test('formatArchiveSummary formats chapter counts in stable order and guards inv
       skippedChapters: Number.NaN,
       failedChapters: Number.POSITIVE_INFINITY,
     }),
-    '已归档 42 章 · 补章 0 · 跳过 0 · 失败 0',
+    '已导出 42 章 · 补章 0 · 跳过 0 · 失败 0',
   )
 })
 
@@ -1353,4 +1358,169 @@ test('buildRecoveryProbeRequest and formatProbeJobProgress recoveryOnly mode pro
   )
   assert.equal(emptyFinished.pct, 0)
   assert.equal(emptyFinished.summaryText, '回血复测完成：检查 0 个自动停用源，恢复 0 个')
+})
+
+test('clampExportChapters enforces 1..5000 bounds and presets include 2000 and 5000', () => {
+  assert.equal(EXPORT_MAX_CHAPTERS, 5000)
+  assert.deepEqual(
+    EXPORT_CHAPTER_PRESETS.map((p) => p.value),
+    [50, 200, 500, 1000, 2000, 5000],
+  )
+  assert.equal(clampExportChapters(undefined), 200)
+  assert.equal(clampExportChapters(null), 200)
+  assert.equal(clampExportChapters(''), 200)
+  assert.equal(clampExportChapters('   '), 200)
+  assert.equal(clampExportChapters(true), 200)
+  assert.equal(clampExportChapters(Number.NaN), 200)
+  assert.equal(clampExportChapters(Number.POSITIVE_INFINITY), 200)
+  assert.equal(clampExportChapters('invalid'), 200)
+  assert.equal(clampExportChapters(0), 1)
+  assert.equal(clampExportChapters(-10), 1)
+  assert.equal(clampExportChapters(1), 1)
+  assert.equal(clampExportChapters(42.9), 42)
+  assert.equal(clampExportChapters('2000'), 2000)
+  assert.equal(clampExportChapters(5000), 5000)
+  assert.equal(clampExportChapters(99999), 5000)
+})
+
+test('computeCacheRangePreview handles AFTER presets, end-of-book clamping, unknown totals, and ALL_UNCACHED', () => {
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'AFTER', startIndex: 0, count: 50, totalCount: 1000 }),
+    {
+      startIndex: 0,
+      endIndex: 50,
+      plannedCount: 50,
+      label: '第 1 - 50 章（共 50 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'AFTER', startIndex: 10, count: 200, totalCount: 1000 }),
+    {
+      startIndex: 10,
+      endIndex: 210,
+      plannedCount: 200,
+      label: '第 11 - 210 章（共 200 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'AFTER', startIndex: 95, count: 50, totalCount: 100 }),
+    {
+      startIndex: 95,
+      endIndex: 100,
+      plannedCount: 5,
+      label: '第 96 - 100 章（共 5 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'AFTER', startIndex: 100, count: 50, totalCount: 100 }),
+    {
+      startIndex: 100,
+      endIndex: 100,
+      plannedCount: 0,
+      label: '已到最后一章，无可缓存范围',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'AFTER', startIndex: 5, count: 50, totalCount: 0 }),
+    {
+      startIndex: 5,
+      endIndex: 55,
+      plannedCount: 50,
+      label: '第 6 - 55 章（共 50 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'ALL_UNCACHED', startIndex: 0, totalCount: 500, cachedCount: 120 }),
+    {
+      startIndex: 0,
+      endIndex: 500,
+      plannedCount: 380,
+      label: '全部未缓存（约 380 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'ALL_UNCACHED', startIndex: 0, totalCount: 100, cachedCount: 150 }),
+    {
+      startIndex: 0,
+      endIndex: 100,
+      plannedCount: 0,
+      label: '全部未缓存（约 0 章）',
+    },
+  )
+  assert.deepEqual(
+    computeCacheRangePreview({ mode: 'ALL_UNCACHED', startIndex: 0, totalCount: 0, cachedCount: 0 }),
+    {
+      startIndex: 0,
+      endIndex: 0,
+      plannedCount: 0,
+      label: '全部未缓存',
+    },
+  )
+})
+
+test('formatCacheProgressText formats running, stopping, cancelled, error, and completed states safely', () => {
+  assert.equal(formatCacheProgressText(null), '暂无缓存任务')
+  assert.equal(formatCacheProgressText(undefined), '暂无缓存任务')
+
+  assert.equal(
+    formatCacheProgressText({
+      running: true,
+      cancelled: false,
+      total: 50,
+      processed: 18,
+      cached: 12,
+      skipped: 4,
+      failed: 2,
+    }),
+    '缓存中 18 / 50 · 新增 12 · 跳过 4 · 失败 2',
+  )
+  assert.equal(
+    formatCacheProgressText({
+      running: true,
+      cancelled: true,
+      total: 50,
+      processed: 20,
+      cached: 15,
+      skipped: 3,
+      failed: 2,
+    }),
+    '取消中 20 / 50 · 新增 15 · 跳过 3 · 失败 2',
+  )
+  assert.equal(
+    formatCacheProgressText({
+      running: false,
+      cancelled: true,
+      total: 50,
+      processed: 22,
+      cached: 18,
+      skipped: 2,
+      failed: 2,
+    }),
+    '已取消（22 / 50）· 新增 18 · 跳过 2 · 失败 2',
+  )
+  assert.equal(
+    formatCacheProgressText({
+      running: false,
+      cancelled: false,
+      total: 50,
+      processed: 10,
+      cached: 7,
+      skipped: 1,
+      failed: 2,
+      errorMessage: '  网络\u0000中断 \n ',
+    }),
+    '缓存异常（10 / 50）：网络中断 · 新增 7 · 跳过 1 · 失败 2',
+  )
+  assert.equal(
+    formatCacheProgressText({
+      running: false,
+      cancelled: false,
+      total: 50,
+      processed: 80,
+      cached: 45,
+      skipped: -3,
+      failed: Number.NaN,
+    }),
+    '缓存完成（50 / 50）· 新增 45 · 跳过 0 · 失败 0',
+  )
 })

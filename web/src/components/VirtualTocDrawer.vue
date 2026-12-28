@@ -20,11 +20,13 @@ const props = defineProps<{
   activeIndex: number
   activeHref?: string | null
   dark?: boolean
+  showCacheAction?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
   select: [item: TocDrawerItem]
+  openCache: []
 }>()
 
 const search = ref('')
@@ -146,15 +148,26 @@ onBeforeUnmount(() => {
           aria-label="目录"
         >
           <div class="toc-drawer-header">
-            <div>
-              <h3 class="toc-title">{{ title || '目录' }}</h3>
+            <div style="min-width: 0">
+              <h3 class="toc-title ellipsis">{{ title || '目录' }}</h3>
               <span class="muted" style="font-size: 0.78rem">
                 共 {{ items.length }} 章<template v-if="search.trim()"> · 匹配 {{ filteredItems.length }} 章</template>
               </span>
             </div>
-            <button type="button" class="btn-icon" aria-label="关闭目录" @click="emit('close')">
-              ×
-            </button>
+            <div class="row" style="gap: 6px; flex-wrap: nowrap; flex-shrink: 0">
+              <button
+                v-if="showCacheAction"
+                type="button"
+                class="btn-ghost btn-xs"
+                title="离线缓存章节"
+                @click="emit('openCache')"
+              >
+                缓存
+              </button>
+              <button type="button" class="btn-icon" aria-label="关闭目录" @click="emit('close')">
+                ×
+              </button>
+            </div>
           </div>
 
           <div class="toc-toolbar">

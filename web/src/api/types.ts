@@ -647,7 +647,7 @@ export interface FullPoolProbeStatusDto {
   errorMessage?: string | null
 }
 
-// ---------- Phase 5: Silent Fallback & Offline Archive ----------
+// ---------- Phase 5: Silent Fallback & Offline Export ----------
 
 export type ArchiveFormat = 'EPUB' | 'TXT'
 
@@ -663,4 +663,41 @@ export interface ArchiveBookResponse {
   failedChapters: number
   fallbackChapters: number
   format: ArchiveFormat
+}
+
+// ---------- Phase 7: In-Place Offline Book Cache (Pinned L2) ----------
+
+export type BookCacheMode = 'AFTER' | 'ALL_UNCACHED'
+
+export interface StartBookCachePayload {
+  startIndex: number
+  mode: BookCacheMode
+  count?: number
+}
+
+export interface BookCacheJobStatus {
+  jobKey: string
+  jobId: string
+  running: boolean
+  cancelled: boolean
+  total: number
+  processed: number
+  cached: number
+  skipped: number
+  failed: number
+  startedAt: number
+  finishedAt: number | null
+  errorMessage: string | null
+}
+
+export interface BookCacheStatusResponse {
+  bookId: number
+  cachedCount: number
+  pinnedCount: number
+  totalCount: number
+  job: BookCacheJobStatus | null
+}
+
+export interface ClearBookCacheResponse {
+  unpinnedCount: number
 }
