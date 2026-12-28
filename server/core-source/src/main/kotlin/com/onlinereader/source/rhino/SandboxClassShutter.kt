@@ -43,6 +43,7 @@ object SandboxClassShutter : ClassShutter {
         "javax.script.",
         "javax.naming.",
         "javax.net.",
+        "javax.crypto.",
         "sun.",
         "com.sun.",
         "jdk.",
@@ -84,6 +85,7 @@ object SandboxClassShutter : ClassShutter {
         "com.onlinereader.source.bridge.BridgeUrl",
         "com.onlinereader.source.bridge.BridgeElement",
         "com.onlinereader.source.bridge.BridgeBook",
+        "com.onlinereader.source.bridge.BridgeSymmetricCrypto",
     )
 
     override fun visibleToScripts(fullClassName: String): Boolean {

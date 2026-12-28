@@ -13,11 +13,18 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URI
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.time.Duration
+import java.util.Base64
 import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 import java.util.regex.Matcher
 import java.util.regex.Pattern
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Safe HTTP response wrapper exposed to Rhino scripts from `java.connect` / `java.get` / `java.post`.
@@ -169,6 +176,433 @@ class BridgeElement internal constructor(
 }
 
 /**
+ * Non-allowlisted constructor token preventing untrusted Rhino scripts from directly
+ * instantiating [BridgeSymmetricCrypto] wrappers.
+ */
+internal object BridgeCryptoToken
+
+/**
+ * Non-allowlisted symmetric crypto engine holding validated key/IV material off
+ * [BridgeSymmetricCrypto]'s JVM surface so no raw `Cipher`, `SecretKeySpec`, or key/IV
+ * getters are ever exposed to Rhino scripts.
+ */
+internal object BridgeSymmetricCryptoEngine {
+    private const val HEX_DIGITS = "0123456789abcdef"
+    private const val MAX_TRANSFORMATION_LENGTH = 64
+    private const val MAX_CHARSET_NAME_LENGTH = 64
+    private const val DEFAULT_DES_TRANSFORMATION = "DES/ECB/PKCS5Padding"
+
+    private data class AlgorithmSpec(
+        val canonicalName: String,
+        val blockSize: Int,
+        val validKeySizes: Set<Int>,
+        val ivSize: Int,
+    )
+
+    private data class TransformationSpec(
+        val algorithm: AlgorithmSpec,
+        val mode: String,
+        val jcaTransformation: String,
+        val zeroPadding: Boolean,
+    )
+
+    private class CryptoState(
+        val spec: TransformationSpec,
+        val keyBytes: ByteArray,
+        val ivBytes: ByteArray?,
+        val maxInputLength: Int,
+    )
+
+    private val ALLOWED_ALGORITHMS = mapOf(
+        "AES" to AlgorithmSpec(
+            canonicalName = "AES",
+            blockSize = 16,
+            validKeySizes = setOf(16, 24, 32),
+            ivSize = 16,
+        ),
+        "DES" to AlgorithmSpec(
+            canonicalName = "DES",
+            blockSize = 8,
+            validKeySizes = setOf(8),
+            ivSize = 8,
+        ),
+        "DESEDE" to AlgorithmSpec(
+            canonicalName = "DESede",
+            blockSize = 8,
+            validKeySizes = setOf(16, 24),
+            ivSize = 8,
+        ),
+    )
+
+    private val ALLOWED_MODES = setOf("ECB", "CBC")
+
+    private val ALLOWED_PADDINGS = mapOf(
+        "PKCS5PADDING" to ("PKCS5Padding" to false),
+        "PKCS7PADDING" to ("PKCS5Padding" to false),
+        "NOPADDING" to ("NoPadding" to false),
+        "ZEROPADDING" to ("NoPadding" to true),
+    )
+
+    private val lock = Any()
+    private val states = WeakHashMap<BridgeSymmetricCrypto, CryptoState>()
+
+    fun create(
+        transformation: String,
+        key: Any?,
+        iv: Any?,
+        maxInputLength: Int,
+        requireDesOnly: Boolean = false,
+    ): BridgeSymmetricCrypto {
+        val state = buildState(transformation, key, iv, maxInputLength, requireDesOnly)
+        val wrapper = BridgeSymmetricCrypto(BridgeCryptoToken)
+        synchronized(lock) {
+            states[wrapper] = state
+        }
+        return wrapper
+    }
+
+    fun desEncodeToBase64String(
+        data: String,
+        key: String,
+        transformation: String?,
+        iv: String?,
+        maxInputLength: Int,
+    ): String {
+        val effectiveTransform = transformation?.takeIf { it.isNotBlank() } ?: DEFAULT_DES_TRANSFORMATION
+        val state = buildState(effectiveTransform, key, iv, maxInputLength, requireDesOnly = true)
+        val inputBytes = requireStringBytes("desEncodeToBase64String", data, StandardCharsets.UTF_8, maxInputLength)
+        return Base64.getEncoder().encodeToString(doCipher(state, Cipher.ENCRYPT_MODE, inputBytes))
+    }
+
+    fun desDecodeToString(
+        data: String,
+        key: String,
+        transformation: String?,
+        iv: String?,
+        maxInputLength: Int,
+    ): String {
+        val effectiveTransform = transformation?.takeIf { it.isNotBlank() } ?: DEFAULT_DES_TRANSFORMATION
+        val state = buildState(effectiveTransform, key, iv, maxInputLength, requireDesOnly = true)
+        val cipherBytes = decodeBase64Bytes("desDecodeToString", data, maxInputLength)
+        return String(doCipher(state, Cipher.DECRYPT_MODE, cipherBytes), StandardCharsets.UTF_8)
+    }
+
+    fun encrypt(wrapper: BridgeSymmetricCrypto, data: Any?, charsetName: String?): ByteArray {
+        val state = stateOf(wrapper)
+        val plainBytes = toPlainBytes("encrypt", data, charsetName, state.maxInputLength)
+        return doCipher(state, Cipher.ENCRYPT_MODE, plainBytes)
+    }
+
+    fun encryptBase64(wrapper: BridgeSymmetricCrypto, data: Any?, charsetName: String?): String {
+        val state = stateOf(wrapper)
+        val plainBytes = toPlainBytes("encryptBase64", data, charsetName, state.maxInputLength)
+        return Base64.getEncoder().encodeToString(doCipher(state, Cipher.ENCRYPT_MODE, plainBytes))
+    }
+
+    fun encryptHex(wrapper: BridgeSymmetricCrypto, data: Any?, charsetName: String?): String {
+        val state = stateOf(wrapper)
+        val plainBytes = toPlainBytes("encryptHex", data, charsetName, state.maxInputLength)
+        return toHexLower(doCipher(state, Cipher.ENCRYPT_MODE, plainBytes))
+    }
+
+    fun decrypt(wrapper: BridgeSymmetricCrypto, data: Any?): ByteArray {
+        val state = stateOf(wrapper)
+        val cipherBytes = toCipherBytes("decrypt", data, state.maxInputLength, allowHex = true)
+        return doCipher(state, Cipher.DECRYPT_MODE, cipherBytes)
+    }
+
+    fun decryptStr(wrapper: BridgeSymmetricCrypto, data: Any?, charsetName: String?): String {
+        val state = stateOf(wrapper)
+        val cipherBytes = toCipherBytes("decryptStr", data, state.maxInputLength, allowHex = true)
+        val charset = resolveCharset(charsetName)
+        return String(doCipher(state, Cipher.DECRYPT_MODE, cipherBytes), charset)
+    }
+
+    fun decryptBase64(wrapper: BridgeSymmetricCrypto, data: Any?, charsetName: String?): String {
+        val state = stateOf(wrapper)
+        val str = data as? String
+            ?: throw IllegalArgumentException("decryptBase64 expects a Base64 String")
+        val cipherBytes = decodeBase64Bytes("decryptBase64", str, state.maxInputLength)
+        val charset = resolveCharset(charsetName)
+        return String(doCipher(state, Cipher.DECRYPT_MODE, cipherBytes), charset)
+    }
+
+    private fun stateOf(wrapper: BridgeSymmetricCrypto): CryptoState = synchronized(lock) {
+        states[wrapper] ?: throw IllegalStateException("SymmetricCrypto instance is not initialized")
+    }
+
+    private fun buildState(
+        transformation: String,
+        key: Any?,
+        iv: Any?,
+        maxInputLength: Int,
+        requireDesOnly: Boolean,
+    ): CryptoState {
+        val spec = parseTransformation(transformation)
+        if (requireDesOnly && spec.algorithm.canonicalName != "DES") {
+            throw IllegalArgumentException("DES transformation required, got: $transformation")
+        }
+        val rawKey = toRawBytes("key", key, maxInputLength)
+        require(rawKey.size in spec.algorithm.validKeySizes) {
+            "Invalid ${spec.algorithm.canonicalName} key length: ${rawKey.size} bytes (expected ${spec.algorithm.validKeySizes.sorted()})"
+        }
+        val keyBytes = if (spec.algorithm.canonicalName == "DESede" && rawKey.size == 16) {
+            // Expand 2-key 3DES (K1 || K2) to 24 bytes (K1 || K2 || K1) for SunJCE DESede.
+            ByteArray(24).also { expanded ->
+                System.arraycopy(rawKey, 0, expanded, 0, 16)
+                System.arraycopy(rawKey, 0, expanded, 16, 8)
+            }
+        } else {
+            rawKey
+        }
+
+        val ivBytes = if (spec.mode == "CBC") {
+            if (iv == null) {
+                throw IllegalArgumentException("IV is required for ${spec.algorithm.canonicalName}/${spec.mode}")
+            }
+            val parsedIv = toRawBytes("iv", iv, maxInputLength)
+            require(parsedIv.size == spec.algorithm.ivSize) {
+                "Invalid ${spec.algorithm.canonicalName} IV length: ${parsedIv.size} bytes (expected ${spec.algorithm.ivSize})"
+            }
+            parsedIv
+        } else {
+            if (iv != null) {
+                // Validate type and size cap even for ECB so oversized IV inputs cannot OOM.
+                toRawBytes("iv", iv, maxInputLength)
+            }
+            null
+        }
+        return CryptoState(
+            spec = spec,
+            keyBytes = keyBytes,
+            ivBytes = ivBytes,
+            maxInputLength = maxInputLength,
+        )
+    }
+
+    private fun parseTransformation(raw: String): TransformationSpec {
+        require(raw.length <= MAX_TRANSFORMATION_LENGTH) {
+            "Cipher transformation exceeds maximum length ($MAX_TRANSFORMATION_LENGTH)"
+        }
+        val trimmed = raw.trim()
+        require(trimmed.isNotEmpty()) { "Cipher transformation must not be empty" }
+        val parts = trimmed.split('/')
+        val (algRaw, modeRaw, paddingRaw) = when (parts.size) {
+            1 -> Triple(parts[0].trim(), "ECB", "PKCS5Padding")
+            3 -> Triple(parts[0].trim(), parts[1].trim(), parts[2].trim())
+            else -> throw IllegalArgumentException("Unsupported cipher transformation: $raw")
+        }
+        val algorithm = ALLOWED_ALGORITHMS[algRaw.uppercase()]
+            ?: throw IllegalArgumentException("Unsupported cipher algorithm: $raw")
+        val mode = modeRaw.uppercase()
+        if (mode !in ALLOWED_MODES) {
+            throw IllegalArgumentException("Unsupported cipher mode: $raw")
+        }
+        val (jcaPadding, zeroPadding) = ALLOWED_PADDINGS[paddingRaw.uppercase()]
+            ?: throw IllegalArgumentException("Unsupported cipher padding: $raw")
+        return TransformationSpec(
+            algorithm = algorithm,
+            mode = mode,
+            jcaTransformation = "${algorithm.canonicalName}/$mode/$jcaPadding",
+            zeroPadding = zeroPadding,
+        )
+    }
+
+    private fun doCipher(state: CryptoState, opMode: Int, input: ByteArray): ByteArray {
+        val blockSize = state.spec.algorithm.blockSize
+        val prepared = when {
+            state.spec.zeroPadding && opMode == Cipher.ENCRYPT_MODE -> {
+                if (input.isEmpty()) return ByteArray(0)
+                zeroPad(input, blockSize)
+            }
+            state.spec.zeroPadding && opMode == Cipher.DECRYPT_MODE -> {
+                if (input.isEmpty()) return ByteArray(0)
+                input
+            }
+            state.spec.jcaTransformation.endsWith("/NoPadding") -> {
+                require(input.size % blockSize == 0) {
+                    "Input length (${input.size}) must be a multiple of block size ($blockSize) for NoPadding"
+                }
+                input
+            }
+            else -> input
+        }
+        return try {
+            val cipher = Cipher.getInstance(state.spec.jcaTransformation)
+            val keySpec = SecretKeySpec(state.keyBytes, state.spec.algorithm.canonicalName)
+            if (state.ivBytes != null) {
+                cipher.init(opMode, keySpec, IvParameterSpec(state.ivBytes))
+            } else {
+                cipher.init(opMode, keySpec)
+            }
+            val output = cipher.doFinal(prepared)
+            if (state.spec.zeroPadding && opMode == Cipher.DECRYPT_MODE) zeroUnpad(output) else output
+        } catch (e: GeneralSecurityException) {
+            throw IllegalArgumentException("Symmetric crypto operation failed (${state.spec.algorithm.canonicalName}/${state.spec.mode})", e)
+        }
+    }
+
+    private fun zeroPad(bytes: ByteArray, blockSize: Int): ByteArray {
+        val rem = bytes.size % blockSize
+        if (rem == 0) return bytes
+        return bytes.copyOf(bytes.size + (blockSize - rem))
+    }
+
+    private fun zeroUnpad(bytes: ByteArray): ByteArray {
+        var end = bytes.size
+        while (end > 0 && bytes[end - 1].toInt() == 0) end--
+        return if (end == bytes.size) bytes else bytes.copyOf(end)
+    }
+
+    private fun toRawBytes(opName: String, value: Any?, maxInputLength: Int): ByteArray = when (value) {
+        is ByteArray -> {
+            require(value.size <= maxInputLength) {
+                "$opName input exceeds maximum length ($maxInputLength)"
+            }
+            value.copyOf()
+        }
+        is String -> {
+            require(value.length <= maxInputLength) {
+                "$opName input exceeds maximum length ($maxInputLength)"
+            }
+            value.toByteArray(StandardCharsets.UTF_8)
+        }
+        else -> throw IllegalArgumentException("$opName must be a String or ByteArray")
+    }
+
+    private fun toPlainBytes(opName: String, data: Any?, charsetName: String?, maxInputLength: Int): ByteArray = when (data) {
+        is ByteArray -> {
+            require(data.size <= maxInputLength) {
+                "$opName input exceeds maximum length ($maxInputLength)"
+            }
+            data
+        }
+        is String -> requireStringBytes(opName, data, resolveCharset(charsetName), maxInputLength)
+        else -> throw IllegalArgumentException("$opName expects a String or ByteArray")
+    }
+
+    private fun toCipherBytes(opName: String, data: Any?, maxInputLength: Int, allowHex: Boolean): ByteArray = when (data) {
+        is ByteArray -> {
+            require(data.size <= maxInputLength) {
+                "$opName input exceeds maximum length ($maxInputLength)"
+            }
+            data
+        }
+        is String -> {
+            require(data.length <= maxInputLength) {
+                "$opName input exceeds maximum length ($maxInputLength)"
+            }
+            val cleaned = data.trim().replace("\r", "").replace("\n", "")
+            when {
+                cleaned.isEmpty() -> ByteArray(0)
+                allowHex && isEvenHex(cleaned) -> decodeHex(cleaned)
+                else -> decodeBase64Cleaned(cleaned)
+            }
+        }
+        else -> throw IllegalArgumentException("$opName expects a String or ByteArray")
+    }
+
+    private fun requireStringBytes(opName: String, value: String, charset: Charset, maxInputLength: Int): ByteArray {
+        require(value.length <= maxInputLength) {
+            "$opName input exceeds maximum length ($maxInputLength)"
+        }
+        return value.toByteArray(charset)
+    }
+
+    private fun decodeBase64Bytes(opName: String, value: String, maxInputLength: Int): ByteArray {
+        require(value.length <= maxInputLength) {
+            "$opName input exceeds maximum length ($maxInputLength)"
+        }
+        val cleaned = value.trim().replace("\r", "").replace("\n", "")
+        if (cleaned.isEmpty()) return ByteArray(0)
+        return decodeBase64Cleaned(cleaned)
+    }
+
+    private fun decodeBase64Cleaned(cleaned: String): ByteArray =
+        if (cleaned.contains('-') || cleaned.contains('_')) {
+            Base64.getUrlDecoder().decode(padBase64(cleaned))
+        } else {
+            Base64.getDecoder().decode(padBase64(cleaned))
+        }
+
+    private fun padBase64(s: String): String = when (s.length % 4) {
+        2 -> "$s=="
+        3 -> "$s="
+        else -> s
+    }
+
+    private fun isEvenHex(s: String): Boolean {
+        if (s.length % 2 != 0) return false
+        for (ch in s) {
+            val isHex = (ch in '0'..'9') || (ch in 'a'..'f') || (ch in 'A'..'F')
+            if (!isHex) return false
+        }
+        return true
+    }
+
+    private fun decodeHex(hex: String): ByteArray {
+        val bytes = ByteArray(hex.length / 2)
+        for (i in bytes.indices) {
+            val hi = hex[i * 2].digitToInt(16)
+            val lo = hex[i * 2 + 1].digitToInt(16)
+            bytes[i] = ((hi shl 4) or lo).toByte()
+        }
+        return bytes
+    }
+
+    private fun toHexLower(bytes: ByteArray): String = buildString(bytes.size * 2) {
+        for (b in bytes) {
+            append(HEX_DIGITS[(b.toInt() ushr 4) and 0x0F])
+            append(HEX_DIGITS[b.toInt() and 0x0F])
+        }
+    }
+
+    private fun resolveCharset(name: String?): Charset {
+        if (name.isNullOrBlank()) return StandardCharsets.UTF_8
+        require(name.length <= MAX_CHARSET_NAME_LENGTH) {
+            "Charset name exceeds maximum length ($MAX_CHARSET_NAME_LENGTH)"
+        }
+        val normalized = when (name.trim().uppercase()) {
+            "GB2312", "GBK" -> "GB18030"
+            else -> name.trim()
+        }
+        return runCatching { Charset.forName(normalized) }.getOrDefault(StandardCharsets.UTF_8)
+    }
+}
+
+/**
+ * Sandboxed symmetric crypto wrapper returned by `java.createSymmetricCrypto(...)`.
+ * Exposes only allowlisted encrypt/decrypt operations and never exposes raw JCA objects or keys.
+ */
+class BridgeSymmetricCrypto internal constructor(
+    @Suppress("UNUSED_PARAMETER") token: BridgeCryptoToken,
+) {
+    fun encryptBase64(data: Any?): String = BridgeSymmetricCryptoEngine.encryptBase64(this, data, null)
+    fun encryptBase64(data: Any?, charset: String): String =
+        BridgeSymmetricCryptoEngine.encryptBase64(this, data, charset)
+
+    fun encryptHex(data: Any?): String = BridgeSymmetricCryptoEngine.encryptHex(this, data, null)
+    fun encryptHex(data: Any?, charset: String): String =
+        BridgeSymmetricCryptoEngine.encryptHex(this, data, charset)
+
+    fun encrypt(data: Any?): ByteArray = BridgeSymmetricCryptoEngine.encrypt(this, data, null)
+    fun encrypt(data: Any?, charset: String): ByteArray =
+        BridgeSymmetricCryptoEngine.encrypt(this, data, charset)
+
+    fun decryptStr(data: Any?): String = BridgeSymmetricCryptoEngine.decryptStr(this, data, null)
+    fun decryptStr(data: Any?, charset: String): String =
+        BridgeSymmetricCryptoEngine.decryptStr(this, data, charset)
+
+    fun decryptBase64(data: Any?): String = BridgeSymmetricCryptoEngine.decryptBase64(this, data, null)
+    fun decryptBase64(data: Any?, charset: String): String =
+        BridgeSymmetricCryptoEngine.decryptBase64(this, data, charset)
+
+    fun decrypt(data: Any?): ByteArray = BridgeSymmetricCryptoEngine.decrypt(this, data)
+
+    override fun toString(): String = "BridgeSymmetricCrypto"
+}
+
+/**
  * Safe book object exposed to Rhino scripts as `book`, storing variables strictly per-user.
  */
 class BridgeBook(
@@ -233,6 +667,30 @@ interface JavaBridge {
 
     fun HMacBase64(data: String, algorithm: String, key: String): String =
         throw UnsupportedOperationException("HMacBase64 is not implemented by this JavaBridge")
+
+    fun desEncodeToBase64String(data: String, key: String): String =
+        throw UnsupportedOperationException("desEncodeToBase64String is not implemented by this JavaBridge")
+
+    fun desEncodeToBase64String(data: String, key: String, transformation: String): String =
+        throw UnsupportedOperationException("desEncodeToBase64String is not implemented by this JavaBridge")
+
+    fun desEncodeToBase64String(data: String, key: String, transformation: String, iv: String?): String =
+        throw UnsupportedOperationException("desEncodeToBase64String is not implemented by this JavaBridge")
+
+    fun desDecodeToString(data: String, key: String): String =
+        throw UnsupportedOperationException("desDecodeToString is not implemented by this JavaBridge")
+
+    fun desDecodeToString(data: String, key: String, transformation: String): String =
+        throw UnsupportedOperationException("desDecodeToString is not implemented by this JavaBridge")
+
+    fun desDecodeToString(data: String, key: String, transformation: String, iv: String?): String =
+        throw UnsupportedOperationException("desDecodeToString is not implemented by this JavaBridge")
+
+    fun createSymmetricCrypto(transformation: String, key: Any?): BridgeSymmetricCrypto =
+        throw UnsupportedOperationException("createSymmetricCrypto is not implemented by this JavaBridge")
+
+    fun createSymmetricCrypto(transformation: String, key: Any?, iv: Any?): BridgeSymmetricCrypto =
+        throw UnsupportedOperationException("createSymmetricCrypto is not implemented by this JavaBridge")
 
     fun randomUUID(): String = java.util.UUID.randomUUID().toString()
 

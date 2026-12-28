@@ -150,6 +150,30 @@ class DefaultJavaBridge(
     override fun HMacBase64(data: String, algorithm: String, key: String): String =
         Base64.getEncoder().encodeToString(computeHmac("HMacBase64", data, algorithm, key))
 
+    override fun desEncodeToBase64String(data: String, key: String): String =
+        BridgeSymmetricCryptoEngine.desEncodeToBase64String(data, key, null, null, maxCodecInputLength)
+
+    override fun desEncodeToBase64String(data: String, key: String, transformation: String): String =
+        BridgeSymmetricCryptoEngine.desEncodeToBase64String(data, key, transformation, null, maxCodecInputLength)
+
+    override fun desEncodeToBase64String(data: String, key: String, transformation: String, iv: String?): String =
+        BridgeSymmetricCryptoEngine.desEncodeToBase64String(data, key, transformation, iv, maxCodecInputLength)
+
+    override fun desDecodeToString(data: String, key: String): String =
+        BridgeSymmetricCryptoEngine.desDecodeToString(data, key, null, null, maxCodecInputLength)
+
+    override fun desDecodeToString(data: String, key: String, transformation: String): String =
+        BridgeSymmetricCryptoEngine.desDecodeToString(data, key, transformation, null, maxCodecInputLength)
+
+    override fun desDecodeToString(data: String, key: String, transformation: String, iv: String?): String =
+        BridgeSymmetricCryptoEngine.desDecodeToString(data, key, transformation, iv, maxCodecInputLength)
+
+    override fun createSymmetricCrypto(transformation: String, key: Any?): BridgeSymmetricCrypto =
+        BridgeSymmetricCryptoEngine.create(transformation, key, null, maxCodecInputLength)
+
+    override fun createSymmetricCrypto(transformation: String, key: Any?, iv: Any?): BridgeSymmetricCrypto =
+        BridgeSymmetricCryptoEngine.create(transformation, key, iv, maxCodecInputLength)
+
     override fun randomUUID(): String = UUID.randomUUID().toString()
 
     override fun getWebViewUA(): String = UrlTemplateBuilder.DEFAULT_USER_AGENT

@@ -457,4 +457,113 @@ class UrlTemplateBuilderTest {
             ),
         )
     }
+
+    @Test
+    fun `strips single-quoted webView option block on bare origin and path variants while keeping blocked schemes intact`() {
+        val ctx = UserSourceContext(userId = 1L)
+        val noJs: (String, Map<String, Any?>) -> Any? = { _, _ -> throw AssertionError("JS must not be invoked") }
+
+        // Bare origin with single-quoted webView option block (matches live #823 failure)
+        val bareOriginReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org,{'webView': true}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org", bareOriginReq.url)
+        assertTrue(bareOriginReq.webView)
+        assertEquals("GET", bareOriginReq.method)
+
+        // Bare origin with whitespace/newlines around comma and inside options
+        val spacedBareReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org \n , {\n  'webView': 'true'\n}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org", spacedBareReq.url)
+        assertTrue(spacedBareReq.webView)
+
+        // Bare origin with explicit port and missing comma before JSON options
+        val portBareReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org:8443,{'webView': true}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org:8443", portBareReq.url)
+        assertTrue(portBareReq.webView)
+
+        val noCommaBareReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org{\"charset\":\"UTF-8\"}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org", noCommaBareReq.url)
+        assertEquals("UTF-8", noCommaBareReq.charset)
+
+        // Bare origin with trailing slash or path
+        val slashReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org/,{'webView': true}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org/", slashReq.url)
+        assertTrue(slashReq.webView)
+
+        val pathReq = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "https://wap.ishubao.org/book/123,{'webView': true}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("https://wap.ishubao.org/book/123", pathReq.url)
+        assertTrue(pathReq.webView)
+
+        // resolveUrl preserves valid option suffix on bare origin
+        assertEquals(
+            "https://wap.ishubao.org,{'webView': true}",
+            UrlTemplateBuilder.resolveUrl("https://wap.ishubao.org", "https://wap.ishubao.org,{'webView': true}"),
+        )
+
+        // Malformed bare-origin options block fails cleanly instead of leaking into URL
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = "https://wap.ishubao.org,{'webView': broken",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = noJs,
+            )
+        }
+
+        // Unexpanded {{$.id}} directly after bare origin still rejected
+        assertFailsWith<IllegalArgumentException> {
+            UrlTemplateBuilder.buildRequest(
+                rawTemplate = "https://wap.ishubao.org{{$.id}}",
+                source = source,
+                userCtx = ctx,
+                jsEvaluator = noJs,
+            )
+        }
+
+        // data:, file:, javascript:, and loopback IPs remain untouched/blocked as expected
+        assertEquals(
+            "data:text/html,<p>blocked</p>",
+            UrlTemplateBuilder.buildRequest("data:text/html,<p>blocked</p>", source, ctx, jsEvaluator = noJs).url,
+        )
+        assertEquals(
+            "file:///etc/passwd",
+            UrlTemplateBuilder.buildRequest("file:///etc/passwd", source, ctx, jsEvaluator = noJs).url,
+        )
+        assertEquals("", UrlTemplateBuilder.resolveUrl("https://wap.ishubao.org", "javascript:alert(1),{'webView': true}"))
+        val loopbackWithOpt = UrlTemplateBuilder.buildRequest(
+            rawTemplate = "http://127.0.0.1:8080,{'webView': true}",
+            source = source,
+            userCtx = ctx,
+            jsEvaluator = noJs,
+        )
+        assertEquals("http://127.0.0.1:8080", loopbackWithOpt.url)
+    }
 }

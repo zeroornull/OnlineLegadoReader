@@ -663,7 +663,7 @@ object UrlTemplateBuilder {
         val afterScheme = schemeEnd + 3
         for (i in afterScheme until input.length) {
             val ch = input[i]
-            if (ch == '/' || ch == '?' || ch == '#') return i
+            if (ch == '/' || ch == '?' || ch == '#' || ch == ',' || ch == '{') return i
         }
         return input.length
     }
