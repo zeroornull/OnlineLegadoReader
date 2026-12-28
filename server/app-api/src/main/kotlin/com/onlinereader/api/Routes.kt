@@ -61,6 +61,7 @@ import io.ktor.utils.io.jvm.javaio.copyTo
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -2603,7 +2604,16 @@ fun Route.registerApiRoutes(services: AppServices) {
 
 internal suspend fun <T> withSourceRateLimit(source: BookSource, block: suspend () -> T): T {
     val spec = source.concurrentRateSpec ?: return block()
-    return withContext(SourceRateLimitContext(spec.minIntervalMs, spec.burstCapacity)) {
+    val existing = currentCoroutineContext()[SourceRateLimitContext]
+    val effective = if (existing != null) {
+        SourceRateLimitContext(
+            minIntervalMs = maxOf(existing.minIntervalMs, spec.minIntervalMs),
+            burstCapacity = minOf(existing.burstCapacity, spec.burstCapacity),
+        )
+    } else {
+        SourceRateLimitContext(spec.minIntervalMs, spec.burstCapacity)
+    }
+    return withContext(effective) {
         block()
     }
 }

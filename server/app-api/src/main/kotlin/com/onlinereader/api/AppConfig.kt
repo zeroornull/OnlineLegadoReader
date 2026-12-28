@@ -38,6 +38,16 @@ data class AppConfig(
     val authLoginUserRateLimitPerMin: Int = 15,
     val prefetchAhead: Int = 2,
     val prefetchMaxConcurrency: Int = 2,
+    /**
+     * Maximum concurrent chapter fetches for whole-book offline cache jobs (clamped 1..4).
+     * Defaults to 1 (strict serial per host) to avoid aggressive site rate-limiting.
+     */
+    val cacheJobMaxConcurrency: Int = 1,
+    /**
+     * Minimum interval in milliseconds between chapter fetches inside offline cache jobs
+     * (clamped 0..10_000). Applied without slowing down multi-host search fanout.
+     */
+    val cacheJobMinIntervalMs: Long = 500L,
     val maxImportPayloadBytes: Int = 5 * 1024 * 1024,
     val sourceStateEncKey: String? = null,
     val webviewCdpUrl: String? = null,
@@ -255,6 +265,16 @@ data class AppConfig(
                     ?: 15,
                 prefetchAhead = env["PREFETCH_AHEAD"]?.toIntOrNull()?.coerceIn(0, 10) ?: 2,
                 prefetchMaxConcurrency = env["PREFETCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 8) ?: 2,
+                cacheJobMaxConcurrency = env["CACHE_JOB_MAX_CONCURRENCY"]
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?.coerceIn(1, 4)
+                    ?: 1,
+                cacheJobMinIntervalMs = env["CACHE_JOB_MIN_INTERVAL_MS"]
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.coerceIn(0L, 10_000L)
+                    ?: 500L,
                 sourceStateEncKey = env[SecretCipher.ENV_VAR_NAME]?.trim()?.takeIf { it.isNotEmpty() },
                 webviewCdpUrl = env["WEBVIEW_CDP_URL"]?.trim()?.takeIf { it.isNotEmpty() },
                 webviewMaxConcurrentTabs = env["WEBVIEW_MAX_CONCURRENT_TABS"]?.toIntOrNull()?.coerceIn(1, 16) ?: 2,

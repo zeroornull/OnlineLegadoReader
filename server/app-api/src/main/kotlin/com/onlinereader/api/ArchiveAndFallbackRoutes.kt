@@ -66,13 +66,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 private const val MAX_ARCHIVE_REQUEST_BYTES = 4L * 1024L
 private const val MAX_ARCHIVE_CHAPTERS = 5_000
-private const val MAX_ARCHIVE_CONCURRENCY = 2
+private const val MAX_ARCHIVE_CONCURRENCY = 1
 private const val MAX_ARCHIVE_COVER_BYTES = 2 * 1024 * 1024
 private const val ARCHIVE_COVER_TIMEOUT_MS = 3_500L
 private const val MAX_CACHE_REQUEST_BYTES = 4L * 1024L
 private const val MAX_CACHE_CHAPTERS = 5_000
 private const val DEFAULT_CACHE_AFTER_COUNT = 50
-private const val CACHE_JOB_CONCURRENCY = 4
 private const val MAX_FALLBACK_DISCOVERY_SOURCES = 6
 private const val MAX_FALLBACK_MATCHED_SOURCES = 3
 private const val FALLBACK_SEARCH_TIMEOUT_MS = 4_500L
@@ -963,15 +962,29 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 runCatching { URI(url).host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } }.getOrNull()
             }
 
+        val maxCacheConcurrency = config.cacheJobMaxConcurrency.coerceIn(1, 4)
+        val minCacheIntervalMs = config.cacheJobMinIntervalMs.coerceIn(0L, 10_000L)
+        val sourceRateSpec = ctx.parsedSource?.concurrentRateSpec
+        val effectiveMinIntervalMs = maxOf(sourceRateSpec?.minIntervalMs ?: 0L, minCacheIntervalMs)
+        val effectiveBurstCapacity = if (maxCacheConcurrency == 1) {
+            1
+        } else {
+            sourceRateSpec?.burstCapacity ?: 1
+        }
+        val cacheRateLimitContext = SourceRateLimitContext(
+            minIntervalMs = effectiveMinIntervalMs,
+            burstCapacity = effectiveBurstCapacity,
+        )
+
         // Chapters already present in L2 are pinned for pinOwner and reported as SKIPPED
         // so jobs complete immediately without redundant upstream fetches. New chapters are
         // written directly pinned in a single Zstd write via fetchAndCacheOnlineChapter.
         val started = services.bookCacheJobRunner.start(
             jobKey = jobKey,
             items = targets,
-            concurrency = CACHE_JOB_CONCURRENCY,
+            concurrency = maxCacheConcurrency,
             maxConcurrencyProvider = targetHost?.let { host ->
-                { services.rateLimiter.recommendedConcurrency(host) }
+                { minOf(maxCacheConcurrency, services.rateLimiter.recommendedConcurrency(host)) }
             },
             itemIndexExtractor = { it.index },
             throttleStatusProvider = targetHost?.let { host ->
@@ -1000,7 +1013,9 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 val fetched = services.chapterSingleFlight.execute(cacheKey) {
                     services.chapterCache.get(cacheKey, allowExpiredIfPinned = true)?.let { return@execute it }
                     ranPinnedWrite = true
-                    fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId, true, pinOwner)
+                    withContext(cacheRateLimitContext) {
+                        fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId, true, pinOwner)
+                    }
                 }
                 currentCoroutineContext().ensureActive()
                 val assessment = SuspiciousChapterDetector.assess(fetched.content)
