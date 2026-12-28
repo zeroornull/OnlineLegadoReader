@@ -475,6 +475,35 @@ export interface AggregatedSearchGroup<T extends SearchResultLike = SearchResult
   sourceCount: number
 }
 
+const AUTHOR_LEADING_PREFIX_RE = /^(?:作\s*者\s*[:：/／]\s*|文\s*[:：/／]\s*|[:：]+\s*)/
+
+/**
+ * Conservatively normalizes a book author string for display and title+author aggregation:
+ * - Strips control / zero-width characters, collapses whitespace runs, and trims.
+ * - Strips leading label prefixes such as "作者：", "作者:", "作 者：", "文/", "文：",
+ *   or bare leading "：" / ":".
+ * - Strips a single trailing "著" only when non-empty text precedes it ("著" alone stays "著",
+ *   and suffixes like "蛊真人x" remain intact).
+ */
+export function cleanAuthorDisplay(value?: string | null): string {
+  if (typeof value !== 'string') return ''
+  let cleaned = value
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200d\ufeff]/g, '')
+    .replace(/[\s\u3000\u00a0]+/g, ' ')
+    .trim()
+  while (cleaned.length > 0) {
+    const next = cleaned.replace(AUTHOR_LEADING_PREFIX_RE, '').trim()
+    if (next === cleaned) break
+    cleaned = next
+  }
+  if (!cleaned) return ''
+  const withoutTrailingZhu = cleaned.replace(/著$/, '').trim()
+  if (withoutTrailingZhu.length > 0) {
+    cleaned = withoutTrailingZhu
+  }
+  return cleaned
+}
+
 function normalizeBookIdentityPart(value: string | null | undefined): string {
   return (value ?? '')
     .normalize('NFKC')
@@ -516,7 +545,11 @@ function mergeCandidateMetadata<T extends SearchResultLike>(winner: T, other: T)
   const coverUrl = nonBlank(winner.coverUrl) ?? nonBlank(other.coverUrl)
   const intro = nonBlank(winner.intro) ?? nonBlank(other.intro)
   const latestChapter = nonBlank(winner.latestChapter) ?? nonBlank(other.latestChapter)
-  const author = nonBlank(winner.author) ? winner.author : other.author
+  const author = cleanAuthorDisplay(winner.author)
+    ? winner.author
+    : cleanAuthorDisplay(other.author)
+      ? other.author
+      : winner.author
   if (
     coverUrl === (winner.coverUrl ?? null) &&
     intro === (winner.intro ?? null) &&
@@ -529,9 +562,9 @@ function mergeCandidateMetadata<T extends SearchResultLike>(winner: T, other: T)
 }
 
 /**
- * Groups search hits by normalized (title, author) using NFKC, whitespace collapsing,
- * and case-insensitive matching. Deduplicates identical (sourceId, bookUrl) entries
- * and ranks sources by healthScore desc, latencyMs asc, then original order.
+ * Groups search hits by normalized (title, author) using NFKC, conservative author prefix/suffix
+ * cleanup, whitespace collapsing, and case-insensitive matching. Deduplicates identical
+ * (sourceId, bookUrl) entries and ranks sources by healthScore desc, latencyMs asc, then order.
  */
 export function aggregateSearchResults<T extends SearchResultLike>(
   items: ReadonlyArray<T>,
@@ -546,7 +579,7 @@ export function aggregateSearchResults<T extends SearchResultLike>(
     const item = items[i]
     if (!item) continue
     const normTitle = normalizeBookIdentityPart(item.name)
-    const normAuthor = normalizeBookIdentityPart(item.author)
+    const normAuthor = normalizeBookIdentityPart(cleanAuthorDisplay(item.author))
     const groupKey = normTitle ? JSON.stringify([normTitle, normAuthor]) : `item:${item.key}`
 
     let bucket = groupBuckets.get(groupKey)
@@ -587,7 +620,9 @@ export function aggregateSearchResults<T extends SearchResultLike>(
     const primary = sorted[0]!
     const alternates = sorted.slice(1)
     const author =
-      nonBlank(primary.author) ?? sorted.find((entry) => nonBlank(entry.author))?.author ?? ''
+      cleanAuthorDisplay(primary.author) ||
+      sorted.map((entry) => cleanAuthorDisplay(entry.author)).find((val) => val.length > 0) ||
+      ''
     const coverUrl =
       nonBlank(primary.coverUrl) ??
       sorted.find((entry) => nonBlank(entry.coverUrl))?.coverUrl ??
@@ -815,6 +850,23 @@ export function shouldAutoContinueSearch(input: AutoContinueSearchDecisionInput)
   return true
 }
 
+export interface RecoveryProbeRequestPayload {
+  scope: 'PUBLIC' | 'PRIVATE'
+  recoveryOnly: true
+  keyword?: string
+}
+
+/**
+ * Builds the request payload for a recovery-only full-pool probe targeting auto-disabled sources.
+ */
+export function buildRecoveryProbeRequest(
+  scope: 'PUBLIC' | 'PRIVATE',
+  keyword?: string | null,
+): RecoveryProbeRequestPayload {
+  const trimmed = (keyword ?? '').trim().slice(0, 32)
+  return trimmed ? { scope, recoveryOnly: true, keyword: trimmed } : { scope, recoveryOnly: true }
+}
+
 export interface ProbeJobProgressInput {
   running?: boolean
   cancelled?: boolean
@@ -834,15 +886,21 @@ export interface ProbeJobProgressOutput {
   summaryText: string
 }
 
+export interface FormatProbeJobProgressOptions {
+  recoveryOnly?: boolean
+}
+
 /**
- * Formats progress percentage and summary copy for a background full-pool probe job.
+ * Formats progress percentage and summary copy for a background full-pool or recovery-only probe job.
  * Safely guards total = 0 and invalid numeric fields.
  */
 export function formatProbeJobProgress(
   status: ProbeJobProgressInput | null | undefined,
+  options?: FormatProbeJobProgressOptions,
 ): ProbeJobProgressOutput {
+  const isRecovery = options?.recoveryOnly === true
   if (!status) {
-    return { pct: 0, summaryText: '暂无体检任务' }
+    return { pct: 0, summaryText: isRecovery ? '暂无回血复测任务' : '暂无体检任务' }
   }
   const total = nonNegInt(status.total)
   const rawProcessed = nonNegInt(status.processed)
@@ -854,8 +912,36 @@ export function formatProbeJobProgress(
   const ssrf = nonNegInt(status.ssrfBlocked ?? 0)
   const error = nonNegInt(status.error ?? 0)
   const autoDisabled = nonNegInt(status.autoDisabledCount ?? 0)
-  const counts = `正常 ${ok} · 空结果 ${empty} · 超时 ${timeout} · SSRF ${ssrf} · 失败 ${error} · 已自动停用 ${autoDisabled}`
   const cleanErr = (status.errorMessage ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim()
+
+  if (isRecovery) {
+    const recoveryCounts = `已恢复 ${ok} · 空结果 ${empty} · 超时 ${timeout} · SSRF ${ssrf} · 失败 ${error}`
+    if (status.running) {
+      const prefix = status.cancelled ? '停止中' : '回血复测中'
+      return {
+        pct,
+        summaryText: `${prefix}（${processed}/${total}，${pct}%） · ${recoveryCounts}`,
+      }
+    }
+    if (status.cancelled) {
+      return {
+        pct,
+        summaryText: `回血复测已停止：检查 ${processed}/${total} 个自动停用源，恢复 ${ok} 个`,
+      }
+    }
+    if (cleanErr) {
+      return {
+        pct,
+        summaryText: `回血复测异常（${processed}/${total}，${pct}%）：${cleanErr} · 已恢复 ${ok} 个`,
+      }
+    }
+    return {
+      pct,
+      summaryText: `回血复测完成：检查 ${processed} 个自动停用源，恢复 ${ok} 个`,
+    }
+  }
+
+  const counts = `正常 ${ok} · 空结果 ${empty} · 超时 ${timeout} · SSRF ${ssrf} · 失败 ${error} · 已自动停用 ${autoDisabled}`
 
   if (status.running) {
     const prefix = status.cancelled ? '停止中' : '体检中'

@@ -21,6 +21,8 @@ import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
 import {
   aggregateSearchResults,
+  buildRecoveryProbeRequest,
+  cleanAuthorDisplay,
   countExactTitleMatches,
   formatProbeJobProgress,
   formatRelativeTime,
@@ -529,8 +531,28 @@ const currentFullProbeRunning = computed(
   () => Boolean(currentFullProbeStatus.value?.running),
 )
 
+const currentFullProbeIsRecovery = computed(() =>
+  sourcesStore.isScopeRecoveryProbe(manageScope.value),
+)
+
+const currentRecoveryProbeRunning = computed(
+  () => currentFullProbeRunning.value && currentFullProbeIsRecovery.value,
+)
+
+const autoDisabledCount = computed<number>(
+  () => currentProbeSummary.value?.autoDisabled ?? probeFilterCounts.value.AUTO_DISABLED,
+)
+
+const currentRecoveryUnrecoveredCount = computed<number>(() => {
+  const st = currentFullProbeStatus.value
+  if (!st) return 0
+  return st.empty + st.timeout + st.ssrfBlocked + st.error
+})
+
 const currentFullProbeProgress = computed(() =>
-  formatProbeJobProgress(currentFullProbeStatus.value),
+  formatProbeJobProgress(currentFullProbeStatus.value, {
+    recoveryOnly: currentFullProbeIsRecovery.value,
+  }),
 )
 
 const isAnyProbeBusy = computed(
@@ -603,6 +625,12 @@ async function runFullPoolProbe() {
     autoDisable: probeAutoDisable.value,
     failureThreshold: normalizeProbeThreshold(),
   })
+}
+
+async function runRecoveryProbe() {
+  if (!canEditCurrentScope.value || autoDisabledCount.value === 0) return
+  actionNotice.value = ''
+  await sourcesStore.startFullProbe(buildRecoveryProbeRequest(manageScope.value))
 }
 
 async function stopFullPoolProbe() {
@@ -1078,7 +1106,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="muted" style="font-size: 0.85rem">
-              作者：{{ group.author || '未知' }}
+              作者：{{ cleanAuthorDisplay(group.author) || '未知' }}
               <template v-if="group.latestChapter"> · 最新：{{ group.latestChapter }}</template>
             </div>
             <p v-if="group.intro" class="search-intro">{{ group.intro }}</p>
@@ -1150,7 +1178,7 @@ onBeforeUnmount(() => {
           <div class="search-result-cover">
             <BookCoverCard
               :name="item.name"
-              :author="item.author"
+              :author="cleanAuthorDisplay(item.author)"
               type="ONLINE"
               :cover-url="item.coverUrl"
               compact
@@ -1182,7 +1210,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="muted" style="font-size: 0.85rem">
-              作者：{{ item.author || '未知' }}
+              作者：{{ cleanAuthorDisplay(item.author) || '未知' }}
               <template v-if="item.latestChapter"> · 最新：{{ item.latestChapter }}</template>
             </div>
             <p v-if="item.intro" class="search-intro">{{ item.intro }}</p>
@@ -1279,7 +1307,7 @@ onBeforeUnmount(() => {
               · 未测 {{ currentProbeSummary.neverChecked }}
             </span>
           </div>
-          <div class="row" style="gap: 8px">
+          <div class="row probe-actions-row" style="gap: 8px">
             <button
               type="button"
               class="btn-sm"
@@ -1294,7 +1322,28 @@ onBeforeUnmount(() => {
               :disabled="isAnyProbeBusy || displayedSources.length === 0"
               @click="runFullPoolProbe"
             >
-              {{ currentFullProbeRunning ? '体检中...' : sourcesStore.startingFullProbe ? '启动中...' : '全池体检' }}
+              {{
+                currentFullProbeRunning && !currentFullProbeIsRecovery
+                  ? '体检中...'
+                  : sourcesStore.startingFullProbe && sourcesStore.startingFullProbeMode === 'full'
+                    ? '启动中...'
+                    : '全池体检'
+              }}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-sm"
+              :disabled="isAnyProbeBusy || autoDisabledCount === 0"
+              title="仅复测自动停用的书源（恢复成功自动重新启用），不会触碰手动停用的书源"
+              @click="runRecoveryProbe"
+            >
+              {{
+                currentRecoveryProbeRunning
+                  ? '回血中...'
+                  : sourcesStore.startingFullProbe && sourcesStore.startingFullProbeMode === 'recovery'
+                    ? '启动中...'
+                    : `回血复测 (${autoDisabledCount})`
+              }}
             </button>
           </div>
         </div>
@@ -1355,13 +1404,13 @@ onBeforeUnmount(() => {
                 {{
                   currentFullProbeStatus.running
                     ? currentFullProbeStatus.cancelled
-                      ? '全池体检停止中'
-                      : '全池体检进行中'
+                      ? `${currentFullProbeIsRecovery ? '回血复测' : '全池体检'}停止中`
+                      : `${currentFullProbeIsRecovery ? '回血复测' : '全池体检'}进行中`
                     : currentFullProbeStatus.cancelled
-                      ? '全池体检已停止'
+                      ? `${currentFullProbeIsRecovery ? '回血复测' : '全池体检'}已停止`
                       : currentFullProbeStatus.errorMessage
-                        ? '全池体检异常'
-                        : '全池体检已完成'
+                        ? `${currentFullProbeIsRecovery ? '回血复测' : '全池体检'}异常`
+                        : `${currentFullProbeIsRecovery ? '回血复测' : '全池体检'}已完成`
                 }}
               </strong>
               <span class="muted">
@@ -1375,13 +1424,19 @@ onBeforeUnmount(() => {
               :disabled="sourcesStore.cancellingFullProbe || currentFullProbeStatus.cancelled"
               @click="stopFullPoolProbe"
             >
-              {{ sourcesStore.cancellingFullProbe || currentFullProbeStatus.cancelled ? '停止中...' : '停止体检' }}
+              {{
+                sourcesStore.cancellingFullProbe || currentFullProbeStatus.cancelled
+                  ? '停止中...'
+                  : currentFullProbeIsRecovery
+                    ? '停止复测'
+                    : '停止体检'
+              }}
             </button>
             <button
               v-else
               type="button"
               class="btn-ghost btn-xs"
-              aria-label="关闭体检进度"
+              :aria-label="currentFullProbeIsRecovery ? '关闭回血复测进度' : '关闭体检进度'"
               @click="sourcesStore.clearFullProbeStatus(manageScope)"
             >
               收起
@@ -1394,7 +1449,7 @@ onBeforeUnmount(() => {
             :aria-valuenow="currentFullProbeProgress.pct"
             aria-valuemin="0"
             aria-valuemax="100"
-            aria-label="全池体检进度"
+            :aria-label="currentFullProbeIsRecovery ? '回血复测进度' : '全池体检进度'"
           >
             <div
               class="progress-fill"
@@ -1404,6 +1459,9 @@ onBeforeUnmount(() => {
 
           <div class="probe-meta-line muted">
             {{ currentFullProbeProgress.summaryText }}
+            <template v-if="!currentFullProbeStatus.running && currentFullProbeIsRecovery && currentRecoveryUnrecoveredCount > 0">
+              · 未恢复详情：空结果 {{ currentFullProbeStatus.empty }} · 超时 {{ currentFullProbeStatus.timeout }} · SSRF {{ currentFullProbeStatus.ssrfBlocked }} · 失败 {{ currentFullProbeStatus.error }}
+            </template>
           </div>
         </div>
 

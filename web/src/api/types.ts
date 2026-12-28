@@ -625,6 +625,8 @@ export interface FullPoolProbeRequest {
   autoDisable?: boolean
   failureThreshold?: number
   chunkSize?: number
+  statuses?: string[]
+  recoveryOnly?: boolean
 }
 
 export interface FullPoolProbeStatusDto {

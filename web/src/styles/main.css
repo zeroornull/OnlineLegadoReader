@@ -2271,6 +2271,10 @@ button:disabled {
   gap: 10px;
 }
 
+.probe-actions-row button {
+  white-space: nowrap;
+}
+
 .probe-controls-row {
   gap: 14px;
 }
