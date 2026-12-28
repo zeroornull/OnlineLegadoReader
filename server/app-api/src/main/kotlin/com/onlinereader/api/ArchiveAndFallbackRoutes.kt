@@ -234,6 +234,7 @@ internal suspend fun resolveChapterFallback(
                     chapterUrl = targetChapter.url,
                     userCtx = userCtx,
                     fetcher = services.httpFetcher,
+                    chapterTitle = targetChapter.title,
                 )
             }
             FallbackChapterHit(

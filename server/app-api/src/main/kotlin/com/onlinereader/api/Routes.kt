@@ -383,6 +383,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     chapterUrl = entry.url,
                     userCtx = userCtx,
                     fetcher = services.httpFetcher,
+                    chapterTitle = entry.title,
                 )
             }
             val latency = (System.currentTimeMillis() - started).coerceAtLeast(0L)
