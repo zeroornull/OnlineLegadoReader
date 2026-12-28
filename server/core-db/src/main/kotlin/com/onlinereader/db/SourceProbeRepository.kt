@@ -46,6 +46,24 @@ data class DueSubscriptionRecord(
 )
 
 /**
+ * Lightweight projection of a book-source row used for search ranking and candidate
+ * selection. Intentionally omits `raw_json` so prioritizing large source pools keeps
+ * heap usage negligible.
+ */
+data class SearchSourceCandidate(
+    val id: Long,
+    val scope: String,
+    val ownerId: Long?,
+    val sourceUrl: String,
+    val name: String,
+    val healthScore: Double,
+    val avgLatencyMs: Double,
+    val failStreak: Int,
+    val lastCheckStatus: String?,
+    val lastCheckLatencyMs: Int?,
+)
+
+/**
  * Persistence helpers for book-source probe metadata, auto-disable tracking,
  * scope-isolated health summaries, and due-subscription scheduling queries.
  *
@@ -210,6 +228,106 @@ class SourceProbeRepository(
     }
 
     /**
+     * Lists IDs of enabled book sources accessible to [userId] in deterministic search
+     * priority order without loading `raw_json`:
+     * 1. `last_check_status = 'OK'` (`last_check_latency_ms ASC NULLS LAST`, `health_score DESC`, `avg_latency_ms ASC`)
+     * 2. `last_check_status IS NULL` (`health_score DESC`, `avg_latency_ms ASC`, `id ASC`)
+     * 3. `last_check_status = 'EMPTY'` (`last_check_latency_ms ASC NULLS LAST`, `health_score DESC`)
+     * 4. All other failing statuses (`consecutive_check_failures ASC`, `health_score DESC`)
+     *
+     * Private rows are strictly scoped to `scope = 'PRIVATE' AND owner_id = userId`.
+     */
+    fun listPrioritizedEnabledSourceIds(
+        userId: Long,
+        includePublic: Boolean = true,
+        includePrivate: Boolean = true,
+    ): List<Long> {
+        if (!includePublic && !includePrivate) return emptyList()
+
+        val sql = when {
+            includePublic && includePrivate -> SELECT_PRIORITIZED_PUBLIC_AND_PRIVATE_IDS_SQL
+            includePublic -> SELECT_PRIORITIZED_PUBLIC_IDS_SQL
+            else -> SELECT_PRIORITIZED_PRIVATE_IDS_SQL
+        }
+
+        return transaction(database) {
+            val conn = connection.connection as Connection
+            val ids = ArrayList<Long>()
+            conn.prepareStatement(sql).use { ps ->
+                if (includePrivate) {
+                    ps.setLong(1, userId)
+                }
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        ids.add(rs.getLong(1))
+                    }
+                }
+            }
+            ids
+        }
+    }
+
+    /**
+     * Lists ONLY IDs of enabled book sources for chunked full-pool probing without loading
+     * `raw_json` into memory.
+     *
+     * - `PUBLIC` ignores [ownerId] and scopes strictly to `scope = 'PUBLIC'`.
+     * - `PRIVATE` requires a non-null [ownerId] and scopes strictly to
+     *   `scope = 'PRIVATE' AND owner_id = ownerId`.
+     *
+     * When [onlyUncheckedFirst] is `true`, rows with `last_checked_at IS NULL` come first,
+     * followed by oldest `last_checked_at` first (tie-broken by `id ASC`). When `false`,
+     * rows are returned in stable `id ASC` order.
+     */
+    fun listEnabledSourceIdsForFullProbe(
+        scope: String,
+        ownerId: Long?,
+        onlyUncheckedFirst: Boolean = true,
+    ): List<Long> {
+        val normalizedScope = scope.trim().uppercase()
+        val (sql, scopedOwnerId) = when (normalizedScope) {
+            SCOPE_PUBLIC -> {
+                val query = if (onlyUncheckedFirst) {
+                    SELECT_PUBLIC_PROBE_IDS_UNCHECKED_FIRST_SQL
+                } else {
+                    SELECT_PUBLIC_PROBE_IDS_BY_ID_SQL
+                }
+                query to null
+            }
+            SCOPE_PRIVATE -> {
+                val requiredOwnerId = requireNotNull(ownerId) {
+                    "ownerId is required when scope is PRIVATE."
+                }
+                val query = if (onlyUncheckedFirst) {
+                    SELECT_PRIVATE_PROBE_IDS_UNCHECKED_FIRST_SQL
+                } else {
+                    SELECT_PRIVATE_PROBE_IDS_BY_ID_SQL
+                }
+                query to requiredOwnerId
+            }
+            else -> throw IllegalArgumentException(
+                "Unsupported book source scope: '$scope'. Expected $SCOPE_PUBLIC or $SCOPE_PRIVATE.",
+            )
+        }
+
+        return transaction(database) {
+            val conn = connection.connection as Connection
+            val ids = ArrayList<Long>()
+            conn.prepareStatement(sql).use { ps ->
+                if (scopedOwnerId != null) {
+                    ps.setLong(1, scopedOwnerId)
+                }
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        ids.add(rs.getLong(1))
+                    }
+                }
+            }
+            ids
+        }
+    }
+
+    /**
      * Lists enabled subscriptions with `sync_interval_minutes > 0` that are due for sync
      * as of [nowMs], enforcing a floor of [minIntervalMinutes] minutes between syncs.
      *
@@ -347,6 +465,70 @@ class SourceProbeRepository(
 
         private const val SELECT_PRIVATE_PROBE_SUMMARY_SQL: String =
             PROBE_SUMMARY_PROJECTION + "WHERE scope = 'PRIVATE' AND owner_id = ?"
+
+        private const val PRIORITIZED_SOURCE_IDS_ORDER_BY: String =
+            "ORDER BY " +
+                "CASE " +
+                "WHEN last_check_status = 'OK' THEN 0 " +
+                "WHEN last_check_status IS NULL THEN 1 " +
+                "WHEN last_check_status = 'EMPTY' THEN 2 " +
+                "ELSE 3 " +
+                "END ASC, " +
+                "CASE " +
+                "WHEN last_check_status IN ('OK', 'EMPTY') THEN " +
+                "CASE WHEN last_check_latency_ms IS NULL THEN 1 ELSE 0 END " +
+                "ELSE 0 " +
+                "END ASC, " +
+                "CASE " +
+                "WHEN last_check_status IN ('OK', 'EMPTY') THEN COALESCE(last_check_latency_ms, 0) " +
+                "WHEN last_check_status IS NULL THEN 0 " +
+                "ELSE consecutive_check_failures " +
+                "END ASC, " +
+                "health_score DESC, " +
+                "CASE " +
+                "WHEN last_check_status = 'OK' OR last_check_status IS NULL THEN avg_latency_ms " +
+                "ELSE 0 " +
+                "END ASC, " +
+                "id ASC"
+
+        private const val SELECT_PRIORITIZED_PUBLIC_AND_PRIVATE_IDS_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND (scope = 'PUBLIC' OR (scope = 'PRIVATE' AND owner_id = ?)) " +
+                PRIORITIZED_SOURCE_IDS_ORDER_BY
+
+        private const val SELECT_PRIORITIZED_PUBLIC_IDS_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PUBLIC' " +
+                PRIORITIZED_SOURCE_IDS_ORDER_BY
+
+        private const val SELECT_PRIORITIZED_PRIVATE_IDS_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PRIVATE' AND owner_id = ? " +
+                PRIORITIZED_SOURCE_IDS_ORDER_BY
+
+        private const val FULL_PROBE_UNCHECKED_FIRST_ORDER_BY: String =
+            "ORDER BY CASE WHEN last_checked_at IS NULL THEN 0 ELSE 1 END ASC, " +
+                "COALESCE(last_checked_at, 0) ASC, id ASC"
+
+        private const val SELECT_PUBLIC_PROBE_IDS_UNCHECKED_FIRST_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PUBLIC' " +
+                FULL_PROBE_UNCHECKED_FIRST_ORDER_BY
+
+        private const val SELECT_PUBLIC_PROBE_IDS_BY_ID_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PUBLIC' " +
+                "ORDER BY id ASC"
+
+        private const val SELECT_PRIVATE_PROBE_IDS_UNCHECKED_FIRST_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PRIVATE' AND owner_id = ? " +
+                FULL_PROBE_UNCHECKED_FIRST_ORDER_BY
+
+        private const val SELECT_PRIVATE_PROBE_IDS_BY_ID_SQL: String =
+            "SELECT id FROM book_sources " +
+                "WHERE enabled = TRUE AND scope = 'PRIVATE' AND owner_id = ? " +
+                "ORDER BY id ASC"
 
         private const val SELECT_DUE_SUBSCRIPTIONS_SQL: String =
             "SELECT id, scope, owner_id, name, subscription_url, sync_interval_minutes, last_synced_at " +

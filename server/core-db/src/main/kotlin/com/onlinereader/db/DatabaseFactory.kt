@@ -82,6 +82,10 @@ internal const val BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME: String =
     "idx_book_sources_public_url"
 internal const val BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME: String =
     "idx_book_sources_private_owner_url"
+internal const val BOOK_SOURCES_SEARCH_RANK_INDEX_NAME: String =
+    "idx_book_sources_search_rank"
+internal const val BOOK_SOURCES_PRIVATE_RANK_INDEX_NAME: String =
+    "idx_book_sources_private_rank"
 
 internal const val CREATE_BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_SQL: String =
     "CREATE UNIQUE INDEX IF NOT EXISTS $BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_NAME " +
@@ -89,6 +93,12 @@ internal const val CREATE_BOOK_SOURCES_PUBLIC_URL_UNIQUE_INDEX_SQL: String =
 internal const val CREATE_BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_SQL: String =
     "CREATE UNIQUE INDEX IF NOT EXISTS $BOOK_SOURCES_PRIVATE_OWNER_URL_UNIQUE_INDEX_NAME " +
         "ON book_sources (owner_id, source_url) WHERE scope = 'PRIVATE'"
+internal const val CREATE_BOOK_SOURCES_SEARCH_RANK_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $BOOK_SOURCES_SEARCH_RANK_INDEX_NAME " +
+        "ON book_sources (scope, enabled, last_check_status, last_check_latency_ms)"
+internal const val CREATE_BOOK_SOURCES_PRIVATE_RANK_INDEX_SQL: String =
+    "CREATE INDEX IF NOT EXISTS $BOOK_SOURCES_PRIVATE_RANK_INDEX_NAME " +
+        "ON book_sources (owner_id, enabled, last_check_status, last_check_latency_ms)"
 
 internal const val USER_HIGHLIGHTS_USER_BOOK_INDEX_NAME: String =
     "idx_user_highlights_user_book"
@@ -209,8 +219,9 @@ object DatabaseFactory {
      * Runs idempotent additive migrations for existing databases created before newer
      * tables, columns, or indexes (such as `users.token_version`, `user_source_state.variables_enc`,
      * `books` update-check columns, `bookshelf_items.last_seen_chapter_count`,
-     * `book_sources` probe metadata columns and partial unique indexes, `source_subscriptions`,
-     * `api_keys`, `user_highlights`, and `reading_daily_stats`) were introduced.
+     * `book_sources` probe metadata columns, partial unique indexes, and search/private
+     * ranking composite indexes, `source_subscriptions`, `api_keys`, `user_highlights`,
+     * and `reading_daily_stats`) were introduced.
      */
     fun ensureMigrations(database: Database, dbType: DbType) {
         transaction(database) {
@@ -276,6 +287,7 @@ object DatabaseFactory {
                         SQLITE_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
+                    ensureBookSourcesRankIndexes(conn, dbType)
                     ensurePhase3Tables(conn, dbType)
                 }
                 DbType.POSTGRES -> {
@@ -347,9 +359,23 @@ object DatabaseFactory {
                         POSTGRES_ADD_BOOK_SOURCES_AUTO_DISABLED_AT_SQL,
                     )
                     ensureBookSourcesUniqueIndexes(conn, dbType)
+                    ensureBookSourcesRankIndexes(conn, dbType)
                     ensurePhase3Tables(conn, dbType)
                 }
             }
+        }
+    }
+
+    private fun ensureBookSourcesRankIndexes(conn: Connection, dbType: DbType) {
+        val tableExists = when (dbType) {
+            DbType.SQLITE -> sqliteTableExists(conn, "book_sources")
+            DbType.POSTGRES -> postgresTableExists(conn, "book_sources")
+        }
+        if (!tableExists) return
+
+        conn.createStatement().use { stmt ->
+            stmt.execute(CREATE_BOOK_SOURCES_SEARCH_RANK_INDEX_SQL)
+            stmt.execute(CREATE_BOOK_SOURCES_PRIVATE_RANK_INDEX_SQL)
         }
     }
 
