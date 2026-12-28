@@ -21,8 +21,11 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Concrete Legado-compatible `java` bridge bound to a single [UserSourceContext] and [HttpFetcher].
@@ -60,11 +63,16 @@ class DefaultJavaBridge(
 
     override fun connect(url: String, headerStr: String?): BridgeHttpResponse {
         val parsed = UrlTemplateBuilder.parse(url)
+        if (parsed.malformedOptions) {
+            throw IllegalArgumentException("Malformed Legado URL options block in: $url")
+        }
         val extraHeaders = LinkedHashMap<String, String>(parsed.headers)
         if (!headerStr.isNullOrBlank()) {
             extraHeaders.putAll(UrlTemplateBuilder.parseHeaderString(headerStr, currentBaseUrl))
         }
-        val resolvedUrl = UrlTemplateBuilder.resolveUrl(currentBaseUrl, parsed.urlTemplate)
+        val resolvedUrl = UrlTemplateBuilder.encodeUnsafeUrlChars(
+            UrlTemplateBuilder.resolveUrl(currentBaseUrl, parsed.urlTemplate),
+        )
         val mergedHeaders = buildRequestHeaders(extraHeaders, resolvedUrl)
         val request = HttpRequestSpec(
             url = resolvedUrl,
@@ -80,19 +88,19 @@ class DefaultJavaBridge(
     }
 
     override fun get(url: String, headers: Map<*, *>?): BridgeHttpResponse {
-        val resolved = UrlTemplateBuilder.resolveUrl(currentBaseUrl, url)
+        val resolved = UrlTemplateBuilder.encodeUnsafeUrlChars(UrlTemplateBuilder.resolveUrl(currentBaseUrl, url))
         val mergedHeaders = buildRequestHeaders(convertHeaders(headers), resolved)
         return executeHttp(HttpRequestSpec(url = resolved, method = "GET", headers = mergedHeaders))
     }
 
     override fun post(url: String, body: String?, headers: Map<*, *>?): BridgeHttpResponse {
-        val resolved = UrlTemplateBuilder.resolveUrl(currentBaseUrl, url)
+        val resolved = UrlTemplateBuilder.encodeUnsafeUrlChars(UrlTemplateBuilder.resolveUrl(currentBaseUrl, url))
         val mergedHeaders = buildRequestHeaders(convertHeaders(headers), resolved)
         return executeHttp(HttpRequestSpec(url = resolved, method = "POST", headers = mergedHeaders, body = body))
     }
 
     override fun head(url: String, headers: Map<*, *>?): BridgeHttpResponse {
-        val resolved = UrlTemplateBuilder.resolveUrl(currentBaseUrl, url)
+        val resolved = UrlTemplateBuilder.encodeUnsafeUrlChars(UrlTemplateBuilder.resolveUrl(currentBaseUrl, url))
         val mergedHeaders = buildRequestHeaders(convertHeaders(headers), resolved)
         return executeHttp(HttpRequestSpec(url = resolved, method = "HEAD", headers = mergedHeaders))
     }
@@ -113,50 +121,64 @@ class DefaultJavaBridge(
     override fun base64Decode(value: String): String = base64Decode(value, 0)
 
     override fun base64Decode(value: String, flags: Int): String {
-        requireCodecInputWithinLimit("base64Decode", value)
-        val cleaned = value.trim().replace("\r", "").replace("\n", "")
-        if (cleaned.isEmpty()) return ""
-        val decoded = if ((flags and 8) != 0 || cleaned.contains('-') || cleaned.contains('_')) {
-            Base64.getUrlDecoder().decode(padBase64(cleaned))
-        } else {
-            Base64.getDecoder().decode(padBase64(cleaned))
-        }
+        val decoded = decodeBase64Bytes("base64Decode", value, flags)
         return String(decoded, StandardCharsets.UTF_8)
     }
 
     override fun base64Decode(value: String, charset: String): String {
-        requireCodecInputWithinLimit("base64Decode", value)
-        val cleaned = value.trim().replace("\r", "").replace("\n", "")
-        if (cleaned.isEmpty()) return ""
-        val decoded = if (cleaned.contains('-') || cleaned.contains('_')) {
-            Base64.getUrlDecoder().decode(padBase64(cleaned))
-        } else {
-            Base64.getDecoder().decode(padBase64(cleaned))
-        }
+        val decoded = decodeBase64Bytes("base64Decode", value, 0)
         return String(decoded, resolveCharset(charset))
+    }
+
+    override fun base64DecodeToByteArray(str: String?): ByteArray = base64DecodeToByteArray(str, 0)
+
+    override fun base64DecodeToByteArray(str: String?, flags: Int): ByteArray {
+        if (str.isNullOrBlank()) return ByteArray(0)
+        return decodeBase64Bytes("base64DecodeToByteArray", str, flags)
     }
 
     override fun md5Encode(value: String): String {
         requireCodecInputWithinLimit("md5Encode", value)
         val digest = MessageDigest.getInstance("MD5")
             .digest(value.toByteArray(StandardCharsets.UTF_8))
-        return buildString(digest.size * 2) {
-            for (b in digest) {
-                append(HEX_DIGITS[(b.toInt() ushr 4) and 0x0F])
-                append(HEX_DIGITS[b.toInt() and 0x0F])
+        return toHexLower(digest)
+    }
+
+    override fun HMacHex(data: String, algorithm: String, key: String): String =
+        toHexLower(computeHmac("HMacHex", data, algorithm, key))
+
+    override fun HMacBase64(data: String, algorithm: String, key: String): String =
+        Base64.getEncoder().encodeToString(computeHmac("HMacBase64", data, algorithm, key))
+
+    override fun randomUUID(): String = UUID.randomUUID().toString()
+
+    override fun getWebViewUA(): String = UrlTemplateBuilder.DEFAULT_USER_AGENT
+
+    override fun toast(msg: Any?) {
+        val text = msg?.toString().orEmpty()
+        if (text.isNotEmpty()) {
+            try {
+                log("[toast] $text")
+            } catch (_: Throwable) {
+                // Safe no-op: toast must never fail source execution.
+            }
+        }
+    }
+
+    override fun longToast(msg: Any?) {
+        val text = msg?.toString().orEmpty()
+        if (text.isNotEmpty()) {
+            try {
+                log("[longToast] $text")
+            } catch (_: Throwable) {
+                // Safe no-op: longToast must never fail source execution.
             }
         }
     }
 
     override fun hexEncodeToString(value: String): String {
         requireCodecInputWithinLimit("hexEncodeToString", value)
-        val bytes = value.toByteArray(StandardCharsets.UTF_8)
-        return buildString(bytes.size * 2) {
-            for (b in bytes) {
-                append(HEX_DIGITS[(b.toInt() ushr 4) and 0x0F])
-                append(HEX_DIGITS[b.toInt() and 0x0F])
-            }
-        }
+        return toHexLower(value.toByteArray(StandardCharsets.UTF_8))
     }
 
     override fun hexDecodeToString(value: String): String {
@@ -418,6 +440,43 @@ class DefaultJavaBridge(
         return runCatching { Charset.forName(normalized) }.getOrDefault(StandardCharsets.UTF_8)
     }
 
+    private fun decodeBase64Bytes(opName: String, value: String, flags: Int): ByteArray {
+        requireCodecInputWithinLimit(opName, value)
+        val cleaned = value.trim().replace("\r", "").replace("\n", "")
+        if (cleaned.isEmpty()) return ByteArray(0)
+        return if ((flags and 8) != 0 || cleaned.contains('-') || cleaned.contains('_')) {
+            Base64.getUrlDecoder().decode(padBase64(cleaned))
+        } else {
+            Base64.getDecoder().decode(padBase64(cleaned))
+        }
+    }
+
+    private fun computeHmac(opName: String, data: String, algorithm: String, key: String): ByteArray {
+        requireCodecInputWithinLimit(opName, data)
+        requireCodecInputWithinLimit("$opName(key)", key)
+        val jcaAlgorithm = resolveHmacAlgorithm(algorithm)
+        val keyBytes = key.toByteArray(StandardCharsets.UTF_8)
+        require(keyBytes.isNotEmpty()) { "$opName key must not be empty" }
+        val mac = Mac.getInstance(jcaAlgorithm)
+        mac.init(SecretKeySpec(keyBytes, jcaAlgorithm))
+        return mac.doFinal(data.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun resolveHmacAlgorithm(rawAlgorithm: String): String {
+        val normalized = rawAlgorithm.trim().uppercase()
+            .replace("-", "")
+            .replace("_", "")
+        return ALLOWED_HMAC_ALGORITHMS[normalized]
+            ?: throw IllegalArgumentException("Unsupported HMAC algorithm: $rawAlgorithm")
+    }
+
+    private fun toHexLower(bytes: ByteArray): String = buildString(bytes.size * 2) {
+        for (b in bytes) {
+            append(HEX_DIGITS[(b.toInt() ushr 4) and 0x0F])
+            append(HEX_DIGITS[b.toInt() and 0x0F])
+        }
+    }
+
     private fun padBase64(s: String): String = when (s.length % 4) {
         2 -> "$s=="
         3 -> "$s="
@@ -427,6 +486,20 @@ class DefaultJavaBridge(
     companion object {
         const val DEFAULT_MAX_CODEC_INPUT_LENGTH: Int = 1_048_576
         private const val HEX_DIGITS = "0123456789abcdef"
+        private val ALLOWED_HMAC_ALGORITHMS: Map<String, String> = mapOf(
+            "HMACMD5" to "HmacMD5",
+            "MD5" to "HmacMD5",
+            "HMACSHA1" to "HmacSHA1",
+            "SHA1" to "HmacSHA1",
+            "HMACSHA224" to "HmacSHA224",
+            "SHA224" to "HmacSHA224",
+            "HMACSHA256" to "HmacSHA256",
+            "SHA256" to "HmacSHA256",
+            "HMACSHA384" to "HmacSHA384",
+            "SHA384" to "HmacSHA384",
+            "HMACSHA512" to "HmacSHA512",
+            "SHA512" to "HmacSHA512",
+        )
         private val DEFAULT_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm")
             .withZone(ZoneOffset.ofHours(8))
     }

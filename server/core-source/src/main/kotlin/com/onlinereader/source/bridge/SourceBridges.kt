@@ -8,6 +8,7 @@ import com.onlinereader.source.rule.InterruptibleCharSequence
 import com.onlinereader.source.rule.ParsedRule
 import com.onlinereader.source.rule.RegexTimeoutException
 import com.onlinereader.source.rule.RuleParser
+import com.onlinereader.source.url.UrlTemplateBuilder
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
@@ -219,11 +220,26 @@ interface JavaBridge {
     fun base64Encode(value: String, flags: Int): String = base64Encode(value)
     fun base64Decode(value: String, flags: Int): String = base64Decode(value)
     fun base64Decode(value: String, charset: String): String = base64Decode(value)
+    fun base64DecodeToByteArray(str: String?): ByteArray = ByteArray(0)
+    fun base64DecodeToByteArray(str: String?, flags: Int): ByteArray = base64DecodeToByteArray(str)
 
     fun md5Encode16(value: String): String {
         val full = md5Encode(value)
         return if (full.length >= 24) full.substring(8, 24) else full
     }
+
+    fun HMacHex(data: String, algorithm: String, key: String): String =
+        throw UnsupportedOperationException("HMacHex is not implemented by this JavaBridge")
+
+    fun HMacBase64(data: String, algorithm: String, key: String): String =
+        throw UnsupportedOperationException("HMacBase64 is not implemented by this JavaBridge")
+
+    fun randomUUID(): String = java.util.UUID.randomUUID().toString()
+
+    fun getWebViewUA(): String = UrlTemplateBuilder.DEFAULT_USER_AGENT
+
+    fun toast(msg: Any?): Unit = Unit
+    fun longToast(msg: Any?): Unit = Unit
 
     fun hexEncodeToString(value: String): String =
         throw UnsupportedOperationException("hexEncodeToString is not implemented by this JavaBridge")

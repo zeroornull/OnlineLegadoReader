@@ -63,6 +63,7 @@ object SandboxClassShutter : ClassShutter {
         "java.lang.Boolean",
         "java.lang.Character",
         "java.lang.Math",
+        "[B",
         "java.util.List",
         "java.util.ArrayList",
         "java.util.LinkedList",
