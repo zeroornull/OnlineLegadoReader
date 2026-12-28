@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { chapterCache, type CacheStats } from '../services/chapterCache'
+import { formatFontFormatLabel } from '../services/customFontStore'
 import {
+  FONT_FAMILY_CSS,
+  READER_FONT_OPTIONS,
   READER_THEMES,
   useReaderPrefsStore,
   type ReaderFontFamily,
@@ -20,12 +23,33 @@ const emit = defineEmits<{
 const prefs = useReaderPrefsStore()
 const cacheStats = ref<CacheStats | null>(null)
 const clearing = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 
-const fontOptions: ReadonlyArray<{ id: ReaderFontFamily; label: string }> = [
-  { id: 'serif', label: '衬线' },
-  { id: 'sans', label: '无衬线' },
-  { id: 'mono', label: '等宽' },
-]
+const visibleFontOptions = computed(() =>
+  READER_FONT_OPTIONS.filter(
+    (opt) => !opt.isCustom || prefs.customFontMeta !== null || prefs.fontFamily === 'custom',
+  ),
+)
+
+function fontChipPreviewStyle(id: ReaderFontFamily): { fontFamily: string } {
+  if (id === 'wenkai' && prefs.wenkaiStatus !== 'loaded') {
+    return { fontFamily: FONT_FAMILY_CSS.kaiti }
+  }
+  return { fontFamily: FONT_FAMILY_CSS[id] }
+}
+
+function openFontPicker() {
+  if (prefs.customFontBusy) return
+  fileInputRef.value?.click()
+}
+
+async function handleFontFileChange(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  await prefs.uploadCustomFont(file)
+}
 
 async function refreshStats() {
   cacheStats.value = await chapterCache.stats()
@@ -51,7 +75,10 @@ function handleKeydown(ev: KeyboardEvent) {
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) void refreshStats()
+    if (isOpen) {
+      void refreshStats()
+      void prefs.refreshCustomFontMeta()
+    }
   },
 )
 
@@ -119,19 +146,89 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
             </div>
 
             <!-- Font family -->
-            <div class="setting-row">
-              <span class="setting-label">字体</span>
-              <div class="segmented">
+            <div class="setting-row setting-row-stack">
+              <div class="row" style="justify-content: space-between; width: 100%; gap: 8px">
+                <span class="setting-label" style="min-width: 0">字体</span>
+                <span
+                  v-if="prefs.fontFamily === 'wenkai' && prefs.wenkaiStatus === 'loading'"
+                  class="font-status-hint"
+                >
+                  加载中…
+                </span>
+                <span
+                  v-else-if="prefs.fontFamily === 'wenkai' && prefs.wenkaiStatus === 'loaded'"
+                  class="font-status-hint font-status-ok"
+                >
+                  已就绪（离线可用）
+                </span>
+                <span
+                  v-else-if="prefs.fontFamily === 'wenkai' && prefs.wenkaiStatus === 'error'"
+                  class="font-status-hint font-status-err"
+                >
+                  {{ prefs.wenkaiError || '加载失败，已回退到系统楷体' }}
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    style="margin-left: 6px"
+                    @click="prefs.ensureWenKaiLoaded(true)"
+                  >
+                    重试
+                  </button>
+                </span>
+              </div>
+
+              <div class="font-grid" role="radiogroup" aria-label="阅读字体">
                 <button
-                  v-for="opt in fontOptions"
+                  v-for="opt in visibleFontOptions"
                   :key="opt.id"
                   type="button"
+                  role="radio"
+                  :aria-checked="prefs.fontFamily === opt.id"
+                  class="font-chip"
                   :class="{ active: prefs.fontFamily === opt.id }"
+                  :style="fontChipPreviewStyle(opt.id)"
                   @click="prefs.fontFamily = opt.id"
                 >
                   {{ opt.label }}
                 </button>
               </div>
+
+              <div class="font-custom-row">
+                <input
+                  ref="fileInputRef"
+                  type="file"
+                  accept=".ttf,.otf,.woff2,.woff"
+                  class="sr-only-input"
+                  aria-label="上传自定义字体文件"
+                  @change="handleFontFileChange"
+                />
+                <button
+                  type="button"
+                  class="btn-ghost btn-xs"
+                  :disabled="prefs.customFontBusy"
+                  @click="openFontPicker"
+                >
+                  {{ prefs.customFontBusy ? '处理中…' : '上传字体 (.ttf/.otf/.woff2)' }}
+                </button>
+                <div v-if="prefs.customFontMeta" class="font-custom-meta">
+                  <span class="font-custom-name ellipsis" :title="prefs.customFontMeta.name">
+                    {{ prefs.customFontMeta.name }} · {{ formatFontFormatLabel(prefs.customFontMeta.format) }} · {{ formatSize(prefs.customFontMeta.size) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    style="color: var(--danger)"
+                    :disabled="prefs.customFontBusy"
+                    @click="prefs.removeCustomFont()"
+                  >
+                    移除自定义字体
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="prefs.customFontError" class="font-status-hint font-status-err" role="alert" style="margin: 0">
+                {{ prefs.customFontError }}
+              </p>
             </div>
 
             <!-- Font size -->

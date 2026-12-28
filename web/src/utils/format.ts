@@ -497,13 +497,26 @@ export function computeCacheRangePreview(input: CacheRangePreviewInput): CacheRa
     }
   }
   if (input.mode === 'ALL_UNCACHED') {
+    const rawStart = Number.isFinite(input.startIndex) ? Math.max(0, Math.trunc(input.startIndex)) : 0
+    const start = total > 0 ? Math.min(rawStart, Math.max(0, total - 1)) : rawStart
     const cached = Math.min(total, nonNegInt(input.cachedCount ?? 0))
     const remaining = Math.max(0, total - cached)
+    if (total > 0) {
+      return {
+        startIndex: start,
+        endIndex: total,
+        plannedCount: remaining,
+        label:
+          start > 0
+            ? `优先从第 ${start + 1} 章往后，再补齐前面（约 ${remaining} 章）`
+            : `全部未缓存（约 ${remaining} 章）`,
+      }
+    }
     return {
-      startIndex: 0,
-      endIndex: total,
-      plannedCount: remaining,
-      label: total > 0 ? `全部未缓存（约 ${remaining} 章）` : '全部未缓存',
+      startIndex: start,
+      endIndex: 0,
+      plannedCount: 0,
+      label: start > 0 ? `优先从第 ${start + 1} 章往后，再补齐前面` : '全部未缓存',
     }
   }
   const rawStart = Number.isFinite(input.startIndex) ? Math.max(0, Math.trunc(input.startIndex)) : 0
