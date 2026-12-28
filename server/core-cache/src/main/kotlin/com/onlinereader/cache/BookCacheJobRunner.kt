@@ -9,13 +9,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class BookCacheJobStatus(
@@ -31,6 +34,10 @@ data class BookCacheJobStatus(
     val startedAt: Long,
     val finishedAt: Long?,
     val errorMessage: String?,
+    val currentConcurrency: Int = 0,
+    val rateLimited: Boolean = false,
+    val cooldownRemainingMs: Long = 0L,
+    val failedIndices: List<Int> = emptyList(),
 )
 
 enum class BookCacheOutcome {
@@ -43,9 +50,11 @@ enum class BookCacheOutcome {
  * Thread-safe, coroutine-based cancellable runner for whole-book offline cache jobs.
  *
  * - Strictly one active job per `jobKey` (e.g. `"u:${userId}:b:${bookId}"`).
- * - Bounds concurrent item execution via [Semaphore] (`concurrency.coerceIn(1, 4)`),
- *   acquiring permits before launching child coroutines so large books never materialize
- *   thousands of waiting coroutines.
+ * - Bounds concurrent item execution dynamically (`1..4`) before launching child coroutines
+ *   so large books never materialize thousands of waiting coroutines and AIMD drops/ramps
+ *   take effect live during an active job.
+ * - Captures up to [MAX_FAILED_INDICES] distinct failed item indices when `itemIndexExtractor`
+ *   is provided, and surfaces live throttle state via `throttleStatusProvider`.
  * - Retains at most [maxCompletedJobs] finished job snapshots (evicting oldest-first) so
  *   clients can poll final counts without unbounded memory growth.
  * - Propagates [CancellationException] cleanly and supports graceful shutdown via
@@ -66,6 +75,9 @@ class BookCacheJobRunner(
         @Volatile var status: BookCacheJobStatus,
         @Volatile var job: Job? = null,
         @Volatile var completedSeq: Long = 0L,
+        val failedIndices: MutableList<Int> = ArrayList(),
+        val maxConcurrencyProvider: (() -> Int)? = null,
+        val throttleStatusProvider: (() -> Pair<Boolean, Long>)? = null,
     )
 
     private val supervisor = SupervisorJob()
@@ -78,13 +90,22 @@ class BookCacheJobRunner(
      * Launches a cancellable background cache job for [jobKey] over [items].
      *
      * Returns `null` if the runner is closed or if a job is already active for [jobKey].
-     * Effective concurrency is clamped to `1..4`. Non-cancellation exceptions thrown by
-     * [itemRunner] are recorded as [BookCacheOutcome.FAILED] so remaining items continue.
+     * Effective concurrency is clamped to `1..4`. When [maxConcurrencyProvider] is provided,
+     * it is polled before launching each item slot so live concurrency drops and ramp-ups take
+     * effect without restarting the job. When [itemIndexExtractor] is provided, up to
+     * [MAX_FAILED_INDICES] distinct failed indices are recorded in
+     * [BookCacheJobStatus.failedIndices]. When [throttleStatusProvider] is provided, [status]
+     * populates [BookCacheJobStatus.rateLimited] and [BookCacheJobStatus.cooldownRemainingMs]
+     * while the job is running. Non-cancellation exceptions thrown by [itemRunner] are recorded
+     * as [BookCacheOutcome.FAILED] so remaining items continue.
      */
     fun <T> start(
         jobKey: String,
         items: List<T>,
         concurrency: Int = DEFAULT_CONCURRENCY,
+        maxConcurrencyProvider: (() -> Int)? = null,
+        itemIndexExtractor: ((T) -> Int)? = null,
+        throttleStatusProvider: (() -> Pair<Boolean, Long>)? = null,
         itemRunner: suspend (T) -> BookCacheOutcome,
     ): BookCacheJobStatus? {
         require(jobKey.isNotBlank()) { "jobKey must not be blank" }
@@ -92,6 +113,13 @@ class BookCacheJobRunner(
 
         val workItems = items.toList()
         val boundedConcurrency = concurrency.coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY)
+        val effectiveConcurrencyProvider: () -> Int = if (maxConcurrencyProvider != null) {
+            { maxConcurrencyProvider().coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY) }
+        } else {
+            { boundedConcurrency }
+        }
+        val initialConcurrency = effectiveConcurrencyProvider()
+        val initialThrottle = throttleStatusProvider?.invoke()
         val initialStatus = BookCacheJobStatus(
             jobKey = jobKey,
             jobId = UUID.randomUUID().toString(),
@@ -105,9 +133,17 @@ class BookCacheJobRunner(
             startedAt = clockMs(),
             finishedAt = null,
             errorMessage = null,
+            currentConcurrency = initialConcurrency,
+            rateLimited = initialThrottle?.first ?: false,
+            cooldownRemainingMs = (initialThrottle?.second ?: 0L).coerceAtLeast(0L),
+            failedIndices = emptyList(),
         )
 
-        val state = JobState(status = initialStatus)
+        val state = JobState(
+            status = initialStatus,
+            maxConcurrencyProvider = maxConcurrencyProvider,
+            throttleStatusProvider = throttleStatusProvider,
+        )
         var accepted = false
         jobs.compute(jobKey) { _, existing ->
             val existingBusy = existing != null && synchronized(existing.lock) {
@@ -134,11 +170,40 @@ class BookCacheJobRunner(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (workItems.isNotEmpty()) {
-                    val semaphore = Semaphore(boundedConcurrency)
+                    val inFlight = AtomicInteger(0)
+                    val slotFreed = Channel<Unit>(Channel.CONFLATED)
+
+                    suspend fun acquireDynamicSlot(): Int {
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val limit = effectiveConcurrencyProvider()
+                            val cur = inFlight.get()
+                            if (cur < limit) {
+                                if (inFlight.compareAndSet(cur, cur + 1)) {
+                                    return limit
+                                }
+                                continue
+                            }
+                            withTimeoutOrNull(CONCURRENCY_POLL_INTERVAL_MS) {
+                                slotFreed.receive()
+                            }
+                        }
+                    }
+
+                    fun releaseDynamicSlot() {
+                        inFlight.decrementAndGet()
+                        slotFreed.trySend(Unit)
+                    }
+
                     coroutineScope {
                         for (item in workItems) {
                             ensureActive()
-                            semaphore.acquire()
+                            val activeLimit = acquireDynamicSlot()
+                            synchronized(state.lock) {
+                                if (!state.status.cancelled && state.status.currentConcurrency != activeLimit) {
+                                    state.status = state.status.copy(currentConcurrency = activeLimit)
+                                }
+                            }
                             val child = try {
                                 launch {
                                     ensureActive()
@@ -150,22 +215,44 @@ class BookCacheJobRunner(
                                         BookCacheOutcome.FAILED
                                     }
                                     ensureActive()
+                                    val failedIdx = if (outcome == BookCacheOutcome.FAILED && itemIndexExtractor != null) {
+                                        try {
+                                            itemIndexExtractor(item)
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    } else {
+                                        null
+                                    }
                                     synchronized(state.lock) {
                                         if (state.status.cancelled) return@launch
                                         val cur = state.status
+                                        val nextFailedIndices = if (
+                                            failedIdx != null &&
+                                            state.failedIndices.size < MAX_FAILED_INDICES &&
+                                            !state.failedIndices.contains(failedIdx)
+                                        ) {
+                                            state.failedIndices.add(failedIdx)
+                                            state.failedIndices.toList()
+                                        } else {
+                                            cur.failedIndices
+                                        }
                                         state.status = cur.copy(
                                             processed = cur.processed + 1,
                                             cached = cur.cached + if (outcome == BookCacheOutcome.CACHED) 1 else 0,
                                             skipped = cur.skipped + if (outcome == BookCacheOutcome.SKIPPED) 1 else 0,
                                             failed = cur.failed + if (outcome == BookCacheOutcome.FAILED) 1 else 0,
+                                            failedIndices = nextFailedIndices,
                                         )
                                     }
                                 }
                             } catch (t: Throwable) {
-                                semaphore.release()
+                                releaseDynamicSlot()
                                 throw t
                             }
-                            child.invokeOnCompletion { semaphore.release() }
+                            child.invokeOnCompletion { releaseDynamicSlot() }
                         }
                     }
                 }
@@ -174,6 +261,9 @@ class BookCacheJobRunner(
                         state.status = state.status.copy(
                             running = false,
                             finishedAt = clockMs(),
+                            currentConcurrency = 0,
+                            rateLimited = false,
+                            cooldownRemainingMs = 0L,
                         )
                         if (state.completedSeq == 0L) {
                             state.completedSeq = completionSeq.incrementAndGet()
@@ -191,6 +281,9 @@ class BookCacheJobRunner(
                             running = false,
                             finishedAt = clockMs(),
                             errorMessage = raw?.take(MAX_ERROR_LENGTH),
+                            currentConcurrency = 0,
+                            rateLimited = false,
+                            cooldownRemainingMs = 0L,
                         )
                         if (state.completedSeq == 0L) {
                             state.completedSeq = completionSeq.incrementAndGet()
@@ -207,6 +300,9 @@ class BookCacheJobRunner(
                         running = false,
                         cancelled = true,
                         finishedAt = state.status.finishedAt ?: clockMs(),
+                        currentConcurrency = 0,
+                        rateLimited = false,
+                        cooldownRemainingMs = 0L,
                     )
                     if (state.completedSeq == 0L) {
                         state.completedSeq = completionSeq.incrementAndGet()
@@ -227,6 +323,9 @@ class BookCacheJobRunner(
                             running = false,
                             cancelled = job.isCancelled || state.status.cancelled,
                             finishedAt = state.status.finishedAt ?: clockMs(),
+                            currentConcurrency = 0,
+                            rateLimited = false,
+                            cooldownRemainingMs = 0L,
                         )
                         if (state.completedSeq == 0L) {
                             state.completedSeq = completionSeq.incrementAndGet()
@@ -244,7 +343,25 @@ class BookCacheJobRunner(
         return initialStatus
     }
 
-    fun status(jobKey: String): BookCacheJobStatus? = jobs[jobKey]?.status
+    fun status(jobKey: String): BookCacheJobStatus? {
+        val state = jobs[jobKey] ?: return null
+        val snap = state.status
+        if (!snap.running) {
+            return snap
+        }
+        val liveConcurrency = state.maxConcurrencyProvider
+            ?.invoke()
+            ?.coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY)
+            ?: snap.currentConcurrency
+        val throttle = state.throttleStatusProvider?.invoke()
+        val liveRateLimited = throttle?.first ?: false
+        val liveCooldownRemainingMs = (throttle?.second ?: 0L).coerceAtLeast(0L)
+        return snap.copy(
+            currentConcurrency = liveConcurrency,
+            rateLimited = liveRateLimited,
+            cooldownRemainingMs = liveCooldownRemainingMs,
+        )
+    }
 
     /**
      * Requests cancellation of the active job for [jobKey].
@@ -261,6 +378,9 @@ class BookCacheJobRunner(
                 running = false,
                 cancelled = true,
                 finishedAt = clockMs(),
+                currentConcurrency = 0,
+                rateLimited = false,
+                cooldownRemainingMs = 0L,
             )
             if (state.completedSeq == 0L) {
                 state.completedSeq = completionSeq.incrementAndGet()
@@ -286,6 +406,9 @@ class BookCacheJobRunner(
                         running = false,
                         cancelled = true,
                         finishedAt = clockMs(),
+                        currentConcurrency = 0,
+                        rateLimited = false,
+                        cooldownRemainingMs = 0L,
                     )
                     if (state.completedSeq == 0L) {
                         state.completedSeq = completionSeq.incrementAndGet()
@@ -308,6 +431,9 @@ class BookCacheJobRunner(
                             running = false,
                             cancelled = true,
                             finishedAt = clockMs(),
+                            currentConcurrency = 0,
+                            rateLimited = false,
+                            cooldownRemainingMs = 0L,
                         )
                         if (state.completedSeq == 0L) {
                             state.completedSeq = completionSeq.incrementAndGet()
@@ -327,6 +453,9 @@ class BookCacheJobRunner(
                     running = false,
                     cancelled = true,
                     finishedAt = state.status.finishedAt ?: clockMs(),
+                    currentConcurrency = 0,
+                    rateLimited = false,
+                    cooldownRemainingMs = 0L,
                 )
                 if (state.completedSeq == 0L) {
                     state.completedSeq = completionSeq.incrementAndGet()
@@ -367,6 +496,8 @@ class BookCacheJobRunner(
         const val MAX_CONCURRENCY: Int = 4
         const val DEFAULT_CONCURRENCY: Int = 2
         const val MAX_ERROR_LENGTH: Int = 400
+        const val MAX_FAILED_INDICES: Int = 200
         const val DEFAULT_MAX_COMPLETED_JOBS: Int = 200
+        private const val CONCURRENCY_POLL_INTERVAL_MS: Long = 50L
     }
 }

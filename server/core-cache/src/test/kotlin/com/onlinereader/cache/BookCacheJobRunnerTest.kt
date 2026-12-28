@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -229,5 +230,180 @@ class BookCacheJobRunnerTest {
         runner.closeAndJoin()
         withTimeout(2_000L) { inFlightCancelled.await() }
         assertNull(runner.start("u:1:b:after-close", listOf(1)) { BookCacheOutcome.CACHED })
+    }
+
+    @Test
+    fun `dynamic maxConcurrencyProvider enforces live drop from 4 to 1 and ramp back up to 4`() = runBlocking {
+        val runner = BookCacheJobRunner()
+        try {
+            val dynamicLimit = AtomicInteger(99) // Clamped to MAX_CONCURRENCY (4)
+            val active = AtomicInteger(0)
+            val phase1AllEntered = CompletableDeferred<Unit>()
+            val phase1Release = CompletableDeferred<Unit>()
+            val phase2Entered = AtomicInteger(0)
+            val phase2MaxActive = AtomicInteger(0)
+            val phase3Item6Entered = CompletableDeferred<Unit>()
+            val phase3FourConcurrent = CompletableDeferred<Unit>()
+            val phase3Release = CompletableDeferred<Unit>()
+
+            val items = (0 until 10).toList()
+            val started = runner.start(
+                jobKey = "u:1:b:dyn",
+                items = items,
+                concurrency = 4,
+                maxConcurrencyProvider = { dynamicLimit.get() },
+            ) { idx ->
+                val cur = active.incrementAndGet()
+                try {
+                    when (idx) {
+                        in 0..3 -> {
+                            if (cur == 4) {
+                                phase1AllEntered.complete(Unit)
+                            }
+                            phase1Release.await()
+                        }
+                        in 4..5 -> {
+                            phase2MaxActive.accumulateAndGet(cur, ::maxOf)
+                            phase2Entered.incrementAndGet()
+                            delay(80L)
+                        }
+                        6 -> {
+                            phase3Item6Entered.complete(Unit)
+                            phase3Release.await()
+                        }
+                        else -> {
+                            if (cur == 4) {
+                                phase3FourConcurrent.complete(Unit)
+                            }
+                            phase3Release.await()
+                        }
+                    }
+                    BookCacheOutcome.CACHED
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+            assertNotNull(started)
+            assertEquals(4, started.currentConcurrency)
+
+            // Phase 1: 4 items run concurrently while limit=99 (clamped to 4).
+            withTimeout(2_000L) { phase1AllEntered.await() }
+            assertEquals(4, runner.status("u:1:b:dyn")?.currentConcurrency)
+
+            // Drop limit to 0 (clamped to 1) while items 0..3 are still running.
+            dynamicLimit.set(0)
+            assertEquals(1, runner.status("u:1:b:dyn")?.currentConcurrency)
+            phase1Release.complete(Unit)
+
+            // Phase 2: items 4 and 5 must execute strictly sequentially (maxActive == 1).
+            withTimeout(2_000L) { phase3Item6Entered.await() }
+            assertEquals(2, phase2Entered.get())
+            assertEquals(1, phase2MaxActive.get())
+
+            // Phase 3: ramp back up from 1 -> 4 while item 6 is still blocked; items 7..9 must join concurrently.
+            dynamicLimit.set(4)
+            assertEquals(4, runner.status("u:1:b:dyn")?.currentConcurrency)
+            withTimeout(2_000L) { phase3FourConcurrent.await() }
+            phase3Release.complete(Unit)
+
+            val done = awaitFinished(runner, "u:1:b:dyn")
+            assertEquals(10, done.processed)
+            assertEquals(10, done.cached)
+            assertEquals(0, done.currentConcurrency)
+        } finally {
+            runner.closeAndJoin()
+        }
+    }
+
+    @Test
+    fun `captures exact failedIndices capped at 200 without duplicates`() = runBlocking {
+        val runner = BookCacheJobRunner()
+        try {
+            // Exact indices + exception failures + duplicate index dedup.
+            val smallItems = listOf(10, 12, 12, 15, 18, 22)
+            assertNotNull(
+                runner.start(
+                    jobKey = "u:1:b:fail-small",
+                    items = smallItems,
+                    concurrency = 1,
+                    itemIndexExtractor = { it },
+                ) { idx ->
+                    when (idx) {
+                        12 -> BookCacheOutcome.FAILED
+                        15 -> BookCacheOutcome.SKIPPED
+                        18 -> throw IllegalStateException("upstream error")
+                        else -> BookCacheOutcome.CACHED
+                    }
+                },
+            )
+            val smallDone = awaitFinished(runner, "u:1:b:fail-small")
+            assertEquals(3, smallDone.failed)
+            assertEquals(1, smallDone.skipped)
+            assertEquals(2, smallDone.cached)
+            assertEquals(listOf(12, 18), smallDone.failedIndices)
+
+            // Cap at 200 when more than 200 distinct items fail.
+            val manyItems = (0 until 260).toList()
+            assertNotNull(
+                runner.start(
+                    jobKey = "u:1:b:fail-many",
+                    items = manyItems,
+                    concurrency = 4,
+                    itemIndexExtractor = { it },
+                ) { BookCacheOutcome.FAILED },
+            )
+            val manyDone = awaitFinished(runner, "u:1:b:fail-many")
+            assertEquals(260, manyDone.failed)
+            assertEquals(BookCacheJobRunner.MAX_FAILED_INDICES, manyDone.failedIndices.size)
+            assertEquals(manyDone.failedIndices.size, manyDone.failedIndices.toSet().size)
+            assertTrue(manyDone.failedIndices.all { it in 0 until 260 })
+        } finally {
+            runner.closeAndJoin()
+        }
+    }
+
+    @Test
+    fun `throttleStatusProvider surfaces rateLimited and clamped cooldownRemainingMs while running`() = runBlocking {
+        val runner = BookCacheJobRunner()
+        try {
+            val throttle = AtomicReference(false to 0L)
+            val entered = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+
+            val started = runner.start(
+                jobKey = "u:1:b:throttle",
+                items = listOf(1),
+                concurrency = 1,
+                throttleStatusProvider = { throttle.get() },
+            ) {
+                entered.complete(Unit)
+                gate.await()
+                BookCacheOutcome.CACHED
+            }
+            assertNotNull(started)
+            assertFalse(started.rateLimited)
+            assertEquals(0L, started.cooldownRemainingMs)
+
+            withTimeout(2_000L) { entered.await() }
+            throttle.set(true to 4_200L)
+            val midStatus = runner.status("u:1:b:throttle")
+            assertNotNull(midStatus)
+            assertTrue(midStatus.rateLimited)
+            assertEquals(4_200L, midStatus.cooldownRemainingMs)
+
+            throttle.set(true to -50L)
+            val clampedStatus = runner.status("u:1:b:throttle")
+            assertNotNull(clampedStatus)
+            assertTrue(clampedStatus.rateLimited)
+            assertEquals(0L, clampedStatus.cooldownRemainingMs)
+
+            gate.complete(Unit)
+            val done = awaitFinished(runner, "u:1:b:throttle")
+            assertFalse(done.rateLimited)
+            assertEquals(0L, done.cooldownRemainingMs)
+            assertEquals(0, done.currentConcurrency)
+        } finally {
+            runner.closeAndJoin()
+        }
     }
 }
