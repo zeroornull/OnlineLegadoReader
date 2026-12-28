@@ -737,3 +737,42 @@ data class ArchiveBookResponse(
     val fallbackChapters: Int,
     val format: String,
 )
+
+// ---------- Phase 7: In-Place Offline Book Cache DTOs ----------
+
+@Serializable
+data class StartBookCacheRequest(
+    val startIndex: Int = 0,
+    val mode: String = "AFTER",
+    val count: Int? = null,
+)
+
+@Serializable
+data class BookCacheJobStatusDto(
+    val jobKey: String,
+    val jobId: String,
+    val running: Boolean,
+    val cancelled: Boolean,
+    val total: Int,
+    val processed: Int,
+    val cached: Int,
+    val skipped: Int,
+    val failed: Int,
+    val startedAt: Long,
+    val finishedAt: Long? = null,
+    val errorMessage: String? = null,
+)
+
+@Serializable
+data class BookCacheStatusResponse(
+    val bookId: Long,
+    val cachedCount: Int,
+    val pinnedCount: Int,
+    val totalCount: Int,
+    val job: BookCacheJobStatusDto? = null,
+)
+
+@Serializable
+data class ClearBookCacheResponse(
+    val unpinnedCount: Int,
+)

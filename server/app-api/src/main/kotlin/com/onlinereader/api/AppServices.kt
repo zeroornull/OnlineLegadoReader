@@ -2,6 +2,7 @@ package com.onlinereader.api
 
 import com.github.benmanes.caffeine.cache.Cache
 import com.github.benmanes.caffeine.cache.Caffeine
+import com.onlinereader.cache.BookCacheJobRunner
 import com.onlinereader.cache.CachedChapter
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.ChapterPrefetcher
@@ -348,6 +349,8 @@ class AppServices(
 
     val fullPoolProbeRunner: FullPoolProbeRunner = FullPoolProbeRunner()
 
+    val bookCacheJobRunner: BookCacheJobRunner = BookCacheJobRunner()
+
     /**
      * Invalidates cached search batches affected by mutations in [scope].
      * PUBLIC changes clear all entries because mixed user-scoped entries also include PUBLIC sources.
@@ -574,6 +577,7 @@ class AppServices(
         closeQuietly { maintenanceScope.cancel() }
         closeQuietly { subscriptionSyncScheduler.close() }
         closeQuietly { fullPoolProbeRunner.close() }
+        closeQuietly { bookCacheJobRunner.close() }
         closeQuietly { sourceProbeScheduler.close() }
         closeQuietly { bookUpdateScheduler.close() }
         closeQuietly { chapterPrefetcher.close() }

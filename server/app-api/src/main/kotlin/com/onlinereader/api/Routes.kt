@@ -116,7 +116,8 @@ internal data class OnlineBookContext(
     val bookId: Long,
     val bookUrl: String,
     val sourceRow: ResultRow,
-    val parsedSource: BookSource,
+    val parsedSource: BookSource?,
+    val sourceEnabled: Boolean,
     val cacheScope: CacheScope,
     val cacheSourceKey: String,
 )
@@ -219,7 +220,11 @@ fun Route.registerApiRoutes(services: AppServices) {
         return row
     }
 
-    suspend fun resolveOnlineBookContext(bookRow: ResultRow, principal: AuthPrincipal): OnlineBookContext {
+    suspend fun resolveOnlineBookContext(
+        bookRow: ResultRow,
+        principal: AuthPrincipal,
+        requireEnabled: Boolean = true,
+    ): OnlineBookContext {
         val bookId = bookRow[BooksTable.id]
         val bookUrl = bookRow[BooksTable.bookUrl]?.takeIf { it.isNotBlank() }
             ?: throw AuthException(400, "Online book is missing bookUrl")
@@ -236,14 +241,22 @@ fun Route.registerApiRoutes(services: AppServices) {
         if (scopeStr == "PRIVATE" && sourceOwnerId != principal.userId) {
             throw AuthException(403, "Book source belongs to another user")
         }
-        if (!sourceRow[BookSourcesTable.enabled]) {
+        val sourceEnabled = sourceRow[BookSourcesTable.enabled]
+        if (requireEnabled && !sourceEnabled) {
             throw AuthException(400, "Book source is disabled")
         }
 
-        val parsed = try {
-            BookSourceParser.parseSingle(sourceRow[BookSourcesTable.rawJson])
-        } catch (_: Exception) {
-            throw AuthException(400, "Book source definition is invalid")
+        val parsed = if (requireEnabled || sourceEnabled) {
+            try {
+                BookSourceParser.parseSingle(sourceRow[BookSourcesTable.rawJson])
+            } catch (_: Exception) {
+                if (requireEnabled) {
+                    throw AuthException(400, "Book source definition is invalid")
+                }
+                null
+            }
+        } else {
+            null
         }
         val cacheScope = if (scopeStr == "PUBLIC") CacheScope.PUBLIC else CacheScope.PRIVATE
         val cacheSourceKey = "${sourceRow[BookSourcesTable.id]}:${sourceRow[BookSourcesTable.sourceHash].take(12)}"
@@ -252,22 +265,31 @@ fun Route.registerApiRoutes(services: AppServices) {
             bookUrl = bookUrl,
             sourceRow = sourceRow,
             parsedSource = parsed,
+            sourceEnabled = sourceEnabled,
             cacheScope = cacheScope,
             cacheSourceKey = cacheSourceKey,
         )
     }
 
-    suspend fun loadOrFetchOnlineToc(ctx: OnlineBookContext, principal: AuthPrincipal): CachedToc {
-        val tocKey = ChapterCacheKey.tocKey(
+    fun buildTocCacheKey(ctx: OnlineBookContext, userId: Long): String =
+        ChapterCacheKey.tocKey(
             scope = ctx.cacheScope,
             sourceId = ctx.cacheSourceKey,
             bookKey = ctx.bookUrl,
-            userId = if (ctx.cacheScope == CacheScope.PRIVATE) principal.userId.toString() else null,
+            userId = if (ctx.cacheScope == CacheScope.PRIVATE) userId.toString() else null,
         )
+
+    suspend fun loadOrFetchOnlineToc(ctx: OnlineBookContext, principal: AuthPrincipal): CachedToc {
+        val tocKey = buildTocCacheKey(ctx, principal.userId)
         services.chapterCache.getToc(tocKey)?.let { return it }
 
         return services.tocSingleFlight.execute(tocKey) {
             services.chapterCache.getToc(tocKey)?.let { return@execute it }
+            if (!ctx.sourceEnabled) {
+                throw AuthException(400, "Book source is disabled")
+            }
+            val parsedSource = ctx.parsedSource
+                ?: throw AuthException(400, "Book source definition is invalid")
 
             val started = System.currentTimeMillis()
             val sourceIdLong = ctx.sourceRow[BookSourcesTable.id]
@@ -278,16 +300,16 @@ fun Route.registerApiRoutes(services: AppServices) {
                         sourceId = sourceIdLong,
                         sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
                     )
-                    val bookInfo = if (ctx.parsedSource.ruleBookInfo != null) {
+                    val bookInfo = if (parsedSource.ruleBookInfo != null) {
                         runCatching {
-                            services.bookSourceRunner.getBookInfo(ctx.parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
+                            services.bookSourceRunner.getBookInfo(parsedSource, ctx.bookUrl, userCtx, services.httpFetcher)
                         }.getOrNull()
                     } else {
                         null
                     }
                     val tocUrl = bookInfo?.tocUrl?.takeIf { it.isNotBlank() } ?: ctx.bookUrl
                     val chapterItems = services.bookSourceRunner.getChapterList(
-                        source = ctx.parsedSource,
+                        source = parsedSource,
                         tocUrl = tocUrl,
                         userCtx = userCtx,
                         fetcher = services.httpFetcher,
@@ -368,6 +390,11 @@ fun Route.registerApiRoutes(services: AppServices) {
         cacheKey: String,
         userId: Long,
     ): CachedChapter {
+        if (!ctx.sourceEnabled) {
+            throw AuthException(400, "Book source is disabled")
+        }
+        val parsedSource = ctx.parsedSource
+            ?: throw AuthException(400, "Book source definition is invalid")
         val started = System.currentTimeMillis()
         val sourceIdLong = ctx.sourceRow[BookSourcesTable.id]
         try {
@@ -379,7 +406,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     sourceUrl = ctx.sourceRow[BookSourcesTable.sourceUrl],
                 )
                 services.bookSourceRunner.getChapterContent(
-                    source = ctx.parsedSource,
+                    source = parsedSource,
                     chapterUrl = entry.url,
                     userCtx = userCtx,
                     fetcher = services.httpFetcher,
@@ -1675,13 +1702,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                         }
                     }
                     "ONLINE" -> runCatching {
-                        val ctx = resolveOnlineBookContext(row, principal)
-                        val tocKey = ChapterCacheKey.tocKey(
-                            scope = ctx.cacheScope,
-                            sourceId = ctx.cacheSourceKey,
-                            bookKey = ctx.bookUrl,
-                            userId = if (ctx.cacheScope == CacheScope.PRIVATE) principal.userId.toString() else null,
-                        )
+                        val ctx = resolveOnlineBookContext(row, principal, requireEnabled = false)
+                        val tocKey = buildTocCacheKey(ctx, principal.userId)
                         services.chapterCache.getToc(tocKey)?.chapters?.size
                     }.getOrNull()
                     else -> null
@@ -1733,7 +1755,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     }
 
                     "ONLINE" -> {
-                        val ctx = resolveOnlineBookContext(row, principal)
+                        val ctx = resolveOnlineBookContext(row, principal, requireEnabled = false)
                         val toc = loadOrFetchOnlineToc(ctx, principal)
                         dbQuery(db) {
                             BookshelfItemsTable.update({
@@ -1790,7 +1812,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                         val fallbackParam = call.request.queryParameters["fallback"]?.trim()?.lowercase()
                         val allowFallback = fallbackParam != "false" && fallbackParam != "0"
 
-                        val ctx = resolveOnlineBookContext(row, principal)
+                        val ctx = resolveOnlineBookContext(row, principal, requireEnabled = false)
                         val toc = loadOrFetchOnlineToc(ctx, principal)
                         val entry = toc.chapters.getOrNull(idx)
                             ?: throw AuthException(404, "Chapter not found")
@@ -1805,11 +1827,14 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                         var servedFromCache = true
                         var primaryError: Exception? = null
-                        val cachedChapter = services.chapterCache.get(cacheKey) ?: run {
+                        val cachedChapter = services.chapterCache.get(cacheKey, allowExpiredIfPinned = true) ?: run {
+                            if (!ctx.sourceEnabled) {
+                                throw AuthException(400, "Book source is disabled")
+                            }
                             servedFromCache = false
                             try {
                                 services.chapterSingleFlight.execute(cacheKey) {
-                                    services.chapterCache.get(cacheKey)?.let {
+                                    services.chapterCache.get(cacheKey, allowExpiredIfPinned = true)?.let {
                                         servedFromCache = true
                                         return@execute it
                                     }
@@ -1817,6 +1842,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                                 }
                             } catch (se: SsrfBlockedException) {
                                 throw se
+                            } catch (e: AuthException) {
+                                throw e
                             } catch (e: Exception) {
                                 SsrfGuard.unwrapSsrfException(e)?.let { throw it }
                                 primaryError = e
@@ -1865,7 +1892,7 @@ fun Route.registerApiRoutes(services: AppServices) {
 
                         // Asynchronous background prefetch for next readable chapters (skipping volume/blank-URL headers, M-6).
                         // persistResult = false avoids double L2 writes because fetchAndCacheOnlineChapter already writes cache (M-9/L-9).
-                        if (config.prefetchAhead > 0) {
+                        if (ctx.sourceEnabled && config.prefetchAhead > 0) {
                             val prefetchIndices = toc.chapters
                                 .asSequence()
                                 .drop(idx + 1)
@@ -1892,7 +1919,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                         }
 
                         val primaryTitle = cachedChapter.title.ifBlank { entry.title }
-                        if (allowFallback && SuspiciousChapterDetector.assess(cachedChapter.content).isSuspicious) {
+                        if (ctx.sourceEnabled && allowFallback && SuspiciousChapterDetector.assess(cachedChapter.content).isSuspicious) {
                             val resolved = resolveChapterFallback(
                                 services = services,
                                 principal = principal,
@@ -2528,6 +2555,7 @@ fun Route.registerApiRoutes(services: AppServices) {
             authorizeBookRow = ::authorizeBookRow,
             resolveOnlineBookContext = ::resolveOnlineBookContext,
             loadOrFetchOnlineToc = ::loadOrFetchOnlineToc,
+            buildTocCacheKey = ::buildTocCacheKey,
             buildChapterCacheKey = ::buildChapterCacheKey,
             fetchAndCacheOnlineChapter = ::fetchAndCacheOnlineChapter,
         )

@@ -1,5 +1,7 @@
 package com.onlinereader.api
 
+import com.onlinereader.cache.BookCacheJobStatus
+import com.onlinereader.cache.BookCacheOutcome
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.CachedTocEntry
 import com.onlinereader.crawler.ChapterTitleMatcher
@@ -25,16 +27,22 @@ import com.onlinereader.localbook.QuotaExceededException
 import com.onlinereader.source.model.BookSource
 import com.onlinereader.source.model.BookSourceParser
 import com.onlinereader.source.model.ChapterItem
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.delete
+import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -55,13 +63,35 @@ import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
 private const val MAX_ARCHIVE_REQUEST_BYTES = 4L * 1024L
-private const val MAX_ARCHIVE_CHAPTERS = 1_000
+private const val MAX_ARCHIVE_CHAPTERS = 5_000
 private const val MAX_ARCHIVE_CONCURRENCY = 2
 private const val MAX_ARCHIVE_COVER_BYTES = 2 * 1024 * 1024
 private const val ARCHIVE_COVER_TIMEOUT_MS = 3_500L
+private const val MAX_CACHE_REQUEST_BYTES = 4L * 1024L
+private const val MAX_CACHE_CHAPTERS = 5_000
+private const val DEFAULT_CACHE_AFTER_COUNT = 50
+private const val CACHE_JOB_CONCURRENCY = 2
 private const val MAX_FALLBACK_DISCOVERY_SOURCES = 6
 private const val MAX_FALLBACK_MATCHED_SOURCES = 3
 private const val FALLBACK_SEARCH_TIMEOUT_MS = 4_500L
+
+private fun cachePinOwner(userId: Long): String = "u:$userId"
+private fun cacheJobKey(userId: Long, bookId: Long): String = "u:$userId:b:$bookId"
+
+private fun BookCacheJobStatus.toDto(): BookCacheJobStatusDto = BookCacheJobStatusDto(
+    jobKey = jobKey,
+    jobId = jobId,
+    running = running,
+    cancelled = cancelled,
+    total = total,
+    processed = processed,
+    cached = cached,
+    skipped = skipped,
+    failed = failed,
+    startedAt = startedAt,
+    finishedAt = finishedAt,
+    errorMessage = errorMessage,
+)
 
 private val archiveJson = Json {
     ignoreUnknownKeys = true
@@ -428,8 +458,9 @@ internal fun Route.registerArchiveAndFallbackRoutes(
     services: AppServices,
     requireSessionAuth: suspend (ApplicationCall) -> AuthPrincipal,
     authorizeBookRow: suspend (Long, AuthPrincipal) -> ResultRow,
-    resolveOnlineBookContext: suspend (ResultRow, AuthPrincipal) -> OnlineBookContext,
+    resolveOnlineBookContext: suspend (ResultRow, AuthPrincipal, Boolean) -> OnlineBookContext,
     loadOrFetchOnlineToc: suspend (OnlineBookContext, AuthPrincipal) -> CachedToc,
+    buildTocCacheKey: (OnlineBookContext, Long) -> String,
     buildChapterCacheKey: (OnlineBookContext, String, Long) -> String,
     fetchAndCacheOnlineChapter: suspend (
         OnlineBookContext,
@@ -479,7 +510,7 @@ internal fun Route.registerArchiveAndFallbackRoutes(
                 throw QuotaExceededException(usedBytes = usedBytes, incomingBytes = 1L, maxQuotaBytes = quotaBytes)
             }
 
-            val ctx = resolveOnlineBookContext(bookRow, principal)
+            val ctx = resolveOnlineBookContext(bookRow, principal, true)
             val toc = loadOrFetchOnlineToc(ctx, principal)
             val skippedChapters = toc.chapters.count { it.isVolume || it.url.isBlank() }
             val readableEntries = toc.chapters
@@ -848,5 +879,188 @@ internal fun Route.registerArchiveAndFallbackRoutes(
         }
 
         call.respond(HttpStatusCode.Created, response)
+    }
+
+    post("/books/{id}/cache") {
+        val principal = requireSessionAuth(call)
+        val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
+        val bookRow = authorizeBookRow(bookId, principal)
+        if (bookRow[BooksTable.type] != "ONLINE") {
+            throw AuthException(400, "Only ONLINE books support offline cache")
+        }
+
+        val bodyText = call.receiveTextBounded(MAX_CACHE_REQUEST_BYTES)
+        val req = if (bodyText.isBlank()) {
+            StartBookCacheRequest()
+        } else {
+            archiveJson.decodeFromString<StartBookCacheRequest>(bodyText)
+        }
+        val mode = req.mode.trim().uppercase()
+        if (mode != "AFTER" && mode != "ALL_UNCACHED") {
+            throw AuthException(400, "Unsupported cache mode; expected AFTER or ALL_UNCACHED")
+        }
+
+        val jobKey = cacheJobKey(principal.userId, bookId)
+        if (services.bookCacheJobRunner.status(jobKey)?.running == true) {
+            throw AuthException(409, "Offline cache job is already running for this book")
+        }
+
+        val ctx = resolveOnlineBookContext(bookRow, principal, true)
+        val toc = loadOrFetchOnlineToc(ctx, principal)
+        val pinOwner = cachePinOwner(principal.userId)
+        val tocKey = buildTocCacheKey(ctx, principal.userId)
+        services.chapterCache.pin(tocKey, pinOwner)
+
+        val readableEntries = toc.chapters.filter { !it.isVolume && it.url.isNotBlank() }
+        val targets = when (mode) {
+            "AFTER" -> {
+                val startIdx = req.startIndex.coerceAtLeast(0)
+                val count = (req.count ?: DEFAULT_CACHE_AFTER_COUNT).coerceIn(1, MAX_CACHE_CHAPTERS)
+                readableEntries.filter { it.index >= startIdx }.take(count)
+            }
+            "ALL_UNCACHED" -> readableEntries.take(MAX_CACHE_CHAPTERS)
+            else -> throw AuthException(400, "Unsupported cache mode; expected AFTER or ALL_UNCACHED")
+        }
+
+        // Chapters already present in L2 are pinned for pinOwner and reported as SKIPPED
+        // so jobs complete immediately without redundant upstream fetches.
+        val started = services.bookCacheJobRunner.start(
+            jobKey = jobKey,
+            items = targets,
+            concurrency = CACHE_JOB_CONCURRENCY,
+        ) { entry ->
+            val cacheKey = buildChapterCacheKey(ctx, entry.url, principal.userId)
+            currentCoroutineContext().ensureActive()
+            if (services.chapterCache.hasChapter(cacheKey)) {
+                if (services.chapterCache.isPinned(cacheKey, pinOwner)) {
+                    return@start BookCacheOutcome.SKIPPED
+                }
+                if (services.chapterCache.pin(cacheKey, pinOwner)) {
+                    return@start BookCacheOutcome.SKIPPED
+                }
+                if (services.chapterCache.hasChapter(cacheKey)) {
+                    return@start BookCacheOutcome.FAILED
+                }
+            }
+
+            try {
+                val fetched = services.chapterSingleFlight.execute(cacheKey) {
+                    services.chapterCache.get(cacheKey, allowExpiredIfPinned = true)?.let { return@execute it }
+                    fetchAndCacheOnlineChapter(ctx, entry, cacheKey, principal.userId)
+                }
+                currentCoroutineContext().ensureActive()
+                val assessment = SuspiciousChapterDetector.assess(fetched.content)
+                val cacheable = assessment.reason != SuspiciousChapterDetector.REASON_EMPTY_CONTENT &&
+                    assessment.reason != SuspiciousChapterDetector.REASON_PLACEHOLDER_TEXT
+                if (!cacheable) {
+                    return@start BookCacheOutcome.FAILED
+                }
+                val pinned = if (services.chapterCache.hasChapter(cacheKey)) {
+                    services.chapterCache.pin(cacheKey, pinOwner)
+                } else {
+                    services.chapterCache.put(fetched, pinned = true, pinOwner = pinOwner)
+                }
+                if (pinned) BookCacheOutcome.CACHED else BookCacheOutcome.FAILED
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                BookCacheOutcome.FAILED
+            }
+        } ?: throw AuthException(409, "Offline cache job is already running for this book")
+
+        call.respond(HttpStatusCode.Accepted, started.toDto())
+    }
+
+    get("/books/{id}/cache/status") {
+        val principal = requireSessionAuth(call)
+        val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
+        val bookRow = authorizeBookRow(bookId, principal)
+        if (bookRow[BooksTable.type] != "ONLINE") {
+            throw AuthException(400, "Only ONLINE books support offline cache")
+        }
+
+        val jobKey = cacheJobKey(principal.userId, bookId)
+        val pinOwner = cachePinOwner(principal.userId)
+        val ctx = resolveOnlineBookContext(bookRow, principal, false)
+        val tocKey = buildTocCacheKey(ctx, principal.userId)
+        // Never trigger a live network crawl on status polling; read cached TOC only.
+        val cachedToc = services.chapterCache.getToc(tocKey)
+
+        val cachedCount: Int
+        val pinnedCount: Int
+        val totalCount: Int
+        if (cachedToc == null) {
+            cachedCount = 0
+            pinnedCount = 0
+            totalCount = bookRow[BooksTable.latestChapterCount] ?: 0
+        } else {
+            val readableEntries = cachedToc.chapters.filter { !it.isVolume && it.url.isNotBlank() }
+            val uniqueChapterKeys = LinkedHashSet<String>(readableEntries.size)
+            for (entry in readableEntries) {
+                uniqueChapterKeys.add(buildChapterCacheKey(ctx, entry.url, principal.userId))
+            }
+            cachedCount = services.chapterCache.countCachedChapters(uniqueChapterKeys)
+            pinnedCount = uniqueChapterKeys.count { services.chapterCache.isPinned(it, pinOwner) }
+            totalCount = readableEntries.size
+        }
+
+        call.respond(
+            HttpStatusCode.OK,
+            BookCacheStatusResponse(
+                bookId = bookId,
+                cachedCount = cachedCount,
+                pinnedCount = pinnedCount,
+                totalCount = totalCount,
+                job = services.bookCacheJobRunner.status(jobKey)?.toDto(),
+            ),
+        )
+    }
+
+    post("/books/{id}/cache/cancel") {
+        val principal = requireSessionAuth(call)
+        val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
+        val bookRow = authorizeBookRow(bookId, principal)
+        if (bookRow[BooksTable.type] != "ONLINE") {
+            throw AuthException(400, "Only ONLINE books support offline cache")
+        }
+
+        val jobKey = cacheJobKey(principal.userId, bookId)
+        services.bookCacheJobRunner.cancel(jobKey)
+        val updated = services.bookCacheJobRunner.status(jobKey)?.toDto()
+        if (updated == null) {
+            call.respondText("null", ContentType.Application.Json, HttpStatusCode.OK)
+        } else {
+            call.respond(HttpStatusCode.OK, updated)
+        }
+    }
+
+    delete("/books/{id}/cache") {
+        val principal = requireSessionAuth(call)
+        val bookId = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid book id")
+        val bookRow = authorizeBookRow(bookId, principal)
+        if (bookRow[BooksTable.type] != "ONLINE") {
+            throw AuthException(400, "Only ONLINE books support offline cache")
+        }
+
+        val jobKey = cacheJobKey(principal.userId, bookId)
+        val pinOwner = cachePinOwner(principal.userId)
+        services.bookCacheJobRunner.cancel(jobKey)
+
+        val ctx = resolveOnlineBookContext(bookRow, principal, false)
+        val tocKey = buildTocCacheKey(ctx, principal.userId)
+        val cachedToc = services.chapterCache.getToc(tocKey)
+
+        val keysToUnpin = buildList {
+            add(tocKey)
+            if (cachedToc != null) {
+                for (entry in cachedToc.chapters) {
+                    if (!entry.isVolume && entry.url.isNotBlank()) {
+                        add(buildChapterCacheKey(ctx, entry.url, principal.userId))
+                    }
+                }
+            }
+        }
+        val unpinnedCount = services.chapterCache.unpinAll(keysToUnpin, pinOwner)
+        call.respond(HttpStatusCode.OK, ClearBookCacheResponse(unpinnedCount = unpinnedCount))
     }
 }
