@@ -667,12 +667,13 @@ export interface ArchiveBookResponse {
 
 // ---------- Phase 7: In-Place Offline Book Cache (Pinned L2) ----------
 
-export type BookCacheMode = 'AFTER' | 'ALL_UNCACHED'
+export type BookCacheMode = 'AFTER' | 'ALL_UNCACHED' | 'RETRY_FAILED'
 
 export interface StartBookCachePayload {
   startIndex: number
   mode: BookCacheMode
   count?: number
+  chapterIndices?: number[]
 }
 
 export interface BookCacheJobStatus {
@@ -688,6 +689,10 @@ export interface BookCacheJobStatus {
   startedAt: number
   finishedAt: number | null
   errorMessage: string | null
+  currentConcurrency?: number
+  rateLimited?: boolean
+  cooldownRemainingMs?: number
+  failedIndices?: number[]
 }
 
 export interface BookCacheStatusResponse {

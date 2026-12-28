@@ -6,8 +6,14 @@ import {
   isServiceUnavailableError,
   type BookCacheMode,
   type BookCacheStatusResponse,
+  type StartBookCachePayload,
 } from '../api/client'
-import { computeCacheRangePreview, formatCacheProgressText } from '../utils/format'
+import {
+  computeCacheRangePreview,
+  formatCacheProgressText,
+  formatCacheSpeedEta,
+  formatCooldownHint,
+} from '../utils/format'
 import StatusBanner from './StatusBanner.vue'
 
 const POLL_INTERVAL_MS = 1200
@@ -70,6 +76,48 @@ const progressPct = computed(() => {
 })
 
 const progressText = computed(() => formatCacheProgressText(activeJob.value))
+const speedEtaText = computed(() => formatCacheSpeedEta(activeJob.value))
+const cooldownHint = computed(() => formatCooldownHint(activeJob.value))
+const showCooldownStrip = computed(() => {
+  const job = activeJob.value
+  if (!job || !cooldownHint.value) return false
+  const remainingMs =
+    typeof job.cooldownRemainingMs === 'number' && Number.isFinite(job.cooldownRemainingMs)
+      ? job.cooldownRemainingMs
+      : 0
+  return isRunning.value || remainingMs > 0
+})
+
+const currentConcurrency = computed(() => {
+  const raw = activeJob.value?.currentConcurrency
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+})
+
+const failedCount = computed(() => {
+  const raw = activeJob.value?.failed ?? 0
+  return Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : 0
+})
+
+const failedIndices = computed<number[]>(() => {
+  const raw = activeJob.value?.failedIndices
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<number>()
+  const result: number[] = []
+  for (const item of raw) {
+    if (typeof item === 'number' && Number.isFinite(item) && item >= 0) {
+      const idx = Math.trunc(item)
+      if (!seen.has(idx)) {
+        seen.add(idx)
+        result.push(idx)
+      }
+    }
+  }
+  return result
+})
+
+const canRetryFailed = computed(() =>
+  Boolean(activeJob.value && !isRunning.value && failedCount.value > 0 && !unsupported.value),
+)
 
 const jobBannerKind = computed<'success' | 'warning' | 'error'>(() => {
   const job = activeJob.value
@@ -189,7 +237,12 @@ async function fetchStatus(expectedGen = runGen, isPoll = false) {
   }
 }
 
-async function startCache(mode: BookCacheMode, startIndex: number, count?: number) {
+async function startCache(
+  mode: BookCacheMode,
+  startIndex: number,
+  count?: number,
+  chapterIndices?: number[],
+) {
   if (isRunning.value || actionBusy.value || clearing.value || unsupported.value) return
   if (!Number.isFinite(props.bookId) || props.bookId <= 0) return
 
@@ -199,11 +252,15 @@ async function startCache(mode: BookCacheMode, startIndex: number, count?: numbe
   error.value = ''
   feedback.value = ''
   try {
-    const job = await api.startBookCache(props.bookId, {
+    const payload: StartBookCachePayload = {
       startIndex,
       mode,
       ...(mode === 'AFTER' && typeof count === 'number' ? { count } : {}),
-    })
+      ...(mode === 'RETRY_FAILED' && chapterIndices && chapterIndices.length > 0
+        ? { chapterIndices }
+        : {}),
+    }
+    const job = await api.startBookCache(props.bookId, payload)
     if (expectedGen !== runGen || !props.open) return
     applyStatus({
       bookId: props.bookId,
@@ -225,6 +282,15 @@ async function startCache(mode: BookCacheMode, startIndex: number, count?: numbe
       actionBusy.value = false
     }
   }
+}
+
+function retryFailed() {
+  if (!canRetryFailed.value) return
+  if (failedIndices.value.length > 0) {
+    void startCache('RETRY_FAILED', 0, undefined, failedIndices.value)
+    return
+  }
+  void startCache('ALL_UNCACHED', 0)
 }
 
 async function cancelCache() {
@@ -428,9 +494,14 @@ onBeforeUnmount(() => {
             <span style="font-size: 0.84rem; font-weight: 600">
               {{ activeJob.cancelled ? '正在取消缓存任务...' : '正在缓存章节...' }}
             </span>
-            <span class="muted" style="font-size: 0.78rem; font-variant-numeric: tabular-nums">
-              {{ progressPct }}%
-            </span>
+            <div class="cache-progress-meta">
+              <span v-if="currentConcurrency > 0" class="badge cache-concurrency-badge">
+                并发 {{ currentConcurrency }}
+              </span>
+              <span class="muted cache-pct">
+                {{ progressPct }}%
+              </span>
+            </div>
           </div>
           <div
             class="progress-bar progress-bar-lg"
@@ -442,7 +513,10 @@ onBeforeUnmount(() => {
           >
             <div class="progress-fill" :style="{ width: `${progressPct}%` }" />
           </div>
-          <div class="muted" style="font-size: 0.8rem">{{ progressText }}</div>
+          <div class="cache-metrics-row">
+            <span class="muted" style="font-size: 0.8rem">{{ progressText }}</span>
+            <span v-if="speedEtaText" class="cache-speed-chip">{{ speedEtaText }}</span>
+          </div>
           <div class="muted" style="font-size: 0.74rem">关闭窗口不会中断服务端缓存任务</div>
         </div>
 
@@ -453,8 +527,12 @@ onBeforeUnmount(() => {
           :message="progressText"
         />
 
-        <div class="row" style="justify-content: space-between; gap: 8px; padding-top: 4px">
-          <div>
+        <div v-if="showCooldownStrip" class="cache-cooldown-strip" role="status">
+          {{ cooldownHint }}
+        </div>
+
+        <div class="cache-footer-row">
+          <div class="cache-footer-actions">
             <button
               v-if="isRunning"
               type="button"
@@ -464,17 +542,27 @@ onBeforeUnmount(() => {
             >
               {{ cancelling ? '取消中...' : '取消缓存' }}
             </button>
-            <button
-              v-else-if="pinnedCount > 0 && !unsupported"
-              type="button"
-              class="btn-ghost"
-              style="color: var(--danger)"
-              :disabled="clearing || actionBusy"
-              title="取消本书章节的固定缓存标记（不会删除书架书籍或阅读进度）"
-              @click="clearCache"
-            >
-              {{ clearing ? '清理中...' : '清理固定缓存' }}
-            </button>
+            <template v-else>
+              <button
+                v-if="canRetryFailed"
+                type="button"
+                :disabled="actionBusy || clearing || props.bookId <= 0"
+                @click="retryFailed"
+              >
+                重试失败章 ({{ failedCount }})
+              </button>
+              <button
+                v-if="pinnedCount > 0 && !unsupported"
+                type="button"
+                class="btn-ghost"
+                style="color: var(--danger)"
+                :disabled="clearing || actionBusy"
+                title="取消本书章节的固定缓存标记（不会删除书架书籍或阅读进度）"
+                @click="clearCache"
+              >
+                {{ clearing ? '清理中...' : '清理固定缓存' }}
+              </button>
+            </template>
           </div>
           <button type="button" class="btn-ghost" @click="requestClose">
             关闭
