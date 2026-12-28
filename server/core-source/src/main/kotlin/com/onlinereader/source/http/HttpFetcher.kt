@@ -1,8 +1,55 @@
 package com.onlinereader.source.http
 
 import org.mozilla.universalchardet.UniversalDetector
+import java.io.IOException
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
+const val MIN_RETRY_AFTER_MS: Long = 1_000L
+const val MAX_RETRY_AFTER_MS: Long = 120_000L
+
+/**
+ * Parses an HTTP `Retry-After` header value (integer delta-seconds or RFC-1123 HTTP-date)
+ * into milliseconds clamped to `[MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS]` (`1_000L..120_000L`).
+ *
+ * Returns `null` for blank, non-positive, past, or malformed values.
+ */
+fun parseRetryAfterMs(headerValue: String?, nowMs: Long = System.currentTimeMillis()): Long? {
+    val trimmed = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (trimmed.all { it in '0'..'9' }) {
+        val seconds = trimmed.toLongOrNull() ?: return null
+        if (seconds <= 0L) return null
+        val millis = if (seconds > Long.MAX_VALUE / 1_000L) Long.MAX_VALUE else seconds * 1_000L
+        return millis.coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+    }
+    return runCatching {
+        val targetMs = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME)
+            .toInstant()
+            .toEpochMilli()
+        val deltaMs = targetMs - nowMs
+        if (deltaMs <= 0L) null else deltaMs.coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+    }.getOrNull()
+}
+
+/**
+ * Typed exception carrying an upstream HTTP status code and optional parsed `Retry-After` delay
+ * so callers (such as rate limiters and offline cache runners) can apply backoff instead of
+ * rapid-retrying rate-limited responses.
+ */
+open class HttpStatusException(
+    val statusCode: Int,
+    val url: String,
+    val retryAfterMs: Long? = null,
+    message: String = buildString {
+        append("HTTP ").append(statusCode).append(" for ").append(url)
+        if (retryAfterMs != null) {
+            append(" (retryAfterMs=").append(retryAfterMs).append(')')
+        }
+    },
+    cause: Throwable? = null,
+) : IOException(message, cause)
 
 /**
  * Outbound HTTP request specification produced by Legado URL template expansion.
@@ -36,6 +83,16 @@ data class HttpResponseData(
         headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value.orEmpty()
 
     fun setCookieHeaders(): List<String> = headerValues("Set-Cookie")
+
+    /**
+     * Parsed `Retry-After` delay in milliseconds (case-insensitive header lookup), or `null`
+     * when absent, past, non-positive, or malformed.
+     */
+    val retryAfterMs: Long?
+        get() = retryAfterMs(System.currentTimeMillis())
+
+    fun retryAfterMs(nowMs: Long): Long? =
+        headerValues("Retry-After").firstNotNullOfOrNull { parseRetryAfterMs(it, nowMs) }
 
     fun decodedBody(preferredCharset: String? = null): String {
         if (body.isNotEmpty() || bodyBytes == null) return body

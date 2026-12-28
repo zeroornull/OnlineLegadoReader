@@ -4,6 +4,7 @@ import com.onlinereader.source.http.ChineseConverter
 import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.HttpResponseData
+import com.onlinereader.source.http.HttpStatusException
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.http.WebViewFetcher
 import com.onlinereader.source.model.BookInfoRule
@@ -1208,6 +1209,120 @@ class BookSourceRunnerTest {
                 err.message.orEmpty().contains("Nested Rhino evaluation failed"),
                 "Expected Nested Rhino evaluation failed, got: ${err.message}",
             )
+        }
+    }
+
+    @Test
+    fun `executeFetch does not retry 429 403 or 503 with Retry-After and preserves Retry-After warning`() {
+        val simpleSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(content = "div.c@text"),
+        )
+        val retryUrl = """https://synthetic.test/ch/rate,{"retry":2}"""
+
+        BookSourceRunner().use { runner ->
+            val attempts429 = AtomicInteger(0)
+            val res429 = runner.getChapterContent(
+                simpleSource,
+                retryUrl,
+                UserSourceContext(1L),
+                HttpFetcher { req ->
+                    attempts429.incrementAndGet()
+                    HttpResponseData(
+                        finalUrl = req.url,
+                        statusCode = 429,
+                        headers = mapOf("retry-after" to listOf("15")),
+                        body = "Too Many Requests",
+                    )
+                },
+            )
+            assertEquals(1, attempts429.get(), "HTTP 429 must not be retried inside executeFetch")
+            assertTrue(res429.warnings.any { it.contains("429") && it.contains("retryAfterMs=15000") })
+
+            val attempts403 = AtomicInteger(0)
+            val res403 = runner.getChapterContent(
+                simpleSource,
+                retryUrl,
+                UserSourceContext(2L),
+                HttpFetcher { req ->
+                    attempts403.incrementAndGet()
+                    HttpResponseData(
+                        finalUrl = req.url,
+                        statusCode = 403,
+                        body = "Forbidden",
+                    )
+                },
+            )
+            assertEquals(1, attempts403.get(), "HTTP 403 must not be retried inside executeFetch")
+            assertTrue(res403.warnings.any { it.contains("403") })
+
+            val attempts503WithHeader = AtomicInteger(0)
+            val res503 = runner.getChapterContent(
+                simpleSource,
+                retryUrl,
+                UserSourceContext(3L),
+                HttpFetcher { req ->
+                    attempts503WithHeader.incrementAndGet()
+                    HttpResponseData(
+                        finalUrl = req.url,
+                        statusCode = 503,
+                        headers = mapOf("Retry-After" to listOf("20")),
+                        body = "Service Unavailable",
+                    )
+                },
+            )
+            assertEquals(1, attempts503WithHeader.get(), "HTTP 503 with Retry-After must not be retried inside executeFetch")
+            assertTrue(res503.warnings.any { it.contains("503") && it.contains("retryAfterMs=20000") })
+
+            val attempts503Plain = AtomicInteger(0)
+            val res503Plain = runner.getChapterContent(
+                simpleSource,
+                retryUrl,
+                UserSourceContext(4L),
+                HttpFetcher { req ->
+                    if (attempts503Plain.incrementAndGet() < 3) {
+                        HttpResponseData(req.url, statusCode = 503, body = "Temporary Unavailable")
+                    } else {
+                        HttpResponseData(req.url, statusCode = 200, body = "<div class='c'>ok</div>")
+                    }
+                },
+            )
+            assertEquals(3, attempts503Plain.get(), "HTTP 503 without Retry-After keeps existing retry behavior")
+            assertEquals("ok", res503Plain.content)
+
+            for (spec in listOf(429 to 12_000L, 403 to null, 503 to 8_000L)) {
+                val (status, retryAfter) = spec
+                val attemptsEx = AtomicInteger(0)
+                val thrown = assertFailsWith<HttpStatusException> {
+                    runner.getChapterContent(
+                        simpleSource,
+                        retryUrl,
+                        UserSourceContext(10L + status),
+                        HttpFetcher { req ->
+                            attemptsEx.incrementAndGet()
+                            throw HttpStatusException(statusCode = status, url = req.url, retryAfterMs = retryAfter)
+                        },
+                    )
+                }
+                assertEquals(1, attemptsEx.get(), "HttpStatusException($status, retryAfter=$retryAfter) must not be retried")
+                assertEquals(status, thrown.statusCode)
+                assertEquals(retryAfter, thrown.retryAfterMs)
+            }
+
+            val attempts502Ex = AtomicInteger(0)
+            val recoveredFrom502 = runner.getChapterContent(
+                simpleSource,
+                retryUrl,
+                UserSourceContext(99L),
+                HttpFetcher { req ->
+                    if (attempts502Ex.incrementAndGet() < 3) {
+                        throw HttpStatusException(statusCode = 502, url = req.url)
+                    } else {
+                        HttpResponseData(req.url, statusCode = 200, body = "<div class='c'>recovered</div>")
+                    }
+                },
+            )
+            assertEquals(3, attempts502Ex.get())
+            assertEquals("recovered", recoveredFrom502.content)
         }
     }
 }

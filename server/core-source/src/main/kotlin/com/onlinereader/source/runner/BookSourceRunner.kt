@@ -9,6 +9,7 @@ import com.onlinereader.source.bridge.SourceExecutionContext
 import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.HttpRequestSpec
 import com.onlinereader.source.http.HttpResponseData
+import com.onlinereader.source.http.HttpStatusException
 import com.onlinereader.source.http.UserSourceContext
 import com.onlinereader.source.model.BookInfoResult
 import com.onlinereader.source.model.BookSource
@@ -596,9 +597,19 @@ class BookSourceRunner internal constructor(
                     userCtx.cookieStore.mergeSetCookies(resp.finalUrl, resp.setCookieHeaders())
                 }
                 lastResponse = resp
-                if (resp.statusCode < 500 || attempt == attempts - 1) {
+                val hasRetryAfter = resp.headerValues("Retry-After").any { it.isNotBlank() }
+                if (shouldRecordBackoffWarning(resp.statusCode, hasRetryAfter)) {
+                    warnings?.add(formatBackoffWarning(resp.statusCode, request.url, resp.retryAfterMs))
+                }
+                if (!shouldRetryStatus(resp.statusCode, hasRetryAfter) || attempt == attempts - 1) {
                     return resp
                 }
+            } catch (e: HttpStatusException) {
+                if (!shouldRetryStatus(e.statusCode, hasRetryAfter = e.retryAfterMs != null)) {
+                    throw e
+                }
+                lastError = e
+                if (attempt == attempts - 1) throw e
             } catch (e: Throwable) {
                 lastError = e
                 if (attempt == attempts - 1) throw e
@@ -606,6 +617,22 @@ class BookSourceRunner internal constructor(
         }
         return lastResponse ?: throw (lastError ?: IllegalStateException("Fetch failed for ${request.url}"))
     }
+
+    private fun shouldRetryStatus(statusCode: Int, hasRetryAfter: Boolean): Boolean {
+        if (statusCode < 500) return false
+        if (statusCode == 503 && hasRetryAfter) return false
+        return true
+    }
+
+    private fun shouldRecordBackoffWarning(statusCode: Int, hasRetryAfter: Boolean): Boolean =
+        statusCode == 429 || statusCode == 403 || (statusCode == 503 && hasRetryAfter)
+
+    private fun formatBackoffWarning(statusCode: Int, url: String, retryAfterMs: Long?): String =
+        if (retryAfterMs != null) {
+            "HTTP $statusCode received for $url (retryAfterMs=$retryAfterMs)"
+        } else {
+            "HTTP $statusCode received for $url"
+        }
 
     private fun sharedJsBudgetRunner(): ((() -> Any?) -> Any?) =
         { block -> getOrCreateRhino().runWithSharedBudget(block = block) }
