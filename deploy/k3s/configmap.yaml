@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: online-reader-config
+  namespace: dev
+  labels:
+    app.kubernetes.io/name: online-reader
+data:
+  HOST: "0.0.0.0"
+  PORT: "8080"
+  DB_TYPE: "sqlite"
+  DATA_DIR: "/data"
+  SQLITE_PATH: "/data/online-reader.db"
+  STATIC_WEB_DIR: "/app/web"
+  # Initially disabled per owner choice. Because reader.173114.xyz is public-facing,
+  # switch to "true" after registering the first (ADMIN) user.
+  REQUIRE_INVITE_CODE: "false"
+  # Serial offline chapter caching with pacing to reduce upstream rate-limiting.
+  CACHE_JOB_MAX_CONCURRENCY: "1"
+  CACHE_JOB_MIN_INTERVAL_MS: "500"
+  # Same-Pod chromium-webview CDP endpoint. Remove/clear this key if you drop the
+  # chromium-webview sidecar from deployment.yaml to save ~1Gi RAM.
+  WEBVIEW_CDP_URL: "http://127.0.0.1:9222"
+  WEBVIEW_MAX_CONCURRENT_TABS: "2"
+  # Safe production defaults.
+  SSRF_ALLOW_FAKE_IP: "false"
+  ALLOW_DEV_EPHEMERAL_SECRET: "false"
+  AUTO_SUBSCRIPTION_SYNC_ENABLED: "true"
+  AUTO_PROBE_ENABLED: "false"
+  # Matches AppConfig.kt default (7L * 24 * 3600 = 604800 seconds, 7 days).
+  # Set to "2592000" if you prefer 30-day tokens.
+  TOKEN_TTL_SECONDS: "604800"

@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: online-reader-data
+  namespace: dev
+  labels:
+    app.kubernetes.io/name: online-reader
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # K3s default local-path provisioner creates a node-local hostPath PV.
+  # Keep Deployment strategy set to Recreate and confirm nodeAffinity before live deploy.
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi

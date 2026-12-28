@@ -1,0 +1,60 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: online-reader
+  namespace: dev
+  labels:
+    app.kubernetes.io/name: online-reader
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: 'Host(`reader.173114.xyz`)'
+      services:
+        - kind: Service
+          name: online-reader
+          port: 8080
+          # Traefik default flushInterval is 100ms (SSE/streaming responses flush immediately).
+          # Use "-1ms" to flush every buffered chunk immediately.
+          responseForwarding:
+            flushInterval: "100ms"
+  tls:
+    # Placeholder: replace with the actual metadata.name of the existing *.173114.xyz
+    # wildcard TLS Secret in namespace `dev`. If Traefik already serves *.173114.xyz via
+    # a default TLSStore, replace this with `tls: {}`.
+    secretName: wildcard-173114-xyz-tls
+
+# Optional: uncomment below to redirect HTTP (web) -> HTTPS (websecure) for reader.173114.xyz.
+# ---
+# apiVersion: traefik.io/v1alpha1
+# kind: Middleware
+# metadata:
+#   name: online-reader-https-redirect
+#   namespace: dev
+#   labels:
+#     app.kubernetes.io/name: online-reader
+# spec:
+#   redirectScheme:
+#     scheme: https
+#     permanent: true
+# ---
+# apiVersion: traefik.io/v1alpha1
+# kind: IngressRoute
+# metadata:
+#   name: online-reader-http
+#   namespace: dev
+#   labels:
+#     app.kubernetes.io/name: online-reader
+# spec:
+#   entryPoints:
+#     - web
+#   routes:
+#     - kind: Rule
+#       match: 'Host(`reader.173114.xyz`)'
+#       middlewares:
+#         - name: online-reader-https-redirect
+#       services:
+#         - kind: Service
+#           name: online-reader
+#           port: 8080

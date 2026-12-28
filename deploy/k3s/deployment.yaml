@@ -1,0 +1,145 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: online-reader
+  namespace: dev
+  labels:
+    app.kubernetes.io/name: online-reader
+spec:
+  # SQLite on a ReadWriteOnce PVC supports only a single writer Pod.
+  replicas: 1
+  # Mandatory for SQLite RWO PVC — NEVER switch to RollingUpdate.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: online-reader
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: online-reader
+    spec:
+      # Uncomment if ghcr.io/zeroornull/onlinelegadoreader is private:
+      # imagePullSecrets:
+      #   - name: ghcr-pull-secret
+      # Required hard node affinity placeholder: confirm the target node hostname
+      # before deploying live (especially important with K3s local-path RWO PVC).
+      # affinity:
+      #   nodeAffinity:
+      #     requiredDuringSchedulingIgnoredDuringExecution:
+      #       nodeSelectorTerms:
+      #         - matchExpressions:
+      #             - key: kubernetes.io/hostname
+      #               operator: In
+      #               values:
+      #                 - replace-with-target-node-hostname
+      securityContext:
+        # Matches deploy/Dockerfile reader UID/GID 10001 so /data PVC is writable.
+        # Do not set Pod-level runAsNonRoot/runAsUser because chromium-webview defaults to UID 0.
+        fsGroup: 10001
+      containers:
+        - name: online-reader
+          # Dual-arch image (linux/amd64, linux/arm64). For immutable rollouts,
+          # prefer pinning a sha-... or version tag instead of :latest.
+          image: ghcr.io/zeroornull/onlinelegadoreader:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: online-reader-config
+            - secretRef:
+                name: online-reader-secrets
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "768Mi"
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+        # Optional headless Chromium CDP sidecar for Legado webView sources.
+        # Total Pod footprint with sidecar: 200m/512Mi requests, 2000m/1.75Gi limits.
+        #
+        # Security trade-off:
+        # Same-Pod sidecar shares the Pod network namespace, so 127.0.0.1:8080 is reachable
+        # from the Chromium process. Access is mitigated by app authentication and
+        # CdpWebViewFetcher's Fetch.enable request interception. If stronger isolation is
+        # needed later, split chromium-webview into a separate Deployment + Service and add
+        # NetworkPolicy blocking egress to online-reader:8080, loopback, RFC1918, CGNAT
+        # (100.64.0.0/10), link-local/IMDS (169.254.0.0/16), and IPv6 private/mapped ranges.
+        #
+        # To disable webView and save ~1Gi RAM:
+        #   1. Remove this container and the `tmp` volume below.
+        #   2. Remove WEBVIEW_CDP_URL from configmap.yaml.
+        - name: chromium-webview
+          # Verified multi-arch manifest (linux/amd64, linux/arm64/v8).
+          # Production pinning example:
+          #   chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+          image: chromedp/headless-shell:stable
+          imagePullPolicy: IfNotPresent
+          # Passed through /headless-shell/run.sh while preserving 9222 -> 127.0.0.1:9223 socat forwarding.
+          # Internal CDP listens on 127.0.0.1:9222 inside Pod netns; do NOT expose port 9222 on the Service.
+          args:
+            - --disable-dev-shm-usage
+            - --no-first-run
+            - --disable-extensions
+          securityContext:
+            # chromedp/headless-shell image config leaves User empty (UID 0 / root) and runs
+            # /headless-shell/run.sh; do NOT force runAsUser: 10001 or runAsNonRoot: true here.
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: online-reader-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
