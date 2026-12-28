@@ -1160,4 +1160,273 @@ class BookCacheApiIntegrationTest {
             }
         }
     }
+
+    @Test
+    fun `default AppConfig sets serial cache concurrency 1 and clamps env overrides`() {
+        val directDefault = AppConfig(authSecret = authSecret)
+        assertEquals(1, directDefault.cacheJobMaxConcurrency)
+        assertEquals(500L, directDefault.cacheJobMinIntervalMs)
+        assertEquals(24, directDefault.searchMaxConcurrency)
+
+        val envDefault = AppConfig.fromEnv(mapOf("AUTH_SECRET" to authSecret))
+        assertEquals(1, envDefault.cacheJobMaxConcurrency)
+        assertEquals(500L, envDefault.cacheJobMinIntervalMs)
+        assertEquals(24, envDefault.searchMaxConcurrency)
+
+        val concurrencyCases = listOf(
+            "0" to 1,
+            "-5" to 1,
+            "1" to 1,
+            "2" to 2,
+            " 3 " to 3,
+            "4" to 4,
+            "99" to 4,
+            "invalid" to 1,
+            "" to 1,
+        )
+        for ((raw, expected) in concurrencyCases) {
+            val cfg = AppConfig.fromEnv(
+                mapOf(
+                    "AUTH_SECRET" to authSecret,
+                    "CACHE_JOB_MAX_CONCURRENCY" to raw,
+                ),
+            )
+            assertEquals(expected, cfg.cacheJobMaxConcurrency, "CACHE_JOB_MAX_CONCURRENCY='$raw'")
+        }
+
+        val intervalCases = listOf(
+            "-1" to 0L,
+            "0" to 0L,
+            "750" to 750L,
+            " 1200 " to 1_200L,
+            "99999" to 10_000L,
+            "invalid" to 500L,
+            "" to 500L,
+        )
+        for ((raw, expected) in intervalCases) {
+            val cfg = AppConfig.fromEnv(
+                mapOf(
+                    "AUTH_SECRET" to authSecret,
+                    "CACHE_JOB_MIN_INTERVAL_MS" to raw,
+                ),
+            )
+            assertEquals(expected, cfg.cacheJobMinIntervalMs, "CACHE_JOB_MIN_INTERVAL_MS='$raw'")
+        }
+    }
+
+    @Test
+    fun `POST cache defaults to currentConcurrency 1 and never executes chapters concurrently`() {
+        val tempDir = Files.createTempDirectory("or-p14-serial-default")
+        try {
+            val inFlight = AtomicInteger(0)
+            val maxInFlight = AtomicInteger(0)
+            val ch0Entered = CountDownLatch(1)
+            val ch0Release = CountDownLatch(1)
+
+            val fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequestSpec): HttpResponseData {
+                    val url = request.url
+                    return when {
+                        url == "https://serial.example/book/1" -> htmlResponse(
+                            url,
+                            """<html><body><h1>串行测试</h1><span class="author">作者D</span><a class="toc" href="https://serial.example/book/1/toc">目录</a></body></html>""",
+                        )
+                        url == "https://serial.example/book/1/toc" -> htmlResponse(
+                            url,
+                            """
+                            <html><body>
+                              <a class="toc-item" href="https://serial.example/ch/0">第0章</a>
+                              <a class="toc-item" href="https://serial.example/ch/1">第1章</a>
+                              <a class="toc-item" href="https://serial.example/ch/2">第2章</a>
+                              <a class="toc-item" href="https://serial.example/ch/3">第3章</a>
+                            </body></html>
+                            """.trimIndent(),
+                        )
+                        url.startsWith("https://serial.example/ch/") -> {
+                            val active = inFlight.incrementAndGet()
+                            maxInFlight.accumulateAndGet(active, ::maxOf)
+                            try {
+                                val idx = url.substringAfterLast('/').toInt()
+                                if (idx == 0) {
+                                    ch0Entered.countDown()
+                                    ch0Release.await(5, TimeUnit.SECONDS)
+                                } else {
+                                    Thread.sleep(25L)
+                                }
+                                htmlResponse(
+                                    url,
+                                    """<html><body><h2>第${idx}章</h2><div id="content">$sampleChapterBody ($idx)</div></body></html>""",
+                                )
+                            } finally {
+                                inFlight.decrementAndGet()
+                            }
+                        }
+                        else -> error("Unexpected URL: $url")
+                    }
+                }
+            }
+
+            val config = testConfig(tempDir)
+            val permissiveLimiter = HostRateLimiter(
+                minIntervalMs = 0L,
+                maxPerHostConcurrency = 4,
+                initialAdaptiveConcurrency = 4,
+                burstCapacity = 4,
+            )
+            val services = AppServices(
+                config = config,
+                httpFetcherOverride = fetcher,
+                rateLimiterOverride = permissiveLimiter,
+            )
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+
+                val (admin, alice, _) = bootstrapUsers()
+                val source = createSource(admin.token, "PUBLIC", "SerialSrc", "https://serial.example")
+                val shelf = addBook(alice.token, source.id, "https://serial.example/book/1", "串行测试")
+                val bookId = shelf.bookId
+
+                assertEquals(4, services.rateLimiter.recommendedConcurrency("serial.example"))
+
+                val startResp = client.post("/api/books/$bookId/cache") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"startIndex":0,"mode":"ALL_UNCACHED"}""")
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status, startResp.bodyAsText())
+                val startedJob = json.decodeFromString<BookCacheJobStatusDto>(startResp.bodyAsText())
+                assertEquals(1, startedJob.currentConcurrency)
+
+                assertTrue(ch0Entered.await(5, TimeUnit.SECONDS), "Expected chapter 0 fetch to begin")
+                val liveStatus = json.decodeFromString<BookCacheStatusResponse>(
+                    client.get("/api/books/$bookId/cache/status") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    }.also { assertEquals(HttpStatusCode.OK, it.status) }.bodyAsText(),
+                )
+                assertTrue(liveStatus.job?.running == true)
+                assertEquals(1, liveStatus.job.currentConcurrency)
+                assertEquals(1, maxInFlight.get())
+
+                ch0Release.countDown()
+                val finalStatus = awaitJobFinished(alice.token, bookId)
+                assertEquals(4, finalStatus.cachedCount)
+                assertEquals(4, finalStatus.pinnedCount)
+                assertEquals(1, maxInFlight.get(), "Offline cache must never run > 1 chapter concurrently by default")
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `POST cache preserves cacheJobMinIntervalMs and burst 1 over looser source concurrentRate`() {
+        val tempDir = Files.createTempDirectory("or-p14-pacing")
+        val hitTimesNs = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val inFlight = AtomicInteger(0)
+        val maxInFlight = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        val baseUrl = "http://127.0.0.1:$port"
+
+        fun sendHtml(exchange: com.sun.net.httpserver.HttpExchange, body: String) {
+            val bytes = body.toByteArray(StandardCharsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "text/html; charset=utf-8")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+
+        server.createContext("/book/1") { ex ->
+            sendHtml(
+                ex,
+                """<html><body><h1>节流测试</h1><span class="author">作者E</span><a class="toc" href="$baseUrl/book/1/toc">目录</a></body></html>""",
+            )
+        }
+        server.createContext("/book/1/toc") { ex ->
+            sendHtml(
+                ex,
+                """
+                <html><body>
+                  <a class="toc-item" href="$baseUrl/ch/1">第1章</a>
+                  <a class="toc-item" href="$baseUrl/ch/2">第2章</a>
+                </body></html>
+                """.trimIndent(),
+            )
+        }
+        server.createContext("/ch/") { ex ->
+            val active = inFlight.incrementAndGet()
+            maxInFlight.accumulateAndGet(active, ::maxOf)
+            try {
+                hitTimesNs.add(System.nanoTime())
+                val num = ex.requestURI.path.substringAfterLast('/')
+                sendHtml(
+                    ex,
+                    """<html><body><h2>第${num}章</h2><div id="content">$sampleChapterBody ($num)</div></body></html>""",
+                )
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+        server.start()
+
+        try {
+            val config = testConfig(tempDir).copy(allowPrivateHosts = true)
+            val rateLimiter = HostRateLimiter(
+                minIntervalMs = 10L,
+                maxPerHostConcurrency = 4,
+                initialAdaptiveConcurrency = 4,
+                burstCapacity = 2,
+            )
+            val services = AppServices(config = config, rateLimiterOverride = rateLimiter)
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+
+                val (admin, alice, _) = bootstrapUsers()
+                val sourceResp = client.post("/api/sources") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            CreateSourceRequest(
+                                scope = "PUBLIC",
+                                name = "LooserRateSrc",
+                                sourceUrl = baseUrl,
+                                groupName = "p14",
+                                rawJson = bookSourceJsonWithRate("LooserRateSrc", baseUrl, "2/200"),
+                                enabled = true,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.Created, sourceResp.status, sourceResp.bodyAsText())
+                val source = json.decodeFromString<BookSourceDto>(sourceResp.bodyAsText())
+                val shelf = addBook(alice.token, source.id, "$baseUrl/book/1", "节流测试")
+                val bookId = shelf.bookId
+
+                val startResp = client.post("/api/books/$bookId/cache") {
+                    header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"startIndex":0,"mode":"AFTER","count":2}""")
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status, startResp.bodyAsText())
+                val startedJob = json.decodeFromString<BookCacheJobStatusDto>(startResp.bodyAsText())
+                assertEquals(1, startedJob.currentConcurrency)
+
+                val finalStatus = awaitJobFinished(alice.token, bookId)
+                assertEquals(2, finalStatus.cachedCount)
+                assertEquals(2, finalStatus.pinnedCount)
+                assertEquals(1, maxInFlight.get())
+                assertEquals(2, hitTimesNs.size)
+                val gapMs = (hitTimesNs[1] - hitTimesNs[0]) / 1_000_000L
+                assertTrue(
+                    gapMs >= 400L,
+                    "Expected default cacheJobMinIntervalMs=500 and burst=1 to pace chapter fetches despite 2/200 source rate, got ${gapMs}ms",
+                )
+            }
+        } finally {
+            server.stop(0)
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
