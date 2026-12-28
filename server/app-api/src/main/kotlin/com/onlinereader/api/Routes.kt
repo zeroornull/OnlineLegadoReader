@@ -2,9 +2,11 @@ package com.onlinereader.api
 
 import com.onlinereader.cache.CacheScope
 import com.onlinereader.cache.CachedChapter
+import com.onlinereader.cache.CachedSearchBatch
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.CachedTocEntry
 import com.onlinereader.cache.ChapterCacheKey
+import com.onlinereader.cache.SearchResultCache
 import com.onlinereader.crawler.PrimaryChapterOutcome
 import com.onlinereader.crawler.SearchSourceEvent
 import com.onlinereader.crawler.SearchSourceTarget
@@ -74,12 +76,14 @@ import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.jetbrains.exposed.v1.jdbc.update
@@ -100,15 +104,12 @@ private val apiJson = Json {
 
 private val coverExtensions = listOf("jpg", "jpeg", "png", "webp", "gif", "avif")
 
-private data class SourceRecord(
-    val id: Long,
-    val scope: String,
-    val ownerId: Long?,
-    val name: String,
-    val sourceUrl: String,
-    val sourceHash: String,
-    val rawJson: String,
-    val parsed: BookSource,
+private data class PatchSourceResult(
+    val row: ResultRow?,
+    val reEnabled: Boolean,
+    val shouldResetHealth: Boolean,
+    val prevScope: String?,
+    val prevOwnerId: Long?,
 )
 
 internal data class OnlineBookContext(
@@ -640,6 +641,7 @@ fun Route.registerApiRoutes(services: AppServices) {
                     }
                     throw e
                 }
+                services.invalidateSearchCachesForScope(scope, ownerId)
 
                 call.respond(
                     HttpStatusCode.Created,
@@ -785,6 +787,9 @@ fun Route.registerApiRoutes(services: AppServices) {
                         ),
                     )
                 }
+                if (importedDtos.isNotEmpty()) {
+                    services.invalidateSearchCachesForScope(scope, ownerId)
+                }
 
                 call.respond(
                     HttpStatusCode.OK,
@@ -876,11 +881,11 @@ fun Route.registerApiRoutes(services: AppServices) {
                     null
                 }
 
-                val (updatedRow, reEnabled, shouldResetHealth) = try {
+                val patchResult = try {
                     dbQuery(db, maxAttempts = 1) {
                         val existing = BookSourcesTable.selectAll()
                             .where { BookSourcesTable.id eq id }
-                            .firstOrNull() ?: return@dbQuery Triple(null, false, false)
+                            .firstOrNull() ?: return@dbQuery PatchSourceResult(null, false, false, null, null)
 
                         val currentScope = existing[BookSourcesTable.scope]
                         val currentOwner = existing[BookSourcesTable.ownerId]
@@ -968,7 +973,13 @@ fun Route.registerApiRoutes(services: AppServices) {
                         val refreshed = BookSourcesTable.selectAll()
                             .where { BookSourcesTable.id eq id }
                             .first()
-                        Triple(refreshed, reEnabled, definitionChanged || reEnabled)
+                        PatchSourceResult(
+                            row = refreshed,
+                            reEnabled = reEnabled,
+                            shouldResetHealth = definitionChanged || reEnabled,
+                            prevScope = currentScope,
+                            prevOwnerId = currentOwner,
+                        )
                     }
                 } catch (e: Exception) {
                     if (isUniqueConstraintViolation(e)) {
@@ -976,10 +987,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                     }
                     throw e
                 }
-                if (updatedRow == null) {
-                    throw AuthException(404, "Source not found")
-                }
-                val finalRow = if (reEnabled) {
+                val updatedRow = patchResult.row ?: throw AuthException(404, "Source not found")
+                val finalRow = if (patchResult.reEnabled) {
                     withContext(Dispatchers.IO) {
                         services.sourceProbeRepo.resetProbeStateOnManualEnable(id)
                     }
@@ -991,9 +1000,19 @@ fun Route.registerApiRoutes(services: AppServices) {
                 } else {
                     updatedRow
                 }
-                if (shouldResetHealth) {
+                if (patchResult.shouldResetHealth) {
                     services.sourceHealthTracker.reset(id.toString())
                     services.clearSourceHealthPersistState(id)
+                }
+                val nextScope = finalRow[BookSourcesTable.scope]
+                val nextOwnerId = finalRow[BookSourcesTable.ownerId]
+                if (patchResult.prevScope == "PUBLIC" || nextScope == "PUBLIC") {
+                    services.invalidateSearchCachesForScope("PUBLIC", null)
+                } else {
+                    services.invalidateSearchCachesForScope("PRIVATE", patchResult.prevOwnerId ?: nextOwnerId)
+                    if (nextOwnerId != null && nextOwnerId != patchResult.prevOwnerId) {
+                        services.invalidateSearchCachesForScope("PRIVATE", nextOwnerId)
+                    }
                 }
 
                 call.respond(sourceToDto(finalRow, principal.isAdmin))
@@ -1003,10 +1022,10 @@ fun Route.registerApiRoutes(services: AppServices) {
                 val principal = call.requireSessionAuth()
                 val id = call.parameters["id"]?.toLongOrNull() ?: throw AuthException(400, "Invalid source id")
 
-                val deleted = dbQuery(db) {
+                val deletedScope = dbQuery(db) {
                     val row = BookSourcesTable.selectAll()
                         .where { BookSourcesTable.id eq id }
-                        .firstOrNull() ?: return@dbQuery -1
+                        .firstOrNull() ?: return@dbQuery null
                     val scope = row[BookSourcesTable.scope]
                     val ownerId = row[BookSourcesTable.ownerId]
                     if (scope == "PUBLIC" && !principal.isAdmin) {
@@ -1020,14 +1039,16 @@ fun Route.registerApiRoutes(services: AppServices) {
                     BooksTable.update({ BooksTable.sourceId eq id }) {
                         it[sourceId] = null
                     }
-                    BookSourcesTable.deleteWhere { BookSourcesTable.id eq id }
+                    val count = BookSourcesTable.deleteWhere { BookSourcesTable.id eq id }
+                    if (count > 0) (scope to ownerId) else null
                 }
 
-                if (deleted <= 0) {
+                if (deletedScope == null) {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("Source not found"))
                 } else {
                     services.sourceHealthTracker.reset(id.toString())
                     services.clearSourceHealthPersistState(id)
+                    services.invalidateSearchCachesForScope(deletedScope.first, deletedScope.second)
                     call.respond(HttpStatusCode.NoContent)
                 }
             }
@@ -1067,7 +1088,8 @@ fun Route.registerApiRoutes(services: AppServices) {
                 try {
 
                 val query = call.request.queryParameters["q"]?.trim().orEmpty()
-                if (query.isBlank() || query.length > 200) {
+                val normalizedKeyword = SearchResultCache.normalizeKeyword(query)
+                if (normalizedKeyword == null || query.length > 200) {
                     send(
                         ServerSentEvent(
                             event = "error",
@@ -1077,212 +1099,357 @@ fun Route.registerApiRoutes(services: AppServices) {
                     return@sse
                 }
 
-                val enabledRows = dbQuery(db) {
-                    BookSourcesTable.selectAll()
-                        .where {
-                            (BookSourcesTable.enabled eq true) and (
-                                (BookSourcesTable.scope eq "PUBLIC") or
-                                    ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
-                                )
-                        }
-                        .toList()
+                val offset = (call.request.queryParameters["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: config.searchDefaultLimit)
+                    .coerceIn(1, 200)
+                val budgetMs = (call.request.queryParameters["budgetMs"]?.toLongOrNull() ?: config.searchDefaultBudgetMs)
+                    .coerceIn(1_000L, 60_000L)
+
+                val prioritizedIds = withContext(Dispatchers.IO) {
+                    services.sourceProbeRepo.listPrioritizedEnabledSourceIds(
+                        userId = principal.userId,
+                        includePublic = true,
+                        includePrivate = true,
+                    )
                 }
 
-            val targets = mutableListOf<SearchSourceTarget<SourceRecord>>()
-            for (row in enabledRows) {
-                val rawJson = row[BookSourcesTable.rawJson]
-                val parsed = runCatching { BookSourceParser.parseSingle(rawJson) }.getOrNull()
-                if (parsed == null) {
-                    val hideDetail = row[BookSourcesTable.scope] == "PUBLIC" && !principal.isAdmin
+                val hasPrivateSources = dbQuery(db) {
+                    !BookSourcesTable.select(BookSourcesTable.id)
+                        .where {
+                            (BookSourcesTable.enabled eq true) and
+                                (BookSourcesTable.scope eq "PRIVATE") and
+                                (BookSourcesTable.ownerId eq principal.userId)
+                        }
+                        .limit(1)
+                        .empty()
+                }
+
+                val cacheEnabled = config.searchCacheTtlSeconds > 0L
+                val cacheKey = if (hasPrivateSources) {
+                    SearchResultCache.userScopedKey(principal.userId, normalizedKeyword, offset, limit)
+                } else {
+                    SearchResultCache.publicKey(normalizedKeyword, offset, limit)
+                }
+
+                val cachedBatch = if (cacheEnabled) services.searchResultCache.get(cacheKey) else null
+                if (cachedBatch != null) {
                     send(
                         ServerSentEvent(
                             event = "status",
                             data = apiJson.encodeToString(
                                 SearchStatusEventDto(
                                     query = query,
-                                    sourceId = row[BookSourcesTable.id],
-                                    sourceName = row[BookSourcesTable.name],
-                                    error = if (hideDetail) "Source configuration unavailable" else "Invalid book source JSON",
+                                    activeSources = cachedBatch.totalSources,
+                                    message = "Loaded ${cachedBatch.items.size} cached result(s)",
                                 ),
                             ),
                         ),
                     )
-                    continue
-                }
-                val record = SourceRecord(
-                    id = row[BookSourcesTable.id],
-                    scope = row[BookSourcesTable.scope],
-                    ownerId = row[BookSourcesTable.ownerId],
-                    name = row[BookSourcesTable.name],
-                    sourceUrl = row[BookSourcesTable.sourceUrl],
-                    sourceHash = row[BookSourcesTable.sourceHash],
-                    rawJson = rawJson,
-                    parsed = parsed,
-                )
-                targets.add(
-                    SearchSourceTarget(
-                        sourceId = record.id.toString(),
-                        sourceName = record.name,
-                        host = null, // rateLimiter is enforced per outbound request in CrawlerHttpFetcher
-                        payload = record,
-                    ),
-                )
-            }
-
-            send(
-                ServerSentEvent(
-                    event = "status",
-                    data = apiJson.encodeToString(
-                        SearchStatusEventDto(
-                            query = query,
-                            activeSources = targets.size,
-                            message = if (targets.isEmpty()) "No runnable enabled sources" else "Searching ${targets.size} sources",
-                        ),
-                    ),
-                ),
-            )
-
-            if (targets.isEmpty()) {
-                send(
-                    ServerSentEvent(
-                        event = "done",
-                        data = apiJson.encodeToString(
-                            SearchDoneEventDto(query = query, resultCount = 0, elapsedMs = 0L),
-                        ),
-                    ),
-                )
-                return@sse
-            }
-
-            services.searchScheduler.search(targets) { target ->
-                val record = target.payload
-                val rawResults = runInterruptible(Dispatchers.IO) {
-                    // Fresh UserSourceContext per (userId, sourceId) search call.
-                    val userCtx = services.newUserSourceContext(
-                        userId = principal.userId,
-                        sourceId = record.id,
-                        sourceUrl = record.sourceUrl,
-                    )
-                    services.bookSourceRunner.search(
-                        source = record.parsed,
-                        keyword = query,
-                        page = 1,
-                        userCtx = userCtx,
-                        fetcher = services.httpFetcher,
-                    )
-                }
-                rawResults.map { item ->
-                    SearchResultDto(
-                        sourceId = record.id,
-                        sourceName = record.name,
-                        sourceScope = record.scope,
-                        bookUrl = item.bookUrl,
-                        name = item.name,
-                        author = item.author,
-                        coverUrl = sanitizeHttpUrlOrNull(item.coverUrl),
-                        intro = item.intro,
-                        latestChapter = item.lastChapter,
-                        kind = item.kind,
-                    )
-                }
-            }.collect { event ->
-                when (event) {
-                    is SearchSourceEvent.Result -> {
-                        val sourceIdLong = event.sourceId.toLongOrNull()
-                        val snap = services.sourceHealthTracker.snapshot(event.sourceId)
-                        if (sourceIdLong != null) {
-                            persistSourceHealth(sourceIdLong)
-                        }
+                    if (cachedBatch.items.isNotEmpty()) {
                         send(
                             ServerSentEvent(
-                                event = "status",
-                                data = apiJson.encodeToString(
-                                    SearchStatusEventDto(
-                                        query = query,
-                                        sourceId = sourceIdLong,
-                                        sourceName = event.sourceName,
-                                        latencyMs = event.latencyMs,
-                                        message = "Found ${event.items.size} result(s)",
-                                    ),
-                                ),
+                                event = "result",
+                                data = apiJson.encodeToString(cachedBatch.items),
                             ),
                         )
-                        if (event.items.isNotEmpty()) {
-                            val enriched = event.items.map {
-                                it.copy(latencyMs = event.latencyMs, healthScore = snap.healthScore)
+                    }
+                    send(
+                        ServerSentEvent(
+                            event = "done",
+                            data = apiJson.encodeToString(
+                                SearchDoneEventDto(
+                                    query = query,
+                                    resultCount = cachedBatch.items.size,
+                                    elapsedMs = cachedBatch.elapsedMs,
+                                    totalSources = cachedBatch.totalSources,
+                                    succeededSources = cachedBatch.succeededSources,
+                                    failedSources = cachedBatch.failedSources,
+                                    skippedSources = cachedBatch.skippedSources,
+                                    poolTotal = cachedBatch.poolTotal,
+                                    offset = cachedBatch.offset,
+                                    remainingSources = cachedBatch.remainingSources,
+                                    hasMore = cachedBatch.hasMore,
+                                    nextOffset = cachedBatch.nextOffset,
+                                    timedOutBudget = cachedBatch.timedOutBudget,
+                                    cached = true,
+                                ),
+                            ),
+                        ),
+                    )
+                    return@sse
+                }
+
+                if (prioritizedIds.isEmpty()) {
+                    send(
+                        ServerSentEvent(
+                            event = "status",
+                            data = apiJson.encodeToString(
+                                SearchStatusEventDto(
+                                    query = query,
+                                    activeSources = 0,
+                                    message = "No runnable enabled sources",
+                                ),
+                            ),
+                        ),
+                    )
+                    send(
+                        ServerSentEvent(
+                            event = "done",
+                            data = apiJson.encodeToString(
+                                SearchDoneEventDto(
+                                    query = query,
+                                    resultCount = 0,
+                                    elapsedMs = 0L,
+                                    poolTotal = 0,
+                                    offset = offset,
+                                    remainingSources = 0,
+                                    hasMore = false,
+                                    nextOffset = null,
+                                    timedOutBudget = false,
+                                    cached = false,
+                                ),
+                            ),
+                        ),
+                    )
+                    return@sse
+                }
+
+                // Prioritize lightweight IDs first so raw_json is only fetched for [offset, offset + limit).
+                val reorderedTargets = services.sourceHealthTracker.prioritizeBy(
+                    prioritizedIds.map { id ->
+                        SearchSourceTarget(
+                            sourceId = id.toString(),
+                            sourceName = "Source #$id",
+                            host = null, // rateLimiter is enforced per outbound request in CrawlerHttpFetcher
+                            payload = id,
+                        )
+                    },
+                ) { it.sourceId }
+                val poolTotal = reorderedTargets.size
+                val startIdx = offset.coerceAtMost(poolTotal)
+                val endIdx = (startIdx.toLong() + limit.toLong()).coerceAtMost(poolTotal.toLong()).toInt()
+                val batchIds = reorderedTargets.subList(startIdx, endIdx).map { it.payload }
+
+                val batchRowsById = if (batchIds.isEmpty()) {
+                    emptyMap()
+                } else {
+                    dbQuery(db) {
+                        BookSourcesTable.selectAll()
+                            .where {
+                                (BookSourcesTable.id inList batchIds) and
+                                    (BookSourcesTable.enabled eq true) and (
+                                    (BookSourcesTable.scope eq "PUBLIC") or
+                                        ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
+                                    )
+                            }
+                            .associateBy { it[BookSourcesTable.id] }
+                    }
+                }
+
+                val targets = reorderedTargets.map { target ->
+                    val row = batchRowsById[target.payload]
+                    if (row != null) target.copy(sourceName = row[BookSourcesTable.name]) else target
+                }
+
+                send(
+                    ServerSentEvent(
+                        event = "status",
+                        data = apiJson.encodeToString(
+                            SearchStatusEventDto(
+                                query = query,
+                                activeSources = batchIds.size,
+                                message = if (batchIds.isEmpty()) {
+                                    "No more enabled sources in range"
+                                } else {
+                                    "Searching ${batchIds.size} of $poolTotal sources"
+                                },
+                            ),
+                        ),
+                    ),
+                )
+
+                val collectedItems = mutableListOf<SearchResultDto>()
+                services.searchScheduler.search(
+                    sources = targets,
+                    offset = offset,
+                    limit = limit,
+                    totalBudgetMs = budgetMs,
+                ) { target ->
+                    val sourceId = target.payload
+                    val row = batchRowsById[sourceId] ?: dbQuery(db) {
+                        BookSourcesTable.selectAll()
+                            .where {
+                                (BookSourcesTable.id eq sourceId) and
+                                    (BookSourcesTable.enabled eq true) and (
+                                    (BookSourcesTable.scope eq "PUBLIC") or
+                                        ((BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId))
+                                    )
+                            }
+                            .firstOrNull()
+                    } ?: return@search emptyList()
+
+                    val sourceScope = row[BookSourcesTable.scope]
+                    val sourceName = row[BookSourcesTable.name]
+                    val sourceUrl = row[BookSourcesTable.sourceUrl]
+                    val parsed = BookSourceParser.parseSingle(row[BookSourcesTable.rawJson])
+
+                    val rawResults = runInterruptible(Dispatchers.IO) {
+                        // Fresh UserSourceContext per (userId, sourceId) search call.
+                        val userCtx = services.newUserSourceContext(
+                            userId = principal.userId,
+                            sourceId = sourceId,
+                            sourceUrl = sourceUrl,
+                        )
+                        services.bookSourceRunner.search(
+                            source = parsed,
+                            keyword = query,
+                            page = 1,
+                            userCtx = userCtx,
+                            fetcher = services.httpFetcher,
+                        )
+                    }
+                    rawResults.map { item ->
+                        SearchResultDto(
+                            sourceId = sourceId,
+                            sourceName = sourceName,
+                            sourceScope = sourceScope,
+                            bookUrl = item.bookUrl,
+                            name = item.name,
+                            author = item.author,
+                            coverUrl = sanitizeHttpUrlOrNull(item.coverUrl),
+                            intro = item.intro,
+                            latestChapter = item.lastChapter,
+                            kind = item.kind,
+                        )
+                    }
+                }.collect { event ->
+                    when (event) {
+                        is SearchSourceEvent.Result -> {
+                            val sourceIdLong = event.sourceId.toLongOrNull()
+                            val snap = services.sourceHealthTracker.snapshot(event.sourceId)
+                            if (sourceIdLong != null) {
+                                persistSourceHealth(sourceIdLong)
                             }
                             send(
                                 ServerSentEvent(
-                                    event = "result",
-                                    data = apiJson.encodeToString(enriched),
+                                    event = "status",
+                                    data = apiJson.encodeToString(
+                                        SearchStatusEventDto(
+                                            query = query,
+                                            sourceId = sourceIdLong,
+                                            sourceName = event.sourceName,
+                                            latencyMs = event.latencyMs,
+                                            message = "Found ${event.items.size} result(s)",
+                                        ),
+                                    ),
+                                ),
+                            )
+                            if (event.items.isNotEmpty()) {
+                                val enriched = event.items.map {
+                                    it.copy(latencyMs = event.latencyMs, healthScore = snap.healthScore)
+                                }
+                                collectedItems.addAll(enriched)
+                                send(
+                                    ServerSentEvent(
+                                        event = "result",
+                                        data = apiJson.encodeToString(enriched),
+                                    ),
+                                )
+                            }
+                        }
+
+                        is SearchSourceEvent.Error -> {
+                            val sourceIdLong = event.sourceId.toLongOrNull()
+                            if (sourceIdLong != null) {
+                                persistSourceHealth(sourceIdLong)
+                            }
+                            val targetScope = sourceIdLong?.let { batchRowsById[it]?.get(BookSourcesTable.scope) }
+                            val hideDetail = (targetScope == null || targetScope == "PUBLIC") && !principal.isAdmin
+                            send(
+                                ServerSentEvent(
+                                    event = "status",
+                                    data = apiJson.encodeToString(
+                                        SearchStatusEventDto(
+                                            query = query,
+                                            sourceId = sourceIdLong,
+                                            sourceName = event.sourceName,
+                                            latencyMs = event.latencyMs,
+                                            error = if (hideDetail) {
+                                                if (event.timedOut) "Source timed out" else "Source temporarily unavailable"
+                                            } else {
+                                                event.message.take(200)
+                                            },
+                                        ),
+                                    ),
+                                ),
+                            )
+                        }
+
+                        is SearchSourceEvent.SkippedCircuitOpen -> {
+                            send(
+                                ServerSentEvent(
+                                    event = "status",
+                                    data = apiJson.encodeToString(
+                                        SearchStatusEventDto(
+                                            query = query,
+                                            sourceId = event.sourceId.toLongOrNull(),
+                                            sourceName = event.sourceName,
+                                            error = "Skipped (circuit breaker open)",
+                                        ),
+                                    ),
+                                ),
+                            )
+                        }
+
+                        is SearchSourceEvent.Done -> {
+                            if (cacheEnabled) {
+                                val toCache = CachedSearchBatch(
+                                    items = collectedItems,
+                                    poolTotal = event.poolTotal,
+                                    offset = event.offset,
+                                    remainingSources = event.remainingSources,
+                                    hasMore = event.hasMore,
+                                    nextOffset = event.nextOffset,
+                                    totalSources = event.totalSources,
+                                    succeededSources = event.succeededSources,
+                                    failedSources = event.failedSources,
+                                    skippedSources = event.skippedSources,
+                                    elapsedMs = event.elapsedMs,
+                                    timedOutBudget = event.timedOutBudget,
+                                    cachedAtMs = System.currentTimeMillis(),
+                                )
+                                if (!(toCache.timedOutBudget && toCache.succeededSources == 0) &&
+                                    SearchResultCache.shouldCache(toCache)
+                                ) {
+                                    services.searchResultCache.put(cacheKey, toCache)
+                                }
+                            }
+                            send(
+                                ServerSentEvent(
+                                    event = "done",
+                                    data = apiJson.encodeToString(
+                                        SearchDoneEventDto(
+                                            query = query,
+                                            resultCount = event.totalItems,
+                                            elapsedMs = event.elapsedMs,
+                                            totalSources = event.totalSources,
+                                            succeededSources = event.succeededSources,
+                                            failedSources = event.failedSources,
+                                            skippedSources = event.skippedSources,
+                                            poolTotal = event.poolTotal,
+                                            offset = event.offset,
+                                            remainingSources = event.remainingSources,
+                                            hasMore = event.hasMore,
+                                            nextOffset = event.nextOffset,
+                                            timedOutBudget = event.timedOutBudget,
+                                            cached = false,
+                                        ),
+                                    ),
                                 ),
                             )
                         }
                     }
-
-                    is SearchSourceEvent.Error -> {
-                        val sourceIdLong = event.sourceId.toLongOrNull()
-                        if (sourceIdLong != null) {
-                            persistSourceHealth(sourceIdLong)
-                        }
-                        val targetScope = targets.firstOrNull { it.sourceId == event.sourceId }?.payload?.scope
-                        val hideDetail = targetScope == "PUBLIC" && !principal.isAdmin
-                        send(
-                            ServerSentEvent(
-                                event = "status",
-                                data = apiJson.encodeToString(
-                                    SearchStatusEventDto(
-                                        query = query,
-                                        sourceId = sourceIdLong,
-                                        sourceName = event.sourceName,
-                                        latencyMs = event.latencyMs,
-                                        error = if (hideDetail) {
-                                            if (event.timedOut) "Source timed out" else "Source temporarily unavailable"
-                                        } else {
-                                            event.message.take(200)
-                                        },
-                                    ),
-                                ),
-                            ),
-                        )
-                    }
-
-                    is SearchSourceEvent.SkippedCircuitOpen -> {
-                        send(
-                            ServerSentEvent(
-                                event = "status",
-                                data = apiJson.encodeToString(
-                                    SearchStatusEventDto(
-                                        query = query,
-                                        sourceId = event.sourceId.toLongOrNull(),
-                                        sourceName = event.sourceName,
-                                        error = "Skipped (circuit breaker open)",
-                                    ),
-                                ),
-                            ),
-                        )
-                    }
-
-                    is SearchSourceEvent.Done -> {
-                        send(
-                            ServerSentEvent(
-                                event = "done",
-                                data = apiJson.encodeToString(
-                                    SearchDoneEventDto(
-                                        query = query,
-                                        resultCount = event.totalItems,
-                                        elapsedMs = event.elapsedMs,
-                                        totalSources = event.totalSources,
-                                        succeededSources = event.succeededSources,
-                                        failedSources = event.failedSources,
-                                        skippedSources = event.skippedSources,
-                                    ),
-                                ),
-                            ),
-                        )
-                    }
                 }
-            }
                 } finally {
                     if (released.compareAndSet(false, true)) {
                         services.releaseSearchSlot(principal.userId)

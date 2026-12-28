@@ -1,11 +1,15 @@
 package com.onlinereader.api
 
+import com.onlinereader.crawler.ChunkProbeCounts
+import com.onlinereader.crawler.FullPoolProbeRunner
+import com.onlinereader.crawler.FullPoolProbeStatus
 import com.onlinereader.crawler.ProbeOutcomeKind
 import com.onlinereader.crawler.SourceProbeExecution
 import com.onlinereader.crawler.SourceProbeTarget
 import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.SourceProbeStatus
 import com.onlinereader.source.model.BookSourceParser
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -145,6 +149,131 @@ internal fun Route.registerSourceProbeRoutes(
                     lastSyncTickAt = services.lastSyncTickAt.get(),
                 ),
             )
+        }
+
+        route("/full") {
+            post {
+                val principal = requireSessionAuth(call)
+                val bodyText = call.receiveTextBounded(MAX_PROBE_SINGLE_JSON_BYTES)
+                val req = if (bodyText.isBlank()) {
+                    FullPoolProbeRequest()
+                } else {
+                    probeJson.decodeFromString<FullPoolProbeRequest>(bodyText)
+                }
+
+                val scope = req.scope.trim().uppercase()
+                if (scope !in setOf("PUBLIC", "PRIVATE")) {
+                    throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
+                }
+                if (scope == "PUBLIC" && !principal.isAdmin) {
+                    throw AuthException(403, "Admin role required to probe PUBLIC sources")
+                }
+
+                val ownerId = if (scope == "PRIVATE") principal.userId else null
+                val scopeKey = fullProbeScopeKey(scope, principal.userId)
+                val keyword = req.keyword
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.take(MAX_PROBE_KEYWORD_LEN)
+                    ?: config.autoProbeKeyword
+                val threshold = (req.failureThreshold ?: config.autoProbeFailureThreshold).coerceIn(1, 10)
+                val chunkSize = (req.chunkSize ?: FullPoolProbeRunner.DEFAULT_CHUNK_SIZE).coerceIn(10, 100)
+
+                val ids = withContext(Dispatchers.IO) {
+                    services.sourceProbeRepo.listEnabledSourceIdsForFullProbe(
+                        scope = scope,
+                        ownerId = ownerId,
+                        onlyUncheckedFirst = true,
+                    )
+                }
+
+                val started = services.fullPoolProbeRunner.start(
+                    scopeKey = scopeKey,
+                    sourceIds = ids,
+                    chunkSize = chunkSize,
+                ) { chunkIds ->
+                    val chunkRows = dbQuery(db) {
+                        val scopeFilter = if (scope == "PUBLIC") {
+                            BookSourcesTable.scope eq "PUBLIC"
+                        } else {
+                            (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId)
+                        }
+                        BookSourcesTable.selectAll()
+                            .where {
+                                scopeFilter and
+                                    (BookSourcesTable.enabled eq true) and
+                                    (BookSourcesTable.id inList chunkIds)
+                            }
+                            .orderBy(BookSourcesTable.id to SortOrder.ASC)
+                            .toList()
+                    }
+                    val batchResp = services.executeSourceProbeBatch(
+                        rows = chunkRows,
+                        keyword = keyword,
+                        autoDisableEnabled = req.autoDisable,
+                        failureThreshold = threshold,
+                        // Background PUBLIC sweep never loads any user's cookies/variables.
+                        callerUserId = if (scope == "PUBLIC") null else principal.userId,
+                    )
+                    ChunkProbeCounts(
+                        ok = batchResp.ok,
+                        empty = batchResp.empty,
+                        timeout = batchResp.timeout,
+                        ssrfBlocked = batchResp.ssrfBlocked,
+                        error = batchResp.error,
+                        autoDisabledCount = batchResp.autoDisabledCount,
+                    )
+                }
+
+                if (started == null) {
+                    call.respond(
+                        HttpStatusCode.Conflict,
+                        ErrorResponse("Full-pool probe already running for $scope"),
+                    )
+                    return@post
+                }
+                call.respond(HttpStatusCode.Accepted, started.toDto(maskError = false))
+            }
+
+            get("/status") {
+                val principal = requireSessionAuth(call)
+                val rawScope = call.request.queryParameters["scope"]?.trim()?.uppercase()
+                val scope = if (rawScope.isNullOrEmpty()) "PRIVATE" else rawScope
+                if (scope !in setOf("PUBLIC", "PRIVATE")) {
+                    throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
+                }
+                val scopeKey = fullProbeScopeKey(scope, principal.userId)
+                val status = services.fullPoolProbeRunner.status(scopeKey)
+                if (status == null) {
+                    call.respond(HttpStatusCode.NoContent)
+                    return@get
+                }
+                val maskError = scope == "PUBLIC" && !principal.isAdmin
+                call.respond(HttpStatusCode.OK, status.toDto(maskError = maskError))
+            }
+
+            post("/cancel") {
+                val principal = requireSessionAuth(call)
+                val bodyText = call.receiveTextBounded(MAX_PROBE_SINGLE_JSON_BYTES)
+                val req = if (bodyText.isBlank()) {
+                    FullPoolProbeCancelRequest()
+                } else {
+                    probeJson.decodeFromString<FullPoolProbeCancelRequest>(bodyText)
+                }
+                val scope = req.scope.trim().uppercase()
+                if (scope !in setOf("PUBLIC", "PRIVATE")) {
+                    throw AuthException(400, "Scope must be PUBLIC or PRIVATE")
+                }
+                if (scope == "PUBLIC" && !principal.isAdmin) {
+                    throw AuthException(403, "Admin role required to cancel PUBLIC full-pool probe")
+                }
+                val scopeKey = fullProbeScopeKey(scope, principal.userId)
+                val existing = services.fullPoolProbeRunner.status(scopeKey)
+                    ?: throw AuthException(404, "No full-pool probe job found for $scope")
+                services.fullPoolProbeRunner.cancel(scopeKey)
+                val refreshed = services.fullPoolProbeRunner.status(scopeKey) ?: existing
+                call.respond(HttpStatusCode.OK, refreshed.toDto(maskError = false))
+            }
         }
     }
 
@@ -324,6 +453,14 @@ internal suspend fun AppServices.executeSourceProbeBatch(
     }
 
     lastProbeAt.set(recordedAt)
+    val touchedPublic = rows.any { it[BookSourcesTable.scope] == "PUBLIC" }
+    if (touchedPublic) {
+        invalidateSearchCachesForScope("PUBLIC", null)
+    } else {
+        rows.mapNotNull { it[BookSourcesTable.ownerId] }.distinct().forEach { ownerId ->
+            invalidateSearchCachesForScope("PRIVATE", ownerId)
+        }
+    }
 
     return SourceProbeResponse(
         total = batch.total,
@@ -337,6 +474,28 @@ internal suspend fun AppServices.executeSourceProbeBatch(
         items = items,
     )
 }
+
+private fun fullProbeScopeKey(scope: String, userId: Long): String =
+    if (scope == "PUBLIC") "PUBLIC" else "PRIVATE:$userId"
+
+private fun FullPoolProbeStatus.toDto(maskError: Boolean): FullPoolProbeStatusDto =
+    FullPoolProbeStatusDto(
+        scopeKey = scopeKey,
+        jobId = jobId,
+        running = running,
+        cancelled = cancelled,
+        total = total,
+        processed = processed,
+        ok = ok,
+        empty = empty,
+        timeout = timeout,
+        ssrfBlocked = ssrfBlocked,
+        error = error,
+        autoDisabledCount = autoDisabledCount,
+        startedAt = startedAt,
+        finishedAt = finishedAt,
+        errorMessage = if (maskError && errorMessage != null) "Probe failed" else errorMessage,
+    )
 
 private fun ProbeOutcomeKind.toDbStatus(): SourceProbeStatus = when (this) {
     ProbeOutcomeKind.OK -> SourceProbeStatus.OK

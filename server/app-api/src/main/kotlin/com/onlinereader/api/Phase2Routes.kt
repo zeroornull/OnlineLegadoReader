@@ -1738,6 +1738,9 @@ internal suspend fun AppServices.performSubscriptionSyncUnlocked(
         sourceHealthTracker.reset(srcId.toString())
         clearSourceHealthPersistState(srcId)
     }
+    if (addedCount > 0 || updatedCount > 0) {
+        invalidateSearchCachesForScope(scope, ownerId)
+    }
 
     return SyncSubscriptionResponse(
         subscription = updatedSubDto,

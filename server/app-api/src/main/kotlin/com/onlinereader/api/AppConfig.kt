@@ -27,8 +27,11 @@ data class AppConfig(
     val l2CacheMaxEntryBytes: Int = 2 * 1024 * 1024,
     val l2CacheMaxTotalBytes: Long = 2L * 1024 * 1024 * 1024,
     val l2CacheEvictIntervalMinutes: Long = 30L,
-    val searchMaxConcurrency: Int = 8,
-    val searchPerSourceTimeoutMs: Long = 6_000L,
+    val searchMaxConcurrency: Int = 24,
+    val searchPerSourceTimeoutMs: Long = 2_500L,
+    val searchDefaultLimit: Int = 30,
+    val searchDefaultBudgetMs: Long = 8_000L,
+    val searchCacheTtlSeconds: Long = 300L,
     val searchMaxActivePerUser: Int = 2,
     val authRegisterRateLimitPerMin: Int = 20,
     val authLoginRateLimitPerMin: Int = 30,
@@ -233,9 +236,16 @@ data class AppConfig(
                     ?: (2L * 1024 * 1024 * 1024),
                 l2CacheEvictIntervalMinutes = env["L2_CACHE_EVICT_INTERVAL_MINUTES"]?.toLongOrNull()?.coerceAtLeast(1L)
                     ?: 30L,
-                searchMaxConcurrency = env["SEARCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 32) ?: 8,
-                searchPerSourceTimeoutMs = env["SEARCH_SOURCE_TIMEOUT_MS"]?.toLongOrNull()?.coerceIn(500L, 30_000L)
-                    ?: 6_000L,
+                searchMaxConcurrency = env["SEARCH_MAX_CONCURRENCY"]?.toIntOrNull()?.coerceIn(1, 32) ?: 24,
+                searchPerSourceTimeoutMs = (env["SEARCH_PER_SOURCE_TIMEOUT_MS"] ?: env["SEARCH_SOURCE_TIMEOUT_MS"])
+                    ?.toLongOrNull()
+                    ?.coerceIn(500L, 15_000L)
+                    ?: 2_500L,
+                searchDefaultLimit = env["SEARCH_DEFAULT_LIMIT"]?.toIntOrNull()?.coerceIn(1, 200) ?: 30,
+                searchDefaultBudgetMs = env["SEARCH_DEFAULT_BUDGET_MS"]?.toLongOrNull()?.coerceIn(1_000L, 60_000L)
+                    ?: 8_000L,
+                searchCacheTtlSeconds = env["SEARCH_CACHE_TTL_SECONDS"]?.toLongOrNull()?.coerceIn(0L, 3_600L)
+                    ?: 300L,
                 searchMaxActivePerUser = env["SEARCH_MAX_ACTIVE_PER_USER"]?.toIntOrNull()?.coerceIn(1, 16) ?: 2,
                 authRegisterRateLimitPerMin = env["AUTH_REGISTER_RATE_LIMIT_PER_MIN"]?.toIntOrNull()?.coerceIn(1, 1000)
                     ?: 20,

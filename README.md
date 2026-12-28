@@ -53,6 +53,8 @@ cp .env.example .env
 
 > **Automated Book-Source Maintenance (optional):** Scheduled subscription sync is enabled by default (`AUTO_SUBSCRIPTION_SYNC_ENABLED=true`, checked every `AUTO_SUBSCRIPTION_SYNC_CHECK_MINUTES=5` minutes; only syncs enabled subscriptions with `syncIntervalMinutes >= 15`). Scheduled PUBLIC source probing is opt-in (`AUTO_PROBE_ENABLED=false`, `AUTO_PROBE_INTERVAL_HOURS=12`, `AUTO_PROBE_FAILURE_THRESHOLD=3`, `AUTO_PROBE_KEYWORD=星`). See `.env.example` for valid bounds.
 
+> **Fast Staged Search & Cache (optional):** Search streams prioritized Top-N batches (`SEARCH_DEFAULT_LIMIT=30`, `SEARCH_DEFAULT_BUDGET_MS=8000`, `SEARCH_MAX_CONCURRENCY=24`, `SEARCH_PER_SOURCE_TIMEOUT_MS=2500`) ordered by probe health and latency, with short-TTL tenant-isolated caching (`SEARCH_CACHE_TTL_SECONDS=300`, set `0` to disable). See `.env.example` for clamping ranges.
+
 ### 2. Local Development
 
 **Backend (JDK 25+):**

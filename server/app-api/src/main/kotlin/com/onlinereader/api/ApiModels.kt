@@ -293,6 +293,13 @@ data class SearchDoneEventDto(
     val succeededSources: Int = 0,
     val failedSources: Int = 0,
     val skippedSources: Int = 0,
+    val poolTotal: Int = totalSources,
+    val offset: Int = 0,
+    val remainingSources: Int = 0,
+    val hasMore: Boolean = false,
+    val nextOffset: Int? = null,
+    val timedOutBudget: Boolean = false,
+    val cached: Boolean = false,
 )
 
 @Serializable
@@ -676,6 +683,39 @@ data class SourceAutomationStatusDto(
     val autoProbeFailureThreshold: Int,
     val lastProbeAt: Long? = null,
     val lastSyncTickAt: Long? = null,
+)
+
+@Serializable
+data class FullPoolProbeRequest(
+    val scope: String = "PRIVATE",
+    val keyword: String? = null,
+    val autoDisable: Boolean = true,
+    val failureThreshold: Int? = null,
+    val chunkSize: Int? = null,
+)
+
+@Serializable
+data class FullPoolProbeCancelRequest(
+    val scope: String = "PRIVATE",
+)
+
+@Serializable
+data class FullPoolProbeStatusDto(
+    val scopeKey: String,
+    val jobId: String,
+    val running: Boolean,
+    val cancelled: Boolean,
+    val total: Int,
+    val processed: Int,
+    val ok: Int,
+    val empty: Int,
+    val timeout: Int,
+    val ssrfBlocked: Int,
+    val error: Int,
+    val autoDisabledCount: Int,
+    val startedAt: Long,
+    val finishedAt: Long? = null,
+    val errorMessage: String? = null,
 )
 
 // ---------- Phase 5: Silent Fallback & Offline Archive DTOs ----------

@@ -6,9 +6,11 @@ import com.onlinereader.cache.CachedChapter
 import com.onlinereader.cache.CachedToc
 import com.onlinereader.cache.ChapterPrefetcher
 import com.onlinereader.cache.FileL2ChapterStore
+import com.onlinereader.cache.SearchResultCache
 import com.onlinereader.cache.TwoTierChapterCache
 import com.onlinereader.crawler.BookUpdateScheduler
 import com.onlinereader.crawler.ChapterFallbackResolver
+import com.onlinereader.crawler.FullPoolProbeRunner
 import com.onlinereader.crawler.HostRateLimiter
 import com.onlinereader.crawler.SafeHttpClient
 import com.onlinereader.crawler.SearchFanoutScheduler
@@ -293,7 +295,9 @@ class AppServices(
         outboundProxyUrl = config.outboundProxyUrl,
     )
 
-    val rateLimiter: HostRateLimiter = rateLimiterOverride ?: HostRateLimiter()
+    val rateLimiter: HostRateLimiter = rateLimiterOverride ?: HostRateLimiter(
+        maxGlobalConcurrency = maxOf(32, config.searchMaxConcurrency + 8),
+    )
 
     val httpFetcher: HttpFetcher = httpFetcherOverride ?: CrawlerHttpFetcher(
         httpClient = httpClient,
@@ -333,9 +337,34 @@ class AppServices(
 
     val sourceProbeScheduler: SourceProbeScheduler = SourceProbeScheduler(
         healthTracker = sourceHealthTracker,
-        maxConcurrency = 4,
-        perSourceTimeoutMs = 6_000L,
+        maxConcurrency = 8,
+        perSourceTimeoutMs = 4_000L,
     )
+
+    val searchResultCache: SearchResultCache<SearchResultDto> = SearchResultCache(
+        maxEntries = SearchResultCache.DEFAULT_MAX_ENTRIES,
+        ttl = Duration.ofSeconds(config.searchCacheTtlSeconds.coerceAtLeast(1L)),
+    )
+
+    val fullPoolProbeRunner: FullPoolProbeRunner = FullPoolProbeRunner()
+
+    /**
+     * Invalidates cached search batches affected by mutations in [scope].
+     * PUBLIC changes clear all entries because mixed user-scoped entries also include PUBLIC sources.
+     */
+    fun invalidateSearchCachesForScope(scope: String, ownerId: Long?) {
+        when (scope.trim().uppercase()) {
+            "PUBLIC" -> searchResultCache.invalidateAll()
+            "PRIVATE" -> {
+                if (ownerId != null) {
+                    searchResultCache.invalidateUser(ownerId)
+                } else {
+                    searchResultCache.invalidateAll()
+                }
+            }
+            else -> searchResultCache.invalidateAll()
+        }
+    }
 
     val subscriptionSyncScheduler: SubscriptionSyncScheduler = SubscriptionSyncScheduler(
         dueLoader = {
@@ -544,6 +573,7 @@ class AppServices(
         closeQuietly { cacheEvictionJob.cancel() }
         closeQuietly { maintenanceScope.cancel() }
         closeQuietly { subscriptionSyncScheduler.close() }
+        closeQuietly { fullPoolProbeRunner.close() }
         closeQuietly { sourceProbeScheduler.close() }
         closeQuietly { bookUpdateScheduler.close() }
         closeQuietly { chapterPrefetcher.close() }
