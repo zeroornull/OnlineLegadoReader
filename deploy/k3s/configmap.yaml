@@ -15,9 +15,8 @@ data:
   # Required behind Traefik TLS termination because Ktor CIO sees plain HTTP
   # internally and treats https://reader.173114.xyz Origin headers as cross-origin.
   CORS_ALLOWED_ORIGINS: "https://reader.173114.xyz"
-  # Initially disabled per owner choice. Because reader.173114.xyz is public-facing,
-  # switch to "true" after registering the first (ADMIN) user.
-  REQUIRE_INVITE_CODE: "false"
+  # Require admin-issued invite codes for registration on public reader.173114.xyz.
+  REQUIRE_INVITE_CODE: "true"
   # Serial offline chapter caching with pacing to reduce upstream rate-limiting.
   CACHE_JOB_MAX_CONCURRENCY: "1"
   CACHE_JOB_MIN_INTERVAL_MS: "500"
