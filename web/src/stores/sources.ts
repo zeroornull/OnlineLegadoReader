@@ -18,7 +18,7 @@ import {
   type SourceScope,
   type UpdateSourcePayload,
 } from '../api/client'
-import { getProbeStatusMeta } from '../utils/format'
+import { formatProbeJobProgress, getProbeStatusMeta } from '../utils/format'
 
 export const useSourcesStore = defineStore('sources', () => {
   const items = ref<BookSourceDto[]>([])
@@ -32,7 +32,9 @@ export const useSourcesStore = defineStore('sources', () => {
   const automationStatus = ref<SourceAutomationStatusDto | null>(null)
   const lastProbeResultByScope = ref<Partial<Record<SourceScope, SourceProbeResponse>>>({})
   const fullProbeStatusByScope = ref<Partial<Record<SourceScope, FullPoolProbeStatusDto>>>({})
+  const recoveryJobIdByScope = ref<Partial<Record<SourceScope, string>>>({})
   const startingFullProbe = ref(false)
+  const startingFullProbeMode = ref<'full' | 'recovery' | null>(null)
   const cancellingFullProbe = ref(false)
   const probeUnavailable = ref(false)
   const FULL_PROBE_POLL_MS = 2000
@@ -69,8 +71,21 @@ export const useSourcesStore = defineStore('sources', () => {
     pollingScopes.clear()
   }
 
+  function setRecoveryJobId(scope: SourceScope, jobId: string | null) {
+    const next = { ...recoveryJobIdByScope.value }
+    if (jobId) next[scope] = jobId
+    else delete next[scope]
+    recoveryJobIdByScope.value = next
+  }
+
+  function isScopeRecoveryProbe(scope: SourceScope): boolean {
+    const status = fullProbeStatusByScope.value[scope]
+    return Boolean(status && recoveryJobIdByScope.value[scope] === status.jobId)
+  }
+
   function clearFullProbeStatus(scope: SourceScope) {
     stopFullProbePolling(scope)
+    setRecoveryJobId(scope, null)
     const next = { ...fullProbeStatusByScope.value }
     delete next[scope]
     fullProbeStatusByScope.value = next
@@ -90,7 +105,9 @@ export const useSourcesStore = defineStore('sources', () => {
     automationStatus.value = null
     lastProbeResultByScope.value = {}
     fullProbeStatusByScope.value = {}
+    recoveryJobIdByScope.value = {}
     startingFullProbe.value = false
+    startingFullProbeMode.value = null
     cancellingFullProbe.value = false
     probeUnavailable.value = false
   }
@@ -268,6 +285,7 @@ export const useSourcesStore = defineStore('sources', () => {
         if (scopePollGen === getPollGen(scope)) {
           stopFullProbePolling(scope)
         }
+        setRecoveryJobId(scope, null)
         if (wasRunning) {
           const next = { ...fullProbeStatusByScope.value }
           delete next[scope]
@@ -275,6 +293,10 @@ export const useSourcesStore = defineStore('sources', () => {
           await refreshAfterFullProbeDone(scope, gen)
         }
         return null
+      }
+      const isRecovery = recoveryJobIdByScope.value[scope] === status.jobId
+      if (!isRecovery && recoveryJobIdByScope.value[scope]) {
+        setRecoveryJobId(scope, null)
       }
       fullProbeStatusByScope.value = { ...fullProbeStatusByScope.value, [scope]: status }
       if (status.running && resumePolling) {
@@ -287,6 +309,9 @@ export const useSourcesStore = defineStore('sources', () => {
           stopFullProbePolling(scope)
         }
         if (wasRunning || options?.isPollTick) {
+          if (isRecovery && !status.cancelled && !status.errorMessage) {
+            notice.value = formatProbeJobProgress(status, { recoveryOnly: true }).summaryText
+          }
           await refreshAfterFullProbeDone(scope, gen)
         }
       }
@@ -319,12 +344,15 @@ export const useSourcesStore = defineStore('sources', () => {
     }
     const gen = requestGen
     const scopePollGen = getPollGen(payload.scope)
+    const isRecovery = payload.recoveryOnly === true
     startingFullProbe.value = true
+    startingFullProbeMode.value = isRecovery ? 'recovery' : 'full'
     error.value = ''
     notice.value = ''
     try {
       const status = await api.startFullPoolProbe(payload)
       if (gen !== requestGen) return null
+      setRecoveryJobId(payload.scope, isRecovery ? status.jobId : null)
       fullProbeStatusByScope.value = { ...fullProbeStatusByScope.value, [payload.scope]: status }
       if (status.running) {
         if (scopePollGen === getPollGen(payload.scope)) {
@@ -334,6 +362,9 @@ export const useSourcesStore = defineStore('sources', () => {
       } else {
         if (scopePollGen === getPollGen(payload.scope)) {
           stopFullProbePolling(payload.scope)
+        }
+        if (isRecovery && !status.cancelled && !status.errorMessage) {
+          notice.value = formatProbeJobProgress(status, { recoveryOnly: true }).summaryText
         }
         await refreshAfterFullProbeDone(payload.scope, gen)
       }
@@ -347,10 +378,13 @@ export const useSourcesStore = defineStore('sources', () => {
         notice.value = '后端尚未启用全池体检接口（POST /api/sources/probe/full），待 app-api 联调后生效。'
         return null
       }
-      error.value = e instanceof Error ? e.message : '启动全池体检失败'
+      error.value = e instanceof Error ? e.message : isRecovery ? '启动回血复测失败' : '启动全池体检失败'
       return null
     } finally {
-      if (gen === requestGen) startingFullProbe.value = false
+      if (gen === requestGen) {
+        startingFullProbe.value = false
+        startingFullProbeMode.value = null
+      }
     }
   }
 
@@ -489,8 +523,10 @@ export const useSourcesStore = defineStore('sources', () => {
     lastProbeResultByScope,
     fullProbeStatusByScope,
     startingFullProbe,
+    startingFullProbeMode,
     cancellingFullProbe,
     probeUnavailable,
+    isScopeRecoveryProbe,
     load,
     loadProbeSummary,
     loadAutomationStatus,

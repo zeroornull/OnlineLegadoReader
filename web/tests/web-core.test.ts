@@ -19,8 +19,10 @@ import {
 import {
   aggregateSearchResults,
   buildLocalBookDownloadName,
+  buildRecoveryProbeRequest,
   buildSwitchedReaderQuery,
   clampDebugPage,
+  cleanAuthorDisplay,
   countExactTitleMatches,
   formatArchiveSummary,
   formatCharCount,
@@ -1110,4 +1112,245 @@ test('shouldAutoContinueSearch respects exact hits, hasMore, batch cap, time bud
   assert.equal(shouldAutoContinueSearch({ ...base, cancelled: true }), false)
   assert.equal(shouldAutoContinueSearch({ ...base, hadError: true }), false)
   assert.equal(shouldAutoContinueSearch({ ...base, query: '   ' }), false)
+})
+
+test('cleanAuthorDisplay strips conservative author prefixes and trailing 著 without harming names', () => {
+  assert.equal(cleanAuthorDisplay('作者：蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作者: 蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作 者：蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作 者 :  蛊真人 '), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作者：作者：蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作者：：蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('文/蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('文／蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('文：蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('文: 蛊真人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('： 野史编织者'), '野史编织者')
+  assert.equal(cleanAuthorDisplay(': 野史编织者'), '野史编织者')
+  assert.equal(cleanAuthorDisplay('蛊真人著'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('蛊真人 著'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('蛊真人\u3000\u3000著'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作者：蛊真人著'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('著'), '著')
+  assert.equal(cleanAuthorDisplay('  著  '), '著')
+  assert.equal(cleanAuthorDisplay('作者：著'), '著')
+  assert.equal(cleanAuthorDisplay('蛊真人x'), '蛊真人x')
+  assert.equal(cleanAuthorDisplay('蛊真人著著'), '蛊真人著')
+  assert.equal(cleanAuthorDisplay('文豪野犬'), '文豪野犬')
+  assert.equal(cleanAuthorDisplay('作者甲'), '作者甲')
+  assert.equal(cleanAuthorDisplay('著书立说'), '著书立说')
+  assert.equal(cleanAuthorDisplay('蛊\u0000真\u200b人'), '蛊真人')
+  assert.equal(cleanAuthorDisplay('作者：'), '')
+  assert.equal(cleanAuthorDisplay('：'), '')
+  assert.equal(cleanAuthorDisplay('   \u3000  '), '')
+  assert.equal(cleanAuthorDisplay(''), '')
+  assert.equal(cleanAuthorDisplay(null), '')
+  assert.equal(cleanAuthorDisplay(undefined), '')
+})
+
+test('aggregateSearchResults merges author prefix/suffix variants and keeps distinct suffixes separate', () => {
+  const groups = aggregateSearchResults(
+    [
+      {
+        key: 'aikan',
+        sourceId: 1,
+        bookUrl: 'https://aikan.example/book/1',
+        name: '蛊真人',
+        author: '作者：蛊真人',
+        healthScore: 95,
+        latencyMs: 120,
+      },
+      {
+        key: 'ting',
+        sourceId: 2,
+        bookUrl: 'https://ting.example/book/1',
+        name: '蛊真人',
+        author: '蛊真人',
+        healthScore: 90,
+        latencyMs: 150,
+      },
+      {
+        key: 'zhu',
+        sourceId: 3,
+        bookUrl: 'https://zhu.example/book/1',
+        name: '蛊真人',
+        author: '蛊真人著',
+        healthScore: 85,
+        latencyMs: 200,
+      },
+      {
+        key: 'colon',
+        sourceId: 4,
+        bookUrl: 'https://colon.example/book/1',
+        name: '蛊真人',
+        author: '： 蛊真人',
+        healthScore: 80,
+        latencyMs: 220,
+      },
+      {
+        key: 'distinct-suffix',
+        sourceId: 5,
+        bookUrl: 'https://other.example/book/1',
+        name: '蛊真人',
+        author: '蛊真人x',
+        healthScore: 99,
+        latencyMs: 50,
+      },
+      {
+        key: 'label-only-primary',
+        sourceId: 6,
+        bookUrl: 'https://empty1.example/book/1',
+        name: '野史录',
+        author: '作者：',
+        healthScore: 95,
+        latencyMs: 100,
+      },
+      {
+        key: 'label-only-fallback',
+        sourceId: 7,
+        bookUrl: 'https://empty2.example/book/1',
+        name: '野史录',
+        author: '： 野史编织者',
+        healthScore: 80,
+        latencyMs: 150,
+      },
+    ],
+    '蛊真人',
+  )
+
+  assert.equal(groups.length, 4)
+
+  const merged = groups[0]!
+  assert.equal(merged.name, '蛊真人')
+  assert.equal(merged.author, '蛊真人')
+  assert.equal(merged.sourceCount, 4)
+  assert.deepEqual(
+    [merged.primary.key, ...merged.alternates.map((item) => item.key)],
+    ['aikan', 'ting', 'zhu', 'colon'],
+  )
+
+  const distinct = groups[1]!
+  assert.equal(distinct.author, '蛊真人x')
+  assert.equal(distinct.sourceCount, 1)
+  assert.equal(distinct.primary.key, 'distinct-suffix')
+
+  const labelOnlyPrimary = groups[2]!
+  assert.equal(labelOnlyPrimary.primary.key, 'label-only-primary')
+  assert.equal(labelOnlyPrimary.author, '')
+  const labelOnlyFallback = groups[3]!
+  assert.equal(labelOnlyFallback.primary.key, 'label-only-fallback')
+  assert.equal(labelOnlyFallback.author, '野史编织者')
+})
+
+test('buildRecoveryProbeRequest and formatProbeJobProgress recoveryOnly mode produce crisp payloads and messages', () => {
+  assert.deepEqual(buildRecoveryProbeRequest('PUBLIC'), {
+    scope: 'PUBLIC',
+    recoveryOnly: true,
+  })
+  assert.deepEqual(buildRecoveryProbeRequest('PRIVATE', '   '), {
+    scope: 'PRIVATE',
+    recoveryOnly: true,
+  })
+  assert.deepEqual(buildRecoveryProbeRequest('PUBLIC', '  星辰  '), {
+    scope: 'PUBLIC',
+    recoveryOnly: true,
+    keyword: '星辰',
+  })
+  assert.equal(buildRecoveryProbeRequest('PRIVATE', 'a'.repeat(50)).keyword?.length, 32)
+
+  assert.deepEqual(formatProbeJobProgress(null, { recoveryOnly: true }), {
+    pct: 0,
+    summaryText: '暂无回血复测任务',
+  })
+
+  const running = formatProbeJobProgress(
+    {
+      running: true,
+      cancelled: false,
+      total: 400,
+      processed: 100,
+      ok: 12,
+      empty: 20,
+      timeout: 30,
+      ssrfBlocked: 3,
+      error: 35,
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(running.pct, 25)
+  assert.equal(
+    running.summaryText,
+    '回血复测中（100/400，25%） · 已恢复 12 · 空结果 20 · 超时 30 · SSRF 3 · 失败 35',
+  )
+
+  const stopping = formatProbeJobProgress(
+    {
+      running: true,
+      cancelled: true,
+      total: 50,
+      processed: 25,
+      ok: 4,
+      error: 21,
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(stopping.pct, 50)
+  assert.ok(stopping.summaryText.startsWith('停止中（25/50，50%） · 已恢复 4'))
+
+  const cancelled = formatProbeJobProgress(
+    {
+      running: false,
+      cancelled: true,
+      total: 50,
+      processed: 20,
+      ok: 3,
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(cancelled.pct, 40)
+  assert.equal(cancelled.summaryText, '回血复测已停止：检查 20/50 个自动停用源，恢复 3 个')
+
+  const failed = formatProbeJobProgress(
+    {
+      running: false,
+      cancelled: false,
+      total: 50,
+      processed: 10,
+      ok: 2,
+      errorMessage: ' 数据库异常 ',
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(failed.pct, 20)
+  assert.equal(failed.summaryText, '回血复测异常（10/50，20%）：数据库异常 · 已恢复 2 个')
+
+  const finished = formatProbeJobProgress(
+    {
+      running: false,
+      cancelled: false,
+      total: 468,
+      processed: 468,
+      ok: 19,
+      empty: 100,
+      timeout: 50,
+      ssrfBlocked: 9,
+      error: 290,
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(finished.pct, 100)
+  assert.equal(finished.summaryText, '回血复测完成：检查 468 个自动停用源，恢复 19 个')
+
+  const emptyFinished = formatProbeJobProgress(
+    {
+      running: false,
+      cancelled: false,
+      total: 0,
+      processed: 0,
+      ok: 0,
+    },
+    { recoveryOnly: true },
+  )
+  assert.equal(emptyFinished.pct, 0)
+  assert.equal(emptyFinished.summaryText, '回血复测完成：检查 0 个自动停用源，恢复 0 个')
 })

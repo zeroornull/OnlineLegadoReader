@@ -9,6 +9,7 @@ import {
 } from '../api/client'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useSourcesStore } from '../stores/sources'
+import { cleanAuthorDisplay } from '../utils/format'
 import BookCoverCard from './BookCoverCard.vue'
 import StatusBanner from './StatusBanner.vue'
 
@@ -198,7 +199,7 @@ watch(
           <div class="search-result-cover">
             <BookCoverCard
               :name="item.name"
-              :author="item.author"
+              :author="cleanAuthorDisplay(item.author)"
               type="ONLINE"
               :cover-url="item.coverUrl"
               compact
@@ -211,7 +212,7 @@ watch(
               <span class="badge">{{ item.sourceName }}</span>
             </div>
             <div class="muted" style="font-size: 0.85rem">
-              作者：{{ item.author || '未知' }}
+              作者：{{ cleanAuthorDisplay(item.author) || '未知' }}
               <template v-if="item.latestChapter"> · 最新：{{ item.latestChapter }}</template>
             </div>
             <p v-if="item.intro" class="search-intro">{{ item.intro }}</p>
