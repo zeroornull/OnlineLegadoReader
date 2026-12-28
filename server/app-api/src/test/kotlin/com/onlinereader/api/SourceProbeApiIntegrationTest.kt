@@ -1,8 +1,10 @@
 package com.onlinereader.api
 
 import com.onlinereader.crawler.SsrfBlockedException
+import com.onlinereader.db.BookSourcesTable
 import com.onlinereader.db.DatabaseConfig
 import com.onlinereader.db.DbType
+import com.onlinereader.db.SourceProbeStatus
 import com.onlinereader.db.SourceSubscriptionsTable
 import com.onlinereader.source.http.HttpFetcher
 import com.onlinereader.source.http.HttpRequestSpec
@@ -23,6 +25,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -34,6 +37,7 @@ import org.jetbrains.exposed.v1.jdbc.update
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -305,7 +309,9 @@ class SourceProbeApiIntegrationTest {
                 assertEquals("OK", byId.getValue(pubOk.id).status)
                 assertEquals(1, byId.getValue(pubOk.id).matchedCount)
                 assertEquals("EMPTY", byId.getValue(pubEmpty.id).status)
-                assertEquals(1, byId.getValue(pubEmpty.id).consecutiveFailures)
+                assertEquals(0, byId.getValue(pubEmpty.id).consecutiveFailures)
+                assertFalse(byId.getValue(pubEmpty.id).autoDisabled)
+                assertTrue(byId.getValue(pubEmpty.id).enabled)
                 assertEquals("SSRF_BLOCKED", byId.getValue(pubSsrf.id).status)
                 val ssrfErr = byId.getValue(pubSsrf.id).error.orEmpty()
                 assertTrue(ssrfErr.contains("Blocked private host 127.0.0.1"), "Got: $ssrfErr")
@@ -600,5 +606,355 @@ class SourceProbeApiIntegrationTest {
         } finally {
             tempDir.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun `repeated EMPTY probes do not increment consecutiveFailures or auto-disable`() {
+        val tempDir = Files.createTempDirectory("or-probe-empty-tier")
+        try {
+            val config = testConfig(tempDir, autoProbeFailureThreshold = 2)
+            val fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequestSpec): HttpResponseData = htmlResponse(
+                    request.url,
+                    """<html><body><div class="none">empty</div></body></html>""",
+                )
+            }
+            val services = AppServices(config = config, httpFetcherOverride = fetcher)
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+                val (admin, _, _) = bootstrapUsers()
+                val source = createSource(admin.token, "PUBLIC", "EmptySource", "https://empty-tier.example")
+
+                repeat(4) { attempt ->
+                    val resp = client.post("/api/sources/${source.id}/probe") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                SourceProbeSingleRequest(
+                                    keyword = "不存在的书名",
+                                    autoDisable = true,
+                                    failureThreshold = 2,
+                                ),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.OK, resp.status, "Attempt $attempt failed: ${resp.bodyAsText()}")
+                    val item = json.decodeFromString<SourceProbeItemDto>(resp.bodyAsText())
+                    assertEquals("EMPTY", item.status)
+                    assertEquals(0, item.consecutiveFailures)
+                    assertFalse(item.autoDisabled)
+                    assertTrue(item.enabled)
+                }
+
+                val row = transaction(services.dbHandle.database) {
+                    BookSourcesTable.selectAll()
+                        .where { BookSourcesTable.id eq source.id }
+                        .first()
+                }
+                assertTrue(row[BookSourcesTable.enabled])
+                assertNull(row[BookSourcesTable.autoDisabledAt])
+                assertEquals(0, row[BookSourcesTable.consecutiveCheckFailures])
+                assertEquals("EMPTY", row[BookSourcesTable.lastCheckStatus])
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `POST probe full with statuses probes only matching enabled sources and rejects invalid requests`() {
+        val tempDir = Files.createTempDirectory("or-probe-full-statuses")
+        try {
+            val config = testConfig(tempDir, autoProbeFailureThreshold = 3)
+            val fetchedHosts = CopyOnWriteArrayList<String>()
+            val fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequestSpec): HttpResponseData {
+                    val url = request.url
+                    fetchedHosts.add(url)
+                    return when {
+                        url.startsWith("https://st-ok.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/1">星海</a></div></body></html>""",
+                        )
+                        url.startsWith("https://st-empty.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="none">no hit</div></body></html>""",
+                        )
+                        url.startsWith("https://st-err.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/2">恢复星</a></div></body></html>""",
+                        )
+                        url.startsWith("https://st-timeout.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/3">超时恢复</a></div></body></html>""",
+                        )
+                        url.startsWith("https://st-ssrf.example") -> throw SsrfBlockedException("Blocked test host")
+                        else -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/4">私有</a></div></body></html>""",
+                        )
+                    }
+                }
+            }
+            val services = AppServices(config = config, httpFetcherOverride = fetcher)
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+                val (admin, alice, bob) = bootstrapUsers()
+
+                val pubOk = createSource(admin.token, "PUBLIC", "StOk", "https://st-ok.example")
+                val pubEmpty = createSource(admin.token, "PUBLIC", "StEmpty", "https://st-empty.example")
+                val pubErr = createSource(admin.token, "PUBLIC", "StErr", "https://st-err.example")
+                val pubTimeout = createSource(admin.token, "PUBLIC", "StTimeout", "https://st-timeout.example")
+                val pubSsrf = createSource(admin.token, "PUBLIC", "StSsrf", "https://st-ssrf.example")
+                val bobErr = createSource(bob.token, "PRIVATE", "BobErr", "https://bob-err.example")
+
+                // Seed prior statuses without disabling any source.
+                services.sourceProbeRepo.recordProbeResult(pubOk.id, SourceProbeStatus.OK, 50, null, autoDisableEnabled = false)
+                services.sourceProbeRepo.recordProbeResult(pubEmpty.id, SourceProbeStatus.EMPTY, 60, null, autoDisableEnabled = false)
+                services.sourceProbeRepo.recordProbeResult(pubErr.id, SourceProbeStatus.ERROR, 70, "boom", autoDisableEnabled = false)
+                services.sourceProbeRepo.recordProbeResult(pubTimeout.id, SourceProbeStatus.TIMEOUT, 4000, "timeout", autoDisableEnabled = false)
+                services.sourceProbeRepo.recordProbeResult(pubSsrf.id, SourceProbeStatus.SSRF_BLOCKED, 10, "blocked", autoDisableEnabled = false)
+                services.sourceProbeRepo.recordProbeResult(bobErr.id, SourceProbeStatus.ERROR, 70, "bob boom", autoDisableEnabled = false)
+
+                // Invalid status value rejected with 400.
+                assertEquals(
+                    HttpStatusCode.BadRequest,
+                    client.post("/api/sources/probe/full") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                FullPoolProbeRequest(
+                                    scope = "PUBLIC",
+                                    statuses = listOf("ERROR", "UNKNOWN_STATUS"),
+                                ),
+                            ),
+                        )
+                    }.status,
+                )
+
+                // Combining recoveryOnly=true with non-empty statuses rejected with 400.
+                assertEquals(
+                    HttpStatusCode.BadRequest,
+                    client.post("/api/sources/probe/full") {
+                        header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                FullPoolProbeRequest(
+                                    scope = "PUBLIC",
+                                    recoveryOnly = true,
+                                    statuses = listOf("ERROR"),
+                                ),
+                            ),
+                        )
+                    }.status,
+                )
+
+                // Non-admin denied on PUBLIC targeted probe.
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    client.post("/api/sources/probe/full") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            json.encodeToString(
+                                FullPoolProbeRequest(
+                                    scope = "PUBLIC",
+                                    statuses = listOf("ERROR"),
+                                ),
+                            ),
+                        )
+                    }.status,
+                )
+
+                fetchedHosts.clear()
+                val startResp = client.post("/api/sources/probe/full") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            FullPoolProbeRequest(
+                                scope = "PUBLIC",
+                                keyword = "星",
+                                autoDisable = false,
+                                statuses = listOf(" error ", "TIMEOUT", "SSRF_BLOCKED"),
+                                chunkSize = 10,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status)
+                val finalStatus = awaitFullProbeDone("PUBLIC", admin.token)
+                assertEquals(3, finalStatus.total)
+                assertEquals(3, finalStatus.processed)
+                assertEquals(2, finalStatus.ok)
+                assertEquals(1, finalStatus.ssrfBlocked)
+                assertEquals(0, finalStatus.empty)
+                assertEquals(0, finalStatus.error)
+                assertEquals(0, finalStatus.timeout)
+
+                assertTrue(fetchedHosts.any { it.startsWith("https://st-err.example") })
+                assertTrue(fetchedHosts.any { it.startsWith("https://st-timeout.example") })
+                assertTrue(fetchedHosts.any { it.startsWith("https://st-ssrf.example") })
+                assertFalse(fetchedHosts.any { it.startsWith("https://st-ok.example") }, "OK source must be skipped")
+                assertFalse(fetchedHosts.any { it.startsWith("https://st-empty.example") }, "EMPTY source must be skipped")
+                assertFalse(fetchedHosts.any { it.startsWith("https://bob-err.example") }, "PRIVATE source must be skipped")
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `POST probe full with recoveryOnly probes only auto-disabled sources and leaves manual disables untouched`() {
+        val tempDir = Files.createTempDirectory("or-probe-full-recovery")
+        try {
+            val config = testConfig(tempDir, autoProbeFailureThreshold = 1)
+            val fetchedHosts = CopyOnWriteArrayList<String>()
+            val fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequestSpec): HttpResponseData {
+                    val url = request.url
+                    fetchedHosts.add(url)
+                    return when {
+                        url.startsWith("https://rec-auto-ok.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/1">复活书籍</a></div></body></html>""",
+                        )
+                        url.startsWith("https://rec-auto-err.example") -> throw IOException("still down")
+                        url.startsWith("https://rec-manual.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/2">手动禁用不应探测</a></div></body></html>""",
+                        )
+                        url.startsWith("https://rec-enabled-ok.example") -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/3">正常启用不应探测</a></div></body></html>""",
+                        )
+                        else -> htmlResponse(
+                            url,
+                            """<html><body><div class="book"><a class="title" href="/b/4">私有复活</a></div></body></html>""",
+                        )
+                    }
+                }
+            }
+            val services = AppServices(config = config, httpFetcherOverride = fetcher)
+
+            testApplication {
+                application { onlineReaderModule(config, servicesOverride = services) }
+                val (admin, alice, bob) = bootstrapUsers()
+
+                val pubAutoOk = createSource(admin.token, "PUBLIC", "RecAutoOk", "https://rec-auto-ok.example")
+                val pubAutoErr = createSource(admin.token, "PUBLIC", "RecAutoErr", "https://rec-auto-err.example")
+                val pubManual = createSource(admin.token, "PUBLIC", "RecManual", "https://rec-manual.example")
+                val pubEnabledOk = createSource(admin.token, "PUBLIC", "RecEnabledOk", "https://rec-enabled-ok.example")
+                val bobAutoOk = createSource(bob.token, "PRIVATE", "BobAutoOk", "https://bob-auto-ok.example")
+
+                // Auto-disable pubAutoOk, pubAutoErr, and bobAutoOk via probe failure at threshold 1.
+                services.sourceProbeRepo.recordProbeResult(pubAutoOk.id, SourceProbeStatus.ERROR, 50, "down", autoDisableEnabled = true, autoDisableThreshold = 1)
+                services.sourceProbeRepo.recordProbeResult(pubAutoErr.id, SourceProbeStatus.ERROR, 50, "down", autoDisableEnabled = true, autoDisableThreshold = 1)
+                services.sourceProbeRepo.recordProbeResult(bobAutoOk.id, SourceProbeStatus.ERROR, 50, "down", autoDisableEnabled = true, autoDisableThreshold = 1)
+                services.sourceProbeRepo.recordProbeResult(pubEnabledOk.id, SourceProbeStatus.OK, 50, null, autoDisableEnabled = true, autoDisableThreshold = 1)
+
+                // Manually disable pubManual (autoDisabledAt remains null).
+                val manualDisableResp = client.patch("/api/sources/${pubManual.id}") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody(buildJsonObject { put("enabled", false) }.toString())
+                }
+                assertEquals(HttpStatusCode.OK, manualDisableResp.status)
+
+                // Non-admin denied on PUBLIC recovery probe.
+                assertEquals(
+                    HttpStatusCode.Forbidden,
+                    client.post("/api/sources/probe/full") {
+                        header(HttpHeaders.Authorization, "Bearer ${alice.token}")
+                        contentType(ContentType.Application.Json)
+                        setBody(json.encodeToString(FullPoolProbeRequest(scope = "PUBLIC", recoveryOnly = true)))
+                    }.status,
+                )
+
+                fetchedHosts.clear()
+                val startResp = client.post("/api/sources/probe/full") {
+                    header(HttpHeaders.Authorization, "Bearer ${admin.token}")
+                    contentType(ContentType.Application.Json)
+                    setBody(
+                        json.encodeToString(
+                            FullPoolProbeRequest(
+                                scope = "PUBLIC",
+                                keyword = "星",
+                                recoveryOnly = true,
+                                chunkSize = 10,
+                            ),
+                        ),
+                    )
+                }
+                assertEquals(HttpStatusCode.Accepted, startResp.status)
+                val finalStatus = awaitFullProbeDone("PUBLIC", admin.token)
+                assertEquals(2, finalStatus.total)
+                assertEquals(2, finalStatus.processed)
+                assertEquals(1, finalStatus.ok)
+                assertEquals(1, finalStatus.error)
+                assertEquals(0, finalStatus.autoDisabledCount)
+
+                assertTrue(fetchedHosts.any { it.startsWith("https://rec-auto-ok.example") })
+                assertTrue(fetchedHosts.any { it.startsWith("https://rec-auto-err.example") })
+                assertFalse(fetchedHosts.any { it.startsWith("https://rec-manual.example") }, "Manually disabled source must never be probed")
+                assertFalse(fetchedHosts.any { it.startsWith("https://rec-enabled-ok.example") }, "Enabled source must not be probed by recoveryOnly")
+                assertFalse(fetchedHosts.any { it.startsWith("https://bob-auto-ok.example") }, "Other user's PRIVATE source must not be probed")
+
+                val rows = transaction(services.dbHandle.database) {
+                    BookSourcesTable.selectAll().toList().associateBy { it[BookSourcesTable.id] }
+                }
+
+                // Auto-disabled source returning OK is re-enabled and reset.
+                val autoOkRow = rows.getValue(pubAutoOk.id)
+                assertTrue(autoOkRow[BookSourcesTable.enabled])
+                assertNull(autoOkRow[BookSourcesTable.autoDisabledAt])
+                assertEquals(0, autoOkRow[BookSourcesTable.consecutiveCheckFailures])
+                assertEquals("OK", autoOkRow[BookSourcesTable.lastCheckStatus])
+                assertNull(autoOkRow[BookSourcesTable.lastCheckError])
+                assertEquals(0, autoOkRow[BookSourcesTable.failStreak])
+
+                // Auto-disabled source still failing remains auto-disabled.
+                val autoErrRow = rows.getValue(pubAutoErr.id)
+                assertFalse(autoErrRow[BookSourcesTable.enabled])
+                assertNotNull(autoErrRow[BookSourcesTable.autoDisabledAt])
+                assertEquals("ERROR", autoErrRow[BookSourcesTable.lastCheckStatus])
+
+                // Manually disabled source stays untouched.
+                val manualRow = rows.getValue(pubManual.id)
+                assertFalse(manualRow[BookSourcesTable.enabled])
+                assertNull(manualRow[BookSourcesTable.autoDisabledAt])
+
+                // Bob's PRIVATE auto-disabled source stays untouched.
+                val bobRow = rows.getValue(bobAutoOk.id)
+                assertFalse(bobRow[BookSourcesTable.enabled])
+                assertNotNull(bobRow[BookSourcesTable.autoDisabledAt])
+            }
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
+
+    private suspend fun ApplicationTestBuilder.awaitFullProbeDone(
+        scope: String,
+        token: String,
+    ): FullPoolProbeStatusDto {
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (System.currentTimeMillis() < deadline) {
+            val statusResp = client.get("/api/sources/probe/full/status?scope=$scope") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+            }
+            assertEquals(HttpStatusCode.OK, statusResp.status)
+            val parsed = json.decodeFromString<FullPoolProbeStatusDto>(statusResp.bodyAsText())
+            if (!parsed.running) {
+                return parsed
+            }
+            delay(50)
+        }
+        error("Full-pool probe for $scope did not finish within timeout")
     }
 }

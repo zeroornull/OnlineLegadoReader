@@ -25,12 +25,15 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.jdbc.selectAll
 
 private const val MAX_PROBE_BATCH_JSON_BYTES = 16L * 1024L
 private const val MAX_PROBE_SINGLE_JSON_BYTES = 4L * 1024L
 private const val MAX_PROBE_BATCH_SIZE = 100
+private const val MAX_FULL_PROBE_POOL_LIMIT = 10_000
 private const val MAX_PROBE_KEYWORD_LEN = 32
+private val ALLOWED_PROBE_STATUSES: Set<String> = SourceProbeStatus.entries.map { it.name }.toSet()
 
 private val probeJson = Json {
     ignoreUnknownKeys = true
@@ -169,6 +172,23 @@ internal fun Route.registerSourceProbeRoutes(
                     throw AuthException(403, "Admin role required to probe PUBLIC sources")
                 }
 
+                val normalizedStatuses = if (!req.statuses.isNullOrEmpty()) {
+                    val parsed = req.statuses.map { it.trim().uppercase() }
+                    val invalid = parsed.firstOrNull { it !in ALLOWED_PROBE_STATUSES }
+                    if (invalid != null) {
+                        throw AuthException(
+                            400,
+                            "Invalid probe status '$invalid'. Allowed: ${ALLOWED_PROBE_STATUSES.sorted().joinToString(", ")}",
+                        )
+                    }
+                    parsed.toSet()
+                } else {
+                    null
+                }
+                if (req.recoveryOnly && normalizedStatuses != null) {
+                    throw AuthException(400, "Cannot combine recoveryOnly with statuses")
+                }
+
                 val ownerId = if (scope == "PRIVATE") principal.userId else null
                 val scopeKey = fullProbeScopeKey(scope, principal.userId)
                 val keyword = req.keyword
@@ -179,18 +199,29 @@ internal fun Route.registerSourceProbeRoutes(
                 val threshold = (req.failureThreshold ?: config.autoProbeFailureThreshold).coerceIn(1, 10)
                 val chunkSize = (req.chunkSize ?: FullPoolProbeRunner.DEFAULT_CHUNK_SIZE).coerceIn(10, 100)
 
-                val ids = withContext(Dispatchers.IO) {
-                    services.sourceProbeRepo.listEnabledSourceIdsForFullProbe(
-                        scope = scope,
-                        ownerId = ownerId,
-                        onlyUncheckedFirst = true,
-                    )
-                }
-
-                val started = services.fullPoolProbeRunner.start(
+                val started = services.fullPoolProbeRunner.startWithLoader(
                     scopeKey = scopeKey,
-                    sourceIds = ids,
                     chunkSize = chunkSize,
+                    loadTargetSourceIds = {
+                        withContext(Dispatchers.IO) {
+                            when {
+                                req.recoveryOnly -> services.sourceProbeRepo.listAutoDisabledSourceIdsForRecovery(
+                                    scopeKey = scopeKey,
+                                    limit = MAX_FULL_PROBE_POOL_LIMIT,
+                                )
+                                normalizedStatuses != null -> services.sourceProbeRepo.listEnabledSourceIdsByStatuses(
+                                    scopeKey = scopeKey,
+                                    statuses = normalizedStatuses,
+                                    limit = MAX_FULL_PROBE_POOL_LIMIT,
+                                )
+                                else -> services.sourceProbeRepo.listEnabledSourceIdsForFullProbe(
+                                    scope = scope,
+                                    ownerId = ownerId,
+                                    onlyUncheckedFirst = true,
+                                )
+                            }
+                        }
+                    },
                 ) { chunkIds ->
                     val chunkRows = dbQuery(db) {
                         val scopeFilter = if (scope == "PUBLIC") {
@@ -198,10 +229,15 @@ internal fun Route.registerSourceProbeRoutes(
                         } else {
                             (BookSourcesTable.scope eq "PRIVATE") and (BookSourcesTable.ownerId eq principal.userId)
                         }
+                        val stateFilter = if (req.recoveryOnly) {
+                            (BookSourcesTable.enabled eq false) and BookSourcesTable.autoDisabledAt.isNotNull()
+                        } else {
+                            BookSourcesTable.enabled eq true
+                        }
                         BookSourcesTable.selectAll()
                             .where {
                                 scopeFilter and
-                                    (BookSourcesTable.enabled eq true) and
+                                    stateFilter and
                                     (BookSourcesTable.id inList chunkIds)
                             }
                             .orderBy(BookSourcesTable.id to SortOrder.ASC)

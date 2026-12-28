@@ -692,6 +692,8 @@ data class FullPoolProbeRequest(
     val autoDisable: Boolean = true,
     val failureThreshold: Int? = null,
     val chunkSize: Int? = null,
+    val statuses: List<String>? = null,
+    val recoveryOnly: Boolean = false,
 )
 
 @Serializable
