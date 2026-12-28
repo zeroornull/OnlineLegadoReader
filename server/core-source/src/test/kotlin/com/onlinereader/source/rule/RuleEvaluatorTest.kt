@@ -2,6 +2,8 @@ package com.onlinereader.source.rule
 
 import com.onlinereader.source.bridge.RuleCompilerCache
 import com.onlinereader.source.http.UserSourceContext
+import com.onlinereader.source.rhino.RhinoExecutionException
+import com.onlinereader.source.rhino.RhinoTimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -462,5 +464,95 @@ class RuleEvaluatorTest {
             "https://example.com/book/10,{webView:\u201Ctrue\u201D}",
             eval.getString("div.rel a.0@href##$##,{webView:\u201Ctrue\u201D}", multiHrefHtml, isUrl = true),
         )
+    }
+
+    @Test
+    fun `findJsInlineTemplates handles regex char classes outer quotes comments blocks and template literals`() {
+        val line62 = """if(java.get("原")!=1)lr=(!lr.indexOf("　　")?lr.replace(/>(?!　　|\s*(?:(?:(?:n?b)?s)?p)?;)\s*(?=[^\s<>])/g,">︴"):lr).replace(/((?:[〖【『「（《〈〔［\[(][^〖【『「（《〈〔［\[()］〕〉》）」』】〗\]]*[)］〕〉》）」』】〗\]]\s*)*(?:第?\s*[一二三四五六七八九十百千万〇零0-9]+\s*[章节回話话：:.．,，、]*\s*)?{{n=(t=title.match(/\S+$/)[0].replace(/[*$|?+\\\^\[\](){}/]/g,".?")).replace(/^(正文[^\u4e00-\u9fa5A-Za-z]*|第?[一二三四五六七八九十百千万〇零0-9]+[章节回話话\s：:.．,，、]*)+/,""),n!=t&&/\S/.test(n)?"(?:第?\\s*[一二三四五六七八九十百千万〇零0-9]+\\s*[章节回話话：:.．,，、]*\\s*"+n+"|"+t+")":t}}(?:\s*[〖【『「（《〈〔［\[(][^〖【『「（《〈〔［\[()］〕〉》）」』】〗\]]*[)］〕〉》）」』】〗\]])*)/g,"⚙️$1⚙️")+"📑""""
+        val spans = RuleParser.findJsInlineTemplates(line62)
+        assertEquals(1, spans.size)
+        assertTrue(spans[0].inner.startsWith("n=(t=title.match("))
+        assertTrue(spans[0].inner.endsWith("\":t"))
+
+        // Quotes inside an earlier outer regex must NOT hide later {{...}} templates
+        val quotedRegexScript = """var q = /["']/g; var r = /pre{{1+2}}post/g;"""
+        val quotedSpans = RuleParser.findJsInlineTemplates(quotedRegexScript)
+        assertEquals(listOf("1+2"), quotedSpans.map { it.inner })
+
+        // Division operators must NOT open a regex literal
+        val divisionScript = """var x = 10 / 2; var y = x / 5; var r = /{{a+b}}/g;"""
+        assertEquals(listOf("a+b"), RuleParser.findJsInlineTemplates(divisionScript).map { it.inner })
+
+        // Single-brace nested blocks, catch(e){}}, comments, strings, template literals, and empty {{}} are untouched
+        val untouched = """
+            if(a){if(b){x=1}}
+            try { var o = {a: {b: 1}}; } catch(e){}}
+            // {{commentIgnored}}
+            /* {{blockCommentIgnored}} */
+            var s1 = "{{doubleQuotedIgnored}}";
+            var s2 = '{{singleQuotedIgnored}}';
+            var s3 = `{{templateIgnored}}`;
+            var s4 = `${'$'}{{a:1}.a}`;
+            var s5 = {{}};
+            var s6 = /[/{{charClassIgnored}}]/g;
+        """.trimIndent()
+        assertEquals(emptyList(), RuleParser.findJsInlineTemplates(untouched))
+
+        // Inner regex braces/quotes/slashes and nested blocks inside {{...}} balance cleanly
+        val complexInner = """var r = /{{var o={a:1}, x="}}", y=/}}/, z=/[*$|?+\\\^\[\](){}/]/g; if(1){if(2){o.a}}}}/g;"""
+        val complexSpans = RuleParser.findJsInlineTemplates(complexInner)
+        assertEquals(1, complexSpans.size)
+        assertTrue(complexSpans[0].inner.endsWith("if(1){if(2){o.a}}"))
+
+        // Non-JS findInlineTemplates still handles XPath // and /* without treating them as comments
+        assertEquals(listOf("//div/*"), RuleParser.findInlineTemplates("{{//div/*}}").map { it.inner })
+        assertEquals(
+            listOf("""title.replace(/[*$|?+\\\^\[\](){}/]/g,".?")"""),
+            RuleParser.findInlineTemplates("""{{title.replace(/[*$|?+\\\^\[\](){}/]/g,".?")}}""").map { it.inner },
+        )
+    }
+
+    @Test
+    fun `RuleEvaluator enforces JS inline template count cap length cap and non-reexpansion`() {
+        val ctx = UserSourceContext(userId = 1L)
+        var calls = 0
+        var seenTitle: Any? = null
+        val eval = RuleEvaluator(
+            sourceHash = "js-tpl-hash",
+            userCtx = ctx,
+            compilerCache = RuleCompilerCache(),
+            jsEvaluator = { script, vars ->
+                calls++
+                when (script) {
+                    "retLiteral" -> {
+                        seenTitle = vars["title"]
+                        "{{shouldNotRun}}"
+                    }
+                    "big" -> "x".repeat(RuleEvaluator.MAX_EXPANDED_JS_SCRIPT_LENGTH + 1)
+                    else -> script
+                }
+            },
+            baseUrl = "https://example.com",
+        )
+
+        // Returned "{{shouldNotRun}}" is spliced verbatim and never re-evaluated
+        assertEquals("var r = /{{shouldNotRun}}/;", eval.getString("@js:var r = /{{retLiteral}}/;", "", extraVars = mapOf("title" to "第一章")))
+        assertEquals("第一章", seenTitle)
+        assertEquals(2, calls)
+
+        // Template count cap (> MAX_JS_TEMPLATES)
+        val tooMany = "@js:" + (1..RuleEvaluator.MAX_JS_TEMPLATES + 1).joinToString("+") { "{{$it}}" }
+        assertFailsWith<RhinoExecutionException> { eval.getString(tooMany, "") }
+
+        // Expanded script length cap
+        assertFailsWith<RhinoExecutionException> { eval.getString("@js:var s = /{{big}}/;", "") }
+
+        // Interrupted thread aborts template expansion immediately
+        Thread.currentThread().interrupt()
+        try {
+            assertFailsWith<RhinoTimeoutException> { eval.getString("@js:var s = /{{1}}/;", "") }
+        } finally {
+            Thread.interrupted()
+        }
     }
 }

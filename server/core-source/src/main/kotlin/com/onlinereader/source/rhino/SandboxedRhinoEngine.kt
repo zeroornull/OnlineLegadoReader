@@ -207,39 +207,72 @@ class SandboxedRhinoEngine(
 
         val future = executor.submit(
             Callable<Any?> {
-                val factory = SandboxContextFactory(timeoutMs = timeoutMs, maxInstructions = maxInstructions)
-                val cx = factory.enterContext() as SandboxContext
-                val rootState = RhinoExecutionState.ActiveExecution(
-                    engine = this,
-                    cx = cx,
-                    deadlineNanos = cx.deadlineNanos,
-                    maxInstructions = maxInstructions,
-                    nestingDepth = 0,
-                    maxNestingDepth = maxNestingDepth,
-                    httpCallsUsed = AtomicInteger(0),
-                    maxHttpCalls = maxHttpCallsPerScript,
-                )
-                RhinoExecutionState.set(rootState)
-                try {
+                executeWithNewContext(timeoutMs) {
+                    val cx = RhinoExecutionState.current()!!.cx
                     executeInContext(cx, script, context, sourceName, scriptKey, jsLib, libKey)
-                } catch (abort: SandboxAbortError) {
-                    throw RhinoTimeoutException(abort.message ?: "Rhino execution aborted")
-                } catch (e: RegexTimeoutException) {
-                    throw RhinoTimeoutException(e.message ?: "Regex execution timed out")
-                } catch (e: RhinoTimeoutException) {
-                    throw e
-                } catch (e: RhinoExecutionException) {
-                    throw e
-                } catch (e: Throwable) {
-                    throw RhinoExecutionException("Rhino evaluation failed: ${e.message}", e)
-                } finally {
-                    RhinoExecutionState.set(null)
-                    Context.exit()
                 }
             },
         )
 
+        return awaitFuture(future, timeoutMs)
+    }
+
+    /**
+     * Runs [block] inside a single active Rhino budget (deadline, instruction counter,
+     * HTTP call counter, and nesting depth) so Legado `{{...}}` interpolation followed by
+     * outer `@js:` execution shares one bounded worker context instead of stacking timeouts.
+     */
+    internal fun <T> runWithSharedBudget(
+        timeoutMs: Long = defaultTimeoutMs,
+        block: () -> T,
+    ): T {
+        require(timeoutMs >= 1L) { "timeoutMs must be >= 1" }
+        val active = RhinoExecutionState.current()
+        if (active != null && active.engine === this) {
+            return block()
+        }
+        val future = executor.submit(
+            Callable<T> {
+                executeWithNewContext(timeoutMs, block)
+            },
+        )
+        return awaitFuture(future, timeoutMs)
+    }
+
+    private fun <T> executeWithNewContext(timeoutMs: Long, block: () -> T): T {
+        val factory = SandboxContextFactory(timeoutMs = timeoutMs, maxInstructions = maxInstructions)
+        val cx = factory.enterContext() as SandboxContext
+        val rootState = RhinoExecutionState.ActiveExecution(
+            engine = this,
+            cx = cx,
+            deadlineNanos = cx.deadlineNanos,
+            maxInstructions = maxInstructions,
+            nestingDepth = 0,
+            maxNestingDepth = maxNestingDepth,
+            httpCallsUsed = AtomicInteger(0),
+            maxHttpCalls = maxHttpCallsPerScript,
+        )
+        RhinoExecutionState.set(rootState)
         return try {
+            block()
+        } catch (abort: SandboxAbortError) {
+            throw RhinoTimeoutException(abort.message ?: "Rhino execution aborted")
+        } catch (e: RegexTimeoutException) {
+            throw RhinoTimeoutException(e.message ?: "Regex execution timed out")
+        } catch (e: RhinoTimeoutException) {
+            throw e
+        } catch (e: RhinoExecutionException) {
+            throw e
+        } catch (e: Throwable) {
+            throw RhinoExecutionException("Rhino evaluation failed: ${e.message}", e)
+        } finally {
+            RhinoExecutionState.set(null)
+            Context.exit()
+        }
+    }
+
+    private fun <T> awaitFuture(future: java.util.concurrent.Future<T>, timeoutMs: Long): T =
+        try {
             future.get(timeoutMs + 500L, TimeUnit.MILLISECONDS)
         } catch (e: TimeoutException) {
             future.cancel(true)
@@ -251,7 +284,6 @@ class SandboxedRhinoEngine(
                 else -> throw RhinoExecutionException("Rhino worker failed", cause)
             }
         }
-    }
 
     private fun evaluateInline(
         parent: RhinoExecutionState.ActiveExecution,
@@ -533,6 +565,55 @@ class SandboxedRhinoEngine(
                         if (this._els.length === 0) return null;
                         var p = this._els[0].parent();
                         return (p !== null && p !== undefined) ? wrapSingle(p) : null;
+                    },
+                    parents: function() {
+                        var out = [];
+                        var dedup = this._els.length > 1;
+                        for (var i = 0; i < this._els.length; i++) {
+                            var ps = this._els[i].parents();
+                            var n = ps ? ps.size() : 0;
+                            for (var j = 0; j < n && out.length < MAX_ELEMENTS; j++) {
+                                var cand = ps.get(j);
+                                if (dedup) {
+                                    var seen = false;
+                                    for (var k = 0; k < out.length; k++) {
+                                        if (out[k] === cand || (out[k] && typeof out[k].sameNode === 'function' && out[k].sameNode(cand))) {
+                                            seen = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!seen) out.push(cand);
+                                } else {
+                                    out.push(cand);
+                                }
+                            }
+                            if (out.length >= MAX_ELEMENTS) break;
+                        }
+                        return wrapRaw(out);
+                    },
+                    contains: function(target) {
+                        if (target === null || target === undefined) return false;
+                        var targetEl = target._els ? (target._els.length > 0 ? target._els[0] : null) : target;
+                        if (targetEl === null || targetEl === undefined) return false;
+                        for (var i = 0; i < this._els.length; i++) {
+                            if (this._els[i] === targetEl) return true;
+                            if (this._els[i] && typeof this._els[i].sameNode === 'function' && this._els[i].sameNode(targetEl)) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    },
+                    remove: function(index) {
+                        if (typeof index !== 'number' || !isFinite(index)) return null;
+                        var idx = Math.floor(index);
+                        if (idx !== index || idx < 0 || idx >= this._els.length) return null;
+                        var removed = this._els.splice(idx, 1)[0];
+                        for (var i = idx; i < this._els.length; i++) {
+                            this[i] = this[i + 1];
+                        }
+                        delete this[this._els.length];
+                        this.length = this._els.length;
+                        return wrapSingle(removed);
                     },
                     size: function() {
                         return this._els.length;

@@ -250,4 +250,85 @@ class SandboxedRhinoEngineTest {
             }
         }
     }
+
+    @Test
+    fun `Jsoup shim supports parents contains remove and String conversion for nested dedup loops`() {
+        val html = """
+            <html><body>
+                <article id="main">
+                    <div id="content" class="chapter-text">
+                        <div class="inner">内层段落一</div>
+                        <p>这里是一段较长的合成正文内容用于选择。</p>
+                    </div>
+                    <div class="sidebar">侧栏</div>
+                </article>
+            </body></html>
+        """.trimIndent()
+
+        SandboxedRhinoEngine().use { engine ->
+            val result = engine.evaluate(
+                script = """
+                    var doc = org.jsoup.Jsoup.parse(html);
+                    var lr = doc.select('div');
+                    var c, v;
+                    for (c = lr.first(), v = 1; v < lr.size(); v++) {
+                        if (lr.get(v).parents().contains(c)) {
+                            lr.remove(v);
+                            v--;
+                        } else {
+                            c = lr.get(v);
+                        }
+                    }
+                    var remaining = lr.size();
+                    var picked = (String(lr.first().text()).length > String(lr.get(1).text()).length) ? lr.first() : lr.get(1);
+                    var pickedHtml = String(picked);
+                    var tagMatch = pickedHtml.match(/<([a-z]+) ([^>]+)>/);
+                    var attrs = tagMatch ? tagMatch[2].match(/(?:id|class|style)=(?:"[^"]+"|'[^']+')|[^= ]+(?=="[^"]+"|'[^']+')/g) : [];
+                    var multiParents = doc.select('div.inner, p').parents();
+                    var sawContentOnce = 0;
+                    for (var k = 0; k < multiParents.size(); k++) {
+                        if (multiParents.get(k).attr('id') === 'content') sawContentOnce++;
+                    }
+                    var invalidChecks = [
+                        !lr.get(0).parents().contains(null),
+                        !lr.get(0).parents().contains(undefined),
+                        !lr.get(0).parents().contains('div'),
+                        !lr.get(0).parents().contains(doc.select('.nonexistent')),
+                        lr.remove(-1) === null,
+                        lr.remove(99) === null,
+                        lr.remove(0.5) === null,
+                        lr.remove('0') === null
+                    ];
+                    var removed = lr.remove(0);
+                    [
+                        remaining,
+                        tagMatch[1] + '[' + attrs.join('][') + ']',
+                        sawContentOnce,
+                        removed.attr('id'),
+                        lr.size(),
+                        lr.first().attr('class'),
+                        lr[0].attr('class'),
+                        invalidChecks.every(function(x) { return x; })
+                    ].join('|');
+                """.trimIndent(),
+                context = SourceExecutionContext(variables = mapOf("html" to html)),
+            )
+            assertEquals("2|div[id=\"content\"][class=\"chapter-text\"]|1|content|1|sidebar|sidebar|true", result)
+
+            // Same security invariants stay enforced after shim additions
+            for (script in listOf(
+                "new JavaImporter(Packages.java.io)",
+                "Packages.java.io.File('/etc/passwd').exists()",
+                "new java.io.File('/etc/passwd').exists()",
+                "org.jsoup.Jsoup.connect('http://127.0.0.1').get()",
+                "javax.crypto.Cipher.getInstance('AES/ECB/PKCS5Padding')",
+                "org.jsoup.Jsoup.parse('<p>x</p>').selectFirst('p').getClass()",
+                "org.jsoup.Jsoup.parse('<p>x</p>').selectFirst('p').parents().get(0).getClass()",
+            )) {
+                assertFailsWith<RhinoExecutionException>("Expected blocked script: $script") {
+                    engine.evaluate(script)
+                }
+            }
+        }
+    }
 }

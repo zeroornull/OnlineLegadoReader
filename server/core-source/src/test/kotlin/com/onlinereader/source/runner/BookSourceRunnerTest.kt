@@ -950,4 +950,152 @@ class BookSourceRunnerTest {
             }
         }
     }
+
+    @Test
+    fun `evaluates Legado line-62 style mustache template inside @js regex with Jsoup dedup and catch braces`() {
+        fun htmlForTitle(title: String) = """
+            <html><body>
+                <h1 class="ch-title">$title</h1>
+                <article>
+                    <div id="content" class="chapter-text">
+                        <div class="inner">$title</div>
+                        <p>第一段正文。</p>
+                        <p>第二段正文。</p>
+                    </div>
+                    <div class="sidebar">无关侧栏</div>
+                </article>
+            </body></html>
+        """.trimIndent()
+
+        // Mirrors source #258 lines 49-64 (exact line 62 without space before `).replace`).
+        val source258Style = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                title = "h1.ch-title@text",
+                content = """
+                    @js:
+                    var dt = 0;
+                    var i = 0;
+                    var 查 = "";
+                    if(true){try{
+                    var doc = org.jsoup.Jsoup.parse(result);
+                    var lr = doc.select("div");
+                    for(c=lr.first(),v=1;v<lr.size();v++)if(lr.get(v).parents().contains(c)){
+                    lr.remove(v);
+                    v--}else c=lr.get(v);
+                    lr=String((c=lr.size()==2&&i<4)?String(lr.first().text()).length>String(lr.get(1).text()).length?lr.first():lr.get(1):(c=lr.size()==1)?lr.first():lr);
+                    if(查==""){
+                    if(c&&(查=lr.match(/<([a-z]+) ([^>]+)>/))&&(查[2]=查[2].match(/(?:id|class|style)=(?:"[^"]+"|'[^']+')|[^= ]+(?=="[^"]+"|'[^']+')/g))){
+                    book.putVariable("元",查[1]+'['+查[2].join('][')+']')
+                    }else book.putVariable("序",i)}
+                    if(java.get("原")!=1)lr=(!lr.indexOf("　　")?lr.replace(/>(?!　　|\s*(?:(?:(?:n?b)?s)?p)?;)\s*(?=[^\s<>])/g,">︴"):lr).replace(/((?:[〖【『「（《〈〔［\[(][^〖【『「（《〈〔［\[()］〕〉》）」』】〗\]]*[)］〕〉》）」』】〗\]]\s*)*(?:第?\s*[一二三四五六七八九十百千万〇零0-9]+\s*[章节回話话：:.．,，、]*\s*)?{{n=(t=title.match(/\S+$/)[0].replace(/[*$|?+\\\^\[\](){}/]/g,".?")).replace(/^(正文[^\u4e00-\u9fa5A-Za-z]*|第?[一二三四五六七八九十百千万〇零0-9]+[章节回話话\s：:.．,，、]*)+/,""),n!=t&&/\S/.test(n)?"(?:第?\\s*[一二三四五六七八九十百千万〇零0-9]+\\s*[章节回話话：:.．,，、]*\\s*"+n+"|"+t+")":t}}(?:\s*[〖【『「（《〈〔［\[(][^〖【『「（《〈〔［\[()］〕〉》）」』】〗\]]*[)］〕〉》）」』】〗\]])*)/g,"⚙️$1⚙️")+"📑"
+                    }catch(e){}}
+                    if(dt)book.putVariable(dt==1?"动":"静",',{"webView":true}');lr
+                """.trimIndent(),
+            ),
+        )
+
+        val fetcher = HttpFetcher { req ->
+            val title = if (req.url.endsWith("/0")) "第1章 现代的拂晓(特别版)" else "第2章现代的拂晓(特别版)"
+            HttpResponseData(finalUrl = req.url, statusCode = 200, body = htmlForTitle(title))
+        }
+        val userCtx = UserSourceContext(userId = 4L)
+
+        BookSourceRunner().use { runner ->
+            val res = runner.getChapterContent(source258Style, "https://synthetic.test/ch/0", userCtx, fetcher)
+            assertEquals("第1章 现代的拂晓(特别版)", res.title)
+            assertTrue(res.content.contains("⚙️第1章 现代的拂晓(特别版)⚙️"), "Actual content: ${res.content}")
+            assertTrue(res.content.contains("第一段正文。"), "Actual content: ${res.content}")
+            assertTrue(res.content.contains("第二段正文。"), "Actual content: ${res.content}")
+            assertTrue(res.content.endsWith("📑"), "Actual content: ${res.content}")
+            assertEquals(
+                """div[id="content"][class="chapter-text"]""",
+                userCtx.variableStore.get("book:${"https://synthetic.test/ch/0".hashCode()}:元"),
+            )
+
+            // Also cover the ternary branch (no whitespace between chapter prefix and title body)
+            val resNoSpace = runner.getChapterContent(source258Style, "https://synthetic.test/ch/1", UserSourceContext(5L), fetcher)
+            assertTrue(resNoSpace.content.contains("⚙️第2章现代的拂晓(特别版)⚙️"), "Actual content: ${resNoSpace.content}")
+        }
+    }
+
+    @Test
+    fun `js mustache expansion shares deadline budget blocks recursion and preserves sandbox security`() {
+        val fetcher = HttpFetcher { req ->
+            if (req.url.endsWith("/slow")) {
+                Thread.sleep(160L)
+                HttpResponseData(finalUrl = req.url, statusCode = 200, body = "1")
+            } else {
+                HttpResponseData(finalUrl = req.url, statusCode = 200, body = "<div class='seed'>ok</div>")
+            }
+        }
+
+        // 1. JS returning "{{...}}" is spliced once without re-evaluating
+        val selfLiteralSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    @js:
+                    var re = /{{java.getString("@js: '{{1+1}}'")}}/;
+                    re.source;
+                """.trimIndent(),
+            ),
+        )
+        BookSourceRunner().use { runner ->
+            val res = runner.getChapterContent(selfLiteralSource, "https://synthetic.test/literal", UserSourceContext(1L), fetcher)
+            assertEquals("{{1+1}}", res.content)
+        }
+
+        // 2. Recursive @js mustache expansion hits depth cap cleanly
+        val recursiveSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    @js:
+                    java.put("loop", "@js:var x = {{java.getString(java.get('loop'))}}; x;");
+                    java.getString(java.get("loop"));
+                """.trimIndent(),
+            ),
+        )
+        BookSourceRunner().use { runner ->
+            val err = assertFailsWith<RhinoExecutionException> {
+                runner.getChapterContent(recursiveSource, "https://synthetic.test/recurse", UserSourceContext(2L), fetcher)
+            }
+            assertTrue(err.message.orEmpty().contains("depth"), "Expected depth error, got: ${err.message}")
+        }
+
+        // 3. Multiple {{...}} expressions share a single deadline across the whole @js stage
+        val sharedDeadlineSource = syntheticHtmlSource.copy(
+            ruleContent = ContentRule(
+                content = """
+                    @js:
+                    var a = {{java.ajax("https://synthetic.test/slow")}};
+                    var b = {{java.ajax("https://synthetic.test/slow")}};
+                    String(a) + String(b);
+                """.trimIndent(),
+            ),
+        )
+        BookSourceRunner(
+            rhinoEngineFactory = { SandboxedRhinoEngine(defaultTimeoutMs = 250L) },
+        ).use { runner ->
+            assertFailsWith<RhinoTimeoutException> {
+                runner.getChapterContent(sharedDeadlineSource, "https://synthetic.test/deadline", UserSourceContext(3L), fetcher)
+            }
+        }
+
+        // 4. Security checks inside {{...}} remain strictly blocked
+        val blockedMustacheScripts = listOf(
+            "@js:var x = {{new JavaImporter(Packages.java.io)}}; x;",
+            "@js:var x = {{Packages.java.io.File('/etc/passwd').exists()}}; x;",
+            "@js:var x = {{new java.io.File('/etc/passwd').exists()}}; x;",
+            "@js:var x = {{org.jsoup.Jsoup.connect('http://127.0.0.1').get()}}; x;",
+            "@js:var x = {{javax.crypto.Cipher.getInstance('AES/ECB/PKCS5Padding')}}; x;",
+            "@js:var x = {{''.getClass().forName('java.lang.Runtime')}}; x;",
+        )
+        BookSourceRunner().use { runner ->
+            for ((idx, contentRule) in blockedMustacheScripts.withIndex()) {
+                val src = syntheticHtmlSource.copy(ruleContent = ContentRule(content = contentRule))
+                assertFailsWith<RhinoExecutionException>("Expected blocked mustache script #$idx: $contentRule") {
+                    runner.getChapterContent(src, "https://synthetic.test/sec/$idx", UserSourceContext(20L + idx), fetcher)
+                }
+            }
+        }
+    }
 }
