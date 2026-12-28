@@ -22,17 +22,17 @@ spec:
       # Uncomment if ghcr.io/zeroornull/onlinelegadoreader is private:
       # imagePullSecrets:
       #   - name: ghcr-pull-secret
-      # Required hard node affinity placeholder: confirm the target node hostname
-      # before deploying live (especially important with K3s local-path RWO PVC).
-      # affinity:
-      #   nodeAffinity:
-      #     requiredDuringSchedulingIgnoredDuringExecution:
-      #       nodeSelectorTerms:
-      #         - matchExpressions:
-      #             - key: kubernetes.io/hostname
-      #               operator: In
-      #               values:
-      #                 - replace-with-target-node-hostname
+      # Hard node affinity confirmed by owner: schedule onto the Oracle ARM node
+      # (arm64, ~8.3 GiB free RAM) to pin the K3s local-path RWO PVC cleanly.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values:
+                      - dev-eu-k3sa-05-de-oracle-arm-4c24g-frankfurt
       securityContext:
         # Matches deploy/Dockerfile reader UID/GID 10001 so /data PVC is writable.
         # Do not set Pod-level runAsNonRoot/runAsUser because chromium-webview defaults to UID 0.

@@ -33,9 +33,11 @@ kubectl create secret docker-registry ghcr-pull-secret -n dev \
 
 - 边车镜像 `chromedp/headless-shell:stable` 已核验支持 `linux/amd64` 与 `linux/arm64/v8`（索引摘要 `sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0`）。该镜像 config 未设置 `User`（默认 UID `0` / root）并以 `/headless-shell/run.sh` 启动 `socat`（`9222 -> 127.0.0.1:9223`），因此不要在边车上强行设置 `runAsUser: 10001` 或 `runAsNonRoot: true`。
 
-### 2. 部署前确认目标节点与硬性 `nodeAffinity`
+### 2. 目标节点与硬性 `nodeAffinity`（已填写）
 
-- `local-path` PVC 为节点本地 `hostPath` RWO 存储。部署到集群前请确认目标节点 hostname，并按需取消 `deployment.yaml` 中 `affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution`（匹配 `kubernetes.io/hostname`）的注释后填入实际节点名。
+- 已按确认启用 `deployment.yaml` 中的硬性 `affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution`，固定调度到 Oracle ARM 节点：
+  `kubernetes.io/hostname In [dev-eu-k3sa-05-de-oracle-arm-4c24g-frankfurt]`（`arm64`，约 `8.3 GiB` 可用内存）。
+- 如需迁移节点，请先确认 K3s `local-path` RWO PVC 数据备份后再调整该节点名。
 
 ### 3. 创建 `online-reader-secrets`
 
@@ -47,15 +49,16 @@ kubectl create secret generic online-reader-secrets -n dev \
   --from-literal=SOURCE_STATE_ENC_KEY="$(openssl rand -base64 32)"
 ```
 
-### 4. 确认现有 `*.173114.xyz` TLS Secret 名称
+### 4. `*.173114.xyz` TLS Secret 名称（已填写）
 
-先查看 `dev` 命名空间中已有的 TLS Secret：
+- `ingressroute.yaml` 已填写 `dev` 命名空间中已有的通配符 TLS Secret 名称：`tls.secretName: wildcard-173114-xyz`（与 `dev` 中现有 `IngressRoute` 一致）。
+- 如需再次核对或确认证书状态，可执行：
 
 ```bash
 kubectl get secret -n dev --field-selector type=kubernetes.io/tls
 ```
 
-将 `ingressroute.yaml` 中占位符 `tls.secretName: wildcard-173114-xyz-tls` 替换为实际的 `*.173114.xyz` 通配符 TLS Secret `metadata.name`；如果 Traefik 已通过默认 `TLSStore` 配置了 `*.173114.xyz` 证书，可直接改为 `tls: {}`。如需 HTTP→HTTPS 自动跳转，可同时取消文件末尾 `Middleware` 与 `online-reader-http` 的注释。
+- 如需 HTTP→HTTPS 自动跳转，可同时取消文件末尾 `Middleware` 与 `online-reader-http` 的注释。
 
 ### 5. 渲染检查并应用
 

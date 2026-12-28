@@ -20,10 +20,9 @@ spec:
           responseForwarding:
             flushInterval: "100ms"
   tls:
-    # Placeholder: replace with the actual metadata.name of the existing *.173114.xyz
-    # wildcard TLS Secret in namespace `dev`. If Traefik already serves *.173114.xyz via
-    # a default TLSStore, replace this with `tls: {}`.
-    secretName: wildcard-173114-xyz-tls
+    # Existing *.173114.xyz wildcard TLS Secret in namespace `dev`
+    # (confirmed to match existing IngressRoutes in `dev`).
+    secretName: wildcard-173114-xyz
 
 # Optional: uncomment below to redirect HTTP (web) -> HTTPS (websecure) for reader.173114.xyz.
 # ---
